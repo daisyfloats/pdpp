@@ -44,6 +44,30 @@ require_env_file() {
   [[ -f .env.docker ]] || fail ".env.docker is missing; copy .env.docker.example first"
 }
 
+# Dynamic n.eko surfaces attach to a network declared `external: true` in
+# docker-compose.neko.yml (see neko-surface-allocator-server.ts's own
+# `ensureNetworkExists`, which repeats this same idempotent create). Compose
+# requires an externally-declared network to exist before it can attach any
+# service to it, including on a cold start before the allocator container has
+# run any code — hence a plain pre-step here in addition to the allocator's
+# own startup check.
+ensure_dynamic_surface_network() {
+  local name="${PDPP_NEKO_DOCKER_NETWORK:-pdpp_neko_dynamic}"
+  # inspect-then-create (like the allocator's own ensureNetworkExists) has a
+  # race: if a concurrent creator (a parallel deploy invocation, the
+  # allocator's own startup check) creates the network between our inspect
+  # and our create, our create fails on a name conflict even though the
+  # network now exists. Tolerate that failure and re-inspect to confirm the
+  # network actually exists before treating it as a hard error — mirrors the
+  # allocator's own create-then-tolerate-409-then-confirm idiom.
+  if docker network inspect "$name" >/dev/null 2>&1; then
+    return 0
+  fi
+  docker network create --driver bridge "$name" >/dev/null 2>&1 || true
+  docker network inspect "$name" >/dev/null 2>&1 \
+    || fail "could not create or confirm the dynamic surface network '$name'"
+}
+
 # Compute PDPP_REFERENCE_REVISION for build-time injection.
 # Prefers any value already in the environment (e.g. set by a CI caller),
 # then falls back to `git describe --tags --always --dirty`, then a bare
@@ -229,6 +253,15 @@ verify() {
   echo "reference-stack: ok"
 }
 
+# Test-only escape hatch: a regression test sources this file (functions
+# only) to exercise ensure_dynamic_surface_network against a fake `docker` on
+# PATH, without triggering the real CLI dispatch below. Not read or used by
+# normal invocation (`bash scripts/reference-stack.sh ...` always executes,
+# never sources, so this branch never runs there).
+if [[ "${PDPP_REFERENCE_STACK_TEST_SOURCE_ONLY:-}" == "1" ]]; then
+  return 0 2>/dev/null || exit 0
+fi
+
 cmd="${1:-up}"
 shift || true
 
@@ -241,6 +274,7 @@ case "$cmd" in
       shift
     fi
     [[ $# -eq 0 ]] || fail "unexpected extra arguments: $*"
+    ensure_dynamic_surface_network
     case "$mode" in
       --build-app)
         guard_clean_tree

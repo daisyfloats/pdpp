@@ -557,6 +557,31 @@ export class NekoSurfaceAllocatorService {
     });
   }
 
+  /**
+   * Dynamic surfaces must sit on a network Compose does not own, so an
+   * ordinary `docker compose down` (which unconditionally tears down every
+   * network the project itself created) cannot break their reachability.
+   * Ensuring the network here — inspect-then-create, tolerating a 409 from a
+   * concurrent creator (e.g. a redeploy script racing an allocator restart)
+   * — makes the allocator self-sufficient rather than silently depending on
+   * an external script always running first.
+   */
+  async ensureNetworkExists(): Promise<void> {
+    try {
+      await this.#docker.requestJson(`/networks/${encodeURIComponent(this.#options.network)}`);
+      return;
+    } catch (cause) {
+      if (!isDockerNotFoundError(cause)) {
+        throw cause;
+      }
+    }
+    await this.#docker.requestJson("/networks/create", {
+      method: "POST",
+      body: { Name: this.#options.network, Driver: "bridge", CheckDuplicate: true },
+      okStatuses: [201, 409],
+    });
+  }
+
   #isReplaceableExitedContainer(inspect: DockerContainerInspect): boolean {
     // Any non-running owned container is treated as a replaceable carcass.
     // We intentionally do not try to discriminate "clean shutdown" from
@@ -780,10 +805,11 @@ function sendSurfaceOrNotFound(res: ServerResponse, surface: BrowserSurface | nu
   sendJson(res, 200, { surface });
 }
 
-export function startNekoSurfaceAllocatorServer(
+export async function startNekoSurfaceAllocatorServer(
   options: NekoSurfaceAllocatorServerOptions
 ): Promise<{ close: () => Promise<void>; url: string }> {
   const service = new NekoSurfaceAllocatorService(options);
+  await service.ensureNetworkExists();
   const server = createServer(createNekoSurfaceAllocatorHttpHandler(service));
   const listenHost = options.listenHost ?? "127.0.0.1";
   const listenPort = options.listenPort ?? 0;

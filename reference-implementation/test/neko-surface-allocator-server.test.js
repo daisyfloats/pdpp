@@ -120,6 +120,62 @@ test("parses env-driven HTTP listen config and allocator defaults", () => {
   assert.equal(options.extraEnv.NEKO_PASSWORD_ADMIN, "admin-pass");
 });
 
+test("dynamic surface network default does not derive from COMPOSE_PROJECT_NAME", () => {
+  const withProjectName = readNekoSurfaceAllocatorOptionsFromEnv({
+    NEKO_IMAGE: "pdpp-neko:local",
+    PDPP_NEKO_DOCKER_NETWORK: "pdpp_neko_dynamic",
+    PDPP_NEKO_PROFILE_STORAGE_ROOT: "/srv/pdpp/neko-profiles",
+    COMPOSE_PROJECT_NAME: "some-other-project",
+  });
+  const withoutProjectName = readNekoSurfaceAllocatorOptionsFromEnv({
+    NEKO_IMAGE: "pdpp-neko:local",
+    PDPP_NEKO_DOCKER_NETWORK: "pdpp_neko_dynamic",
+    PDPP_NEKO_PROFILE_STORAGE_ROOT: "/srv/pdpp/neko-profiles",
+  });
+
+  assert.equal(withProjectName.network, "pdpp_neko_dynamic");
+  assert.equal(withoutProjectName.network, "pdpp_neko_dynamic");
+  assert.equal(withProjectName.network, withoutProjectName.network);
+});
+
+test("ensureNetworkExists creates the network only when it does not already exist", async () => {
+  const docker = new FakeDocker();
+  const service = new NekoSurfaceAllocatorService({ ...BASE_OPTIONS, docker, fetchImpl: readyFetch() });
+
+  await service.ensureNetworkExists();
+
+  const createCalls = docker.calls.filter((call) => call.path === "/networks/create");
+  assert.equal(createCalls.length, 1);
+  assert.equal(createCalls[0].init.body.Name, BASE_OPTIONS.network);
+  assert.ok(docker.networks.has(BASE_OPTIONS.network));
+
+  await service.ensureNetworkExists();
+
+  assert.equal(
+    docker.calls.filter((call) => call.path === "/networks/create").length,
+    1,
+    "a second ensureNetworkExists call must not attempt to recreate an already-existing network",
+  );
+});
+
+test("ensureNetworkExists tolerates a concurrent creator racing the same network name", async () => {
+  const docker = new FakeDocker();
+  docker.networkCreateConflict = true;
+  const service = new NekoSurfaceAllocatorService({ ...BASE_OPTIONS, docker, fetchImpl: readyFetch() });
+
+  await assert.doesNotReject(() => service.ensureNetworkExists());
+});
+
+test("startNekoSurfaceAllocatorServer ensures the dynamic surface network exists before listening", async () => {
+  const docker = new FakeDocker();
+  const server = await startNekoSurfaceAllocatorServer({ ...BASE_OPTIONS, docker, fetchImpl: readyFetch() });
+  try {
+    assert.ok(docker.networks.has(BASE_OPTIONS.network));
+  } finally {
+    await server.close();
+  }
+});
+
 test("compose dynamic allocator command and stream template match reference image layout", async () => {
   const compose = await readFile(new URL("../../docker-compose.neko.yml", import.meta.url), "utf8");
 
@@ -136,6 +192,19 @@ test("compose dynamic allocator command and stream template match reference imag
   );
   assert.doesNotMatch(compose, /command: \["node", "server\/neko-surface-allocator-server\.ts"\]/);
   assert.doesNotMatch(compose, /8080\/neko\/\{surface_id\}/);
+});
+
+test("compose declares the dynamic surface network as externally managed, not Compose-owned", async () => {
+  const compose = await readFile(new URL("../../docker-compose.neko.yml", import.meta.url), "utf8");
+
+  assert.match(compose, /pdpp_neko_dynamic:\s*\n\s*external: true/);
+  assert.match(compose, /PDPP_NEKO_DOCKER_NETWORK: \$\{PDPP_NEKO_DOCKER_NETWORK:-pdpp_neko_dynamic\}/);
+  // Regression guard for the fixed durability defect: the network must not
+  // be interpolated from COMPOSE_PROJECT_NAME, which would tie its identity
+  // back to one Compose project and reintroduce the teardown race this
+  // change fixes (docker compose down unconditionally removes every network
+  // it created for its own project).
+  assert.doesNotMatch(compose, /PDPP_NEKO_DOCKER_NETWORK:.*COMPOSE_PROJECT_NAME/);
 });
 
 test("managed n.eko Chrome policy restores prior browser session", async () => {
@@ -680,14 +749,38 @@ test("ensureSurface does NOT replace a running container that is cold-starting (
 class FakeDocker {
   calls = [];
   containers = new Map();
+  networks = new Set();
   nextId = 1;
   foreignInspectIds = new Set();
   startFailurePorts = new Set();
   omitPortBindingsWhenStopped = false;
   removeOnStop = false;
+  networkCreateConflict = false;
 
   async requestJson(path, init = {}) {
     this.calls.push({ path, init });
+    const networkInspectMatch = path.match(/^\/networks\/([^/]+)$/);
+    if (networkInspectMatch && (init.method ?? "GET") === "GET") {
+      const name = decodeURIComponent(networkInspectMatch[1]);
+      if (!this.networks.has(name)) {
+        throw new NekoSurfaceAllocatorServiceError(
+          "docker_http_error",
+          `Docker GET /networks/${name} returned HTTP 404: network ${name} not found`,
+        );
+      }
+      return { Name: name };
+    }
+    if (path === "/networks/create") {
+      if (this.networkCreateConflict) {
+        // A real 409 from a concurrent creator is still an okStatus for this
+        // call (see ensureNetworkExists), so the transport resolves rather
+        // than rejects — it does not add the network here, mirroring "someone
+        // else already created it".
+        return { message: `network with name ${init.body.Name} already exists` };
+      }
+      this.networks.add(init.body.Name);
+      return { Id: init.body.Name };
+    }
     if (path === "/containers/json") {
       return [...this.containers.values()]
         .filter((container) => container.listAsOwned)

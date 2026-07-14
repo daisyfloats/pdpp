@@ -2,6 +2,9 @@ services:
   reference:
     depends_on:
       - registry-mock
+    networks:
+      - default
+      - pdpp_neko_dynamic
     environment:
       PDPP_ENABLE_STREAM_PLAYGROUND: "1"
       PDPP_STREAM_PLAYGROUND_BACKEND: ${PDPP_STREAM_PLAYGROUND_BACKEND:-neko}
@@ -91,10 +94,21 @@ services:
       target: reference
     profiles: ["neko-dynamic"]
     command: ["node", "reference-implementation/server/neko-surface-allocator-server.ts"]
+    networks:
+      - default
+      - pdpp_neko_dynamic
     environment:
       PDPP_NEKO_ALLOCATOR_HOST: 0.0.0.0
       PDPP_NEKO_ALLOCATOR_PORT: ${PDPP_NEKO_ALLOCATOR_PORT:-7331}
-      PDPP_NEKO_DOCKER_NETWORK: ${COMPOSE_PROJECT_NAME:-pdpp}_default
+      # Dynamic surfaces attach to a dedicated network the allocator itself
+      # owns (see neko-surface-allocator-server.ts#ensureNetworkExists), not
+      # Compose's implicit per-project default network. `docker compose down`
+      # unconditionally tears down every network it created, regardless of
+      # `--remove-orphans`; an externally-managed network is invisible to
+      # that teardown, so an ordinary redeploy cannot break dynamic surface
+      # reachability. The name is fixed, not COMPOSE_PROJECT_NAME-scoped,
+      # because its whole purpose is to outlive any one project's lifecycle.
+      PDPP_NEKO_DOCKER_NETWORK: ${PDPP_NEKO_DOCKER_NETWORK:-pdpp_neko_dynamic}
       PDPP_NEKO_PROFILE_STORAGE_ROOT: ${PDPP_NEKO_PROFILE_STORAGE_ROOT:-/var/lib/pdpp/neko-profiles}
       PDPP_NEKO_PROFILE_OWNER_UID: ${PDPP_NEKO_PROFILE_OWNER_UID:-1000}
       PDPP_NEKO_PROFILE_OWNER_GID: ${PDPP_NEKO_PROFILE_OWNER_GID:-1000}
@@ -165,6 +179,18 @@ services:
       PDPP_ENABLE_STREAM_PLAYGROUND: "1"
     volumes:
       - ./tmp:/app/tmp
+
+networks:
+  default: {}
+  # Owned and created by the allocator/deploy script (see
+  # neko-surface-allocator-server.ts#ensureNetworkExists and
+  # scripts/reference-stack.sh), not by Compose. Declaring it `external`
+  # means `docker compose down` never attempts to create or remove it,
+  # regardless of `--remove-orphans` — dynamic n.eko containers attached to
+  # it keep their identity and reachability across an ordinary redeploy.
+  pdpp_neko_dynamic:
+    external: true
+    name: ${PDPP_NEKO_DOCKER_NETWORK:-pdpp_neko_dynamic}
 
 configs:
   registry_mock_nginx:
