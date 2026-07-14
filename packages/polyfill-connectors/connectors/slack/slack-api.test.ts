@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, before, test } from "node:test";
 import {
+  buildSlackSessionCookieHeader,
   fetchAllReminders,
   fetchAllStars,
   fetchAllUserGroups,
@@ -96,16 +97,30 @@ test("fetchAllStars follows pagination cursors", async () => {
   assert.equal(call, 2);
 });
 
-test("fetchAllStars sends the session token and d cookie on every request", async () => {
-  let seenAuth: { cookie: string | null; body: string } | undefined;
+test("fetchAllStars sends the session token, d cookie, and derived d-s cookie on every request", async () => {
+  let seenAuth: { cookie: string | null; body: string; userAgent: string | null } | undefined;
+  const originalNow = Date.now;
+  Date.now = () => 1_714_032_910_000;
   globalThis.fetch = (_url, init) => {
     const headers = new Headers(init?.headers);
-    seenAuth = { cookie: headers.get("Cookie"), body: String(init?.body ?? "") };
+    seenAuth = {
+      cookie: headers.get("Cookie"),
+      body: String(init?.body ?? ""),
+      userAgent: headers.get("User-Agent"),
+    };
     return Promise.resolve(jsonResponse({ ok: true, items: [] }));
   };
-  await fetchAllStars(TOKEN, COOKIE);
-  assert.equal(seenAuth?.cookie, `d=${COOKIE}`);
-  assert.match(seenAuth?.body ?? "", new RegExp(`token=${TOKEN}`));
+  try {
+    await fetchAllStars(TOKEN, COOKIE);
+    assert.equal(seenAuth?.cookie, buildSlackSessionCookieHeader(COOKIE, 1_714_032_910));
+    assert.match(seenAuth?.body ?? "", new RegExp(`token=${TOKEN}`));
+    assert.match(
+      seenAuth?.userAgent ?? "",
+      /^Mozilla\/5\.0 \((?:X11; Linux x86_64|Macintosh; Intel Mac OS X 10_15_7|Windows NT 10\.0; Win64; x64)\) AppleWebKit\/537\.36 \(KHTML, like Gecko\) Chrome\/129\.0\.0\.0 Safari\/537\.36$/
+    );
+  } finally {
+    Date.now = originalNow;
+  }
 });
 
 // ─── usergroups.list ───────────────────────────────────────────────────
@@ -206,13 +221,27 @@ test("fetchDmReadStates returns an empty array for an empty channel id list", as
 });
 
 test("fetchDmReadStates uses Authorization: Bearer for the GET call", async () => {
-  let seenAuth: string | null = null;
+  const seenAuth = { authorization: "", cookie: "" };
+  let sawRequest = false;
+  const originalNow = Date.now;
+  Date.now = () => 1_714_032_910_000;
   globalThis.fetch = (_url, init) => {
-    seenAuth = new Headers(init?.headers).get("Authorization");
+    const headers = new Headers(init?.headers);
+    seenAuth.authorization = headers.get("Authorization") ?? "";
+    seenAuth.cookie = headers.get("Cookie") ?? "";
+    sawRequest = true;
     return Promise.resolve(jsonResponse({ ok: true, channel: { id: "D01" } }));
   };
-  await fetchDmReadStates(TOKEN, COOKIE, ["D01"]);
-  assert.equal(seenAuth, `Bearer ${TOKEN}`);
+  try {
+    await fetchDmReadStates(TOKEN, COOKIE, ["D01"]);
+    if (!sawRequest) {
+      throw new Error("expected fetchDmReadStates to issue one HTTP request");
+    }
+    assert.equal(seenAuth.authorization, `Bearer ${TOKEN}`);
+    assert.equal(seenAuth.cookie, buildSlackSessionCookieHeader(COOKIE));
+  } finally {
+    Date.now = originalNow;
+  }
 });
 
 // ─── Error classification ────────────────────────────────────────────────

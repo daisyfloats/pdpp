@@ -7,10 +7,11 @@
  * `reminders.list`, and `conversations.info` directly against
  * `https://slack.com/api/`, authenticated with the SAME session credential
  * the connector already captures for slackdump (`SLACK_TOKEN` xoxc token +
- * `SLACK_COOKIE` the `d` cookie) — no new auth modality. See
- * openspec/changes/complete-slack-bundled-connector-coverage for the
- * evidence that these methods are reachable with that credential and are
- * not exposed by slackdump's own CLI.
+ * `SLACK_COOKIE` the `d` cookie) and the same browser-shaped request
+ * posture slackdump uses (derived `d-s` cookie + browser UA) — no new auth
+ * modality. See openspec/changes/complete-slack-bundled-connector-coverage
+ * for the evidence that these methods are reachable with that credential
+ * and are not exposed by slackdump's own CLI.
  */
 
 import { type ConnectorHttpGovernor, createConnectorHttpGovernor } from "../../src/connector-http-governor.ts";
@@ -26,9 +27,32 @@ import type {
 } from "./types.ts";
 
 const API_BASE = "https://slack.com/api/";
-const USER_AGENT = "pdpp-connector-slack/0.5";
+
+function slackBrowserUserAgent(): string {
+  switch (process.platform) {
+    case "darwin":
+      return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36";
+    case "win32":
+      return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36";
+    default:
+      return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36";
+  }
+}
+
+const USER_AGENT = slackBrowserUserAgent();
 
 export const SLACK_API_RETRYABLE_FAILURE_RE = /slack_rate_limited|ECONN|ETIMEDOUT|timeout/i;
+
+/**
+ * Mirror slackdump's client-token cookie shape.
+ *
+ * Slackdump's upstream auth provider sends both the `d` cookie and a derived
+ * `d-s` cookie for client tokens. The latter is generated from the current
+ * Unix timestamp and acts as an expected session freshness marker.
+ */
+export function buildSlackSessionCookieHeader(cookie: string, nowSeconds = Math.floor(Date.now() / 1000)): string {
+  return `d=${cookie}; d-s=${String(nowSeconds - 10)}`;
+}
 
 let httpGovernor: ConnectorHttpGovernor = createConnectorHttpGovernor({
   name: "slack",
@@ -55,7 +79,8 @@ interface SlackApiRawResponse {
  * POST a Slack Web API method with `application/x-www-form-urlencoded`
  * params, authenticated as `token` (matches `rusq/slack`'s `postForm` —
  * the same call shape slackdump's own dependency uses for these methods)
- * plus the `d` session cookie every session-token call requires.
+ * plus the derived session cookie pair (`d` + `d-s`) and browser UA that
+ * Slackdump's auth substrate sends for client tokens.
  */
 async function slackApiPost<T extends { error?: string; ok: boolean }>(
   method: string,
@@ -72,7 +97,7 @@ async function slackApiPost<T extends { error?: string; ok: boolean }>(
           method: "POST",
           headers: {
             "Content-Type": "application/x-www-form-urlencoded",
-            Cookie: `d=${cookie}`,
+            Cookie: buildSlackSessionCookieHeader(cookie),
             "User-Agent": USER_AGENT,
           },
           body: body.toString(),
@@ -100,7 +125,7 @@ async function slackApiPost<T extends { error?: string; ok: boolean }>(
 /**
  * GET a Slack Web API method (query-string params), authenticated with
  * `Authorization: Bearer <token>` (matches `rusq/slack`'s `getResource`)
- * plus the `d` session cookie.
+ * plus the derived session cookie pair (`d` + `d-s`) and browser UA.
  */
 async function slackApiGet<T extends { error?: string; ok: boolean }>(
   method: string,
@@ -116,7 +141,7 @@ async function slackApiGet<T extends { error?: string; ok: boolean }>(
         const res = await fetch(`${API_BASE}${method}?${query}`, {
           headers: {
             Authorization: `Bearer ${token}`,
-            Cookie: `d=${cookie}`,
+            Cookie: buildSlackSessionCookieHeader(cookie),
             "User-Agent": USER_AGENT,
           },
         });
