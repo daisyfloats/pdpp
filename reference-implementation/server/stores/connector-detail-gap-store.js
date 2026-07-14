@@ -452,11 +452,39 @@ export function createSqliteConnectorDetailGapStore() {
           list_cursor_json = excluded.list_cursor_json,
           scope_json = excluded.scope_json,
           reason = excluded.reason,
-          -- §10-A: preserve both 'recovered' and 'terminal' — terminal is sticky,
-          -- a terminalized gap must not be silently resurrected into the
-          -- fillable-pending set by a re-upsert (spec §10-A).
+          -- §10-A: 'terminal' is always sticky — a terminalized gap must not be
+          -- silently resurrected into the fillable-pending set by a re-upsert.
+          -- 'recovered' is sticky ONLY against a re-upsert from the SAME run
+          -- that recovered it (an ordinary-forward-pass re-defer with no new
+          -- attempt evidence, per the original §10-A regression) — i.e. a
+          -- NON-NULL 'recovered_run_id' that matches 'excluded.last_run_id'
+          -- exactly. A NULL 'recovered_run_id' (a run-id-less recovery, e.g.
+          -- the local-collector policy-budget path in
+          -- 'ref-device-exporters.ts:recoverLocalCollectorGap', which marks a
+          -- gap recovered with '{}' — no spine run backs it) carries no
+          -- same-attempt context to compare against, so SQL's 'NULL = x'
+          -- already evaluates false/unmatched for every 'x' here — the row is
+          -- NEVER treated as a same-attempt re-defer and always reopens on the
+          -- next re-upsert. Do not special-case NULL as a stickiness
+          -- wildcard: an earlier revision did 'recovered_run_id IS NULL OR
+          -- ...', which made every run-id-less recovery sticky FOREVER
+          -- (P1 review finding, reproduced locally: a gap recovered via
+          -- 'markGapStatus(id, 'recovered', {})' never reopened on a later
+          -- 'upsertPendingGap' with a real 'lastRunId') — the exact opposite
+          -- of the reopen-on-later-evidence rule this fix exists to enforce.
+          -- A re-upsert from a LATER run (or ANY re-upsert of a null-run-id
+          -- recovery) reopens the row to 'pending': the connector is
+          -- reporting, with fresh attempt evidence, that a previously-closed
+          -- record is missing again — treating that as permanently satisfied
+          -- silently strands it outside both the pending-retry queue and the
+          -- quarantine escalation path forever (live Amazon order_items
+          -- evidence: 12 order ids stuck 'recovered' while DETAIL_COVERAGE
+          -- reported them uncovered on every run for weeks).
           status = CASE
-            WHEN connector_detail_gaps.status IN ('recovered', 'terminal') THEN connector_detail_gaps.status
+            WHEN connector_detail_gaps.status = 'terminal' THEN 'terminal'
+            WHEN connector_detail_gaps.status = 'recovered'
+              AND connector_detail_gaps.recovered_run_id = excluded.last_run_id
+              THEN 'recovered'
             ELSE 'pending'
           END,
           next_attempt_after = excluded.next_attempt_after,
@@ -473,9 +501,14 @@ export function createSqliteConnectorDetailGapStore() {
           list_cursor_json = excluded.list_cursor_json,
           scope_json = excluded.scope_json,
           reason = excluded.reason,
-          -- §10-A: preserve both 'recovered' and 'terminal' — terminal is sticky.
+          -- §10-A: see the mirrored ON CONFLICT(gap_id) branch above for the
+          -- reopen-on-later-run rationale and the NULL-recovered_run_id
+          -- non-wildcard rule (a run-id-less recovery is never same-attempt).
           status = CASE
-            WHEN connector_detail_gaps.status IN ('recovered', 'terminal') THEN connector_detail_gaps.status
+            WHEN connector_detail_gaps.status = 'terminal' THEN 'terminal'
+            WHEN connector_detail_gaps.status = 'recovered'
+              AND connector_detail_gaps.recovered_run_id = excluded.last_run_id
+              THEN 'recovered'
             ELSE 'pending'
           END,
           next_attempt_after = excluded.next_attempt_after,
@@ -716,11 +749,37 @@ export function createPostgresConnectorDetailGapStore() {
           list_cursor_json = EXCLUDED.list_cursor_json,
           scope_json = EXCLUDED.scope_json,
           reason = EXCLUDED.reason,
-          -- §10-A: preserve both 'recovered' and 'terminal' — terminal is sticky,
-          -- a terminalized gap must not be silently resurrected into the
-          -- fillable-pending set by a re-upsert (spec §10-A).
+          -- §10-A: 'terminal' is always sticky — a terminalized gap must not be
+          -- silently resurrected into the fillable-pending set by a re-upsert.
+          -- 'recovered' is sticky ONLY against a re-upsert from the SAME run
+          -- that recovered it (an ordinary-forward-pass re-defer with no new
+          -- attempt evidence, per the original §10-A regression) — i.e. a
+          -- NON-NULL 'recovered_run_id' that matches 'EXCLUDED.last_run_id'
+          -- exactly. A NULL 'recovered_run_id' (a run-id-less recovery, e.g.
+          -- the local-collector policy-budget path in
+          -- 'ref-device-exporters.ts:recoverLocalCollectorGap', which marks a
+          -- gap recovered with '{}' — no spine run backs it) carries no
+          -- same-attempt context to compare against, so SQL's 'NULL = x'
+          -- already evaluates false/unmatched for every 'x' here — the row is
+          -- NEVER treated as a same-attempt re-defer and always reopens on the
+          -- next re-upsert. Do not special-case NULL as a stickiness
+          -- wildcard: an earlier revision did 'recovered_run_id IS NULL OR
+          -- ...', which made every run-id-less recovery sticky FOREVER
+          -- (P1 review finding) — the exact opposite of the reopen-on-later-
+          -- evidence rule this fix exists to enforce. A re-upsert from a
+          -- LATER run (or ANY re-upsert of a null-run-id recovery) reopens
+          -- the row to 'pending': the connector is reporting, with fresh
+          -- attempt evidence, that a previously-closed record is missing
+          -- again — treating that as permanently satisfied silently strands
+          -- it outside both the pending-retry queue and the quarantine
+          -- escalation path forever (live Amazon order_items evidence: 12
+          -- order ids stuck 'recovered' while DETAIL_COVERAGE reported them
+          -- uncovered on every run for weeks).
           status = CASE
-            WHEN connector_detail_gaps.status IN ('recovered', 'terminal') THEN connector_detail_gaps.status
+            WHEN connector_detail_gaps.status = 'terminal' THEN 'terminal'
+            WHEN connector_detail_gaps.status = 'recovered'
+              AND connector_detail_gaps.recovered_run_id = EXCLUDED.last_run_id
+              THEN 'recovered'
             ELSE 'pending'
           END,
           next_attempt_after = EXCLUDED.next_attempt_after,

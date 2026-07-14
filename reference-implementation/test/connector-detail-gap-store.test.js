@@ -348,6 +348,79 @@ test('connector detail gap store upserts pending gaps, updates status, and redac
   assert.equal(recovered.recovered_run_id, 'run_b');
 }));
 
+// P1 review finding (independent review of commit 5712f3afe): a gap recovered
+// with NO run id (e.g. `markGapStatus(id, 'recovered', {})`, the shape
+// `ref-device-exporters.ts:recoverLocalCollectorGap` uses for the
+// local-collector policy-budget drain — no spine run backs that recovery)
+// stayed sticky FOREVER under an earlier revision's
+// `recovered_run_id IS NULL OR recovered_run_id = excluded.last_run_id`
+// clause, because NULL made the OR branch match unconditionally. A NULL
+// `recovered_run_id` carries no same-attempt run context to compare against,
+// so it must never behave as a stickiness wildcard — every re-upsert of such
+// a row (which the runtime's own DETAIL_GAP handler always issues with a
+// real, non-null `lastRunId`) is definitionally later, independent evidence
+// and must reopen the row to `pending`.
+test('a gap recovered with NO run id reopens to pending on any later re-upsert (does not stay sticky forever)', withTempDb(async () => {
+  const store = createSqliteConnectorDetailGapStore();
+  const seeded = await store.upsertPendingGap({
+    connectorId: 'claude-code',
+    connectorInstanceId: 'cin_local_device',
+    stream: 'local-collector/policy_budget',
+    recordKey: 'budget_window_1',
+    detailLocator: { kind: 'local_collector.policy_budget' },
+    reason: 'policy_budget',
+  });
+  // Run-id-less recovery: the local-collector policy-budget drain path calls
+  // markGapStatus(id, 'recovered', {}) with no runId.
+  const recovered = await store.markGapStatus(seeded.gap_id, 'recovered', {});
+  assert.equal(recovered.status, 'recovered');
+  assert.equal(recovered.recovered_run_id, null, 'no run id was supplied, so recovered_run_id stays null');
+
+  // A LATER, independent event re-upserts the SAME identity with a real run
+  // id (the shape a genuine connector run, or a second local-collector
+  // heartbeat cycle with fresh evidence, would produce).
+  const reupserted = await store.upsertPendingGap({
+    connectorId: 'claude-code',
+    connectorInstanceId: 'cin_local_device',
+    stream: 'local-collector/policy_budget',
+    recordKey: 'budget_window_1',
+    detailLocator: { kind: 'local_collector.policy_budget' },
+    reason: 'policy_budget',
+    discoveredRunId: 'run_later',
+    lastRunId: 'run_later',
+  });
+  assert.equal(reupserted.gap_id, seeded.gap_id, 'same identity — same row');
+  assert.equal(reupserted.status, 'pending', 'a null-recovered_run_id row must reopen on any later re-upsert, not stay sticky forever');
+  assert.equal(reupserted.recovered_run_id, null, 'the null recovered_run_id from the original recovery is left as-is (not overwritten by the SET clause)');
+}));
+
+test('a gap recovered with NO run id, then re-upserted with ALSO no run id, still reopens (never a wildcard match)', withTempDb(async () => {
+  const store = createSqliteConnectorDetailGapStore();
+  const seeded = await store.upsertPendingGap({
+    connectorId: 'claude-code',
+    connectorInstanceId: 'cin_local_device',
+    stream: 'local-collector/policy_budget',
+    recordKey: 'budget_window_2',
+    detailLocator: { kind: 'local_collector.policy_budget' },
+    reason: 'policy_budget',
+  });
+  await store.markGapStatus(seeded.gap_id, 'recovered', {});
+
+  // Even a second run-id-less re-upsert (lastRunId also null/absent) must NOT
+  // be treated as matching the stored NULL recovered_run_id — SQL NULL never
+  // equals NULL, so there is no same-attempt context to protect here either.
+  const reupserted = await store.upsertPendingGap({
+    connectorId: 'claude-code',
+    connectorInstanceId: 'cin_local_device',
+    stream: 'local-collector/policy_budget',
+    recordKey: 'budget_window_2',
+    detailLocator: { kind: 'local_collector.policy_budget' },
+    reason: 'policy_budget',
+  });
+  assert.equal(reupserted.gap_id, seeded.gap_id);
+  assert.equal(reupserted.status, 'pending', 'a null-vs-null recovered_run_id comparison must not be treated as a stickiness match');
+}));
+
 test('listPendingGaps returns only retry-eligible pending gaps', withTempDb(async () => {
   const store = createSqliteConnectorDetailGapStore();
   const now = '2026-07-06T12:00:00.000Z';

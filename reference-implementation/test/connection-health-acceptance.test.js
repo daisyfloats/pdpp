@@ -1222,6 +1222,110 @@ test('§10-C control: source_unavailable login outage does NOT manufacture a cre
   assert.equal(snap.forward_disposition, 'resumable');
 });
 
+test('§10-C control: a login-flow stall with a competing manual_action gap does NOT manufacture a credential prompt', () => {
+  // Live evidence: USAA connection cin_a8ec... run_1783787246728 (2026-07-11,
+  // read via docker exec pdpp-postgres-1 psql, metadata only). The credential
+  // store shows this connection's credential as `status: active`,
+  // `rejected_at`/`rejection_reason` both null — never actually rejected. The
+  // SAME run's known_gaps array carries two entries for the SAME underlying
+  // failure: an `interaction_required`/`manual_action_required` gap (the
+  // connector's own, more specific classification — its message
+  // self-describes "this exact failure has recurred") and a generic
+  // `run_failed` gap whose message merely CONTAINS the substring
+  // "session_failed" (from the connector-neutral `establishSession` terminal-
+  // error builder, `${name}_session_failed: ${message}`) with a
+  // `refresh_credentials` recovery_hint. Before this fix, the second gap's
+  // recovery_hint alone was enough to fabricate a `credentials_required`
+  // reason and render "Reconnect this account" — even though the credential
+  // was never rejected and a more specific sibling gap already existed.
+  const run = failedRun({
+    failure_reason: 'connector_reported_failed',
+    known_gaps: [
+      {
+        kind: 'interaction_required',
+        reason: 'interaction_timeout',
+        stream: null,
+        severity: 'actionable',
+        message:
+          "USAA could not finish sign-in automatically; open the browser to continue. PDPP resumes when sign-in succeeds. USAA's page reported its own system as unavailable, but this exact failure has recurred.",
+        recovery_hint: { action: 'manual_action_required', retryable: false },
+      },
+      {
+        kind: 'run_failed',
+        reason: 'connector_reported_failed',
+        stream: null,
+        severity: 'actionable',
+        message: 'usaa_session_failed: USAA login stalled after Next click (url=https://www.usaa.com/my/logon)',
+        recovery_hint: { action: 'refresh_credentials', retryable: false },
+      },
+      {
+        kind: 'checkpoint_commit',
+        reason: 'not_committed',
+        stream: null,
+        severity: 'actionable',
+        message: 'Staged stream state was not committed',
+        recovery_hint: { action: 'retry_by_runtime', retryable: true },
+      },
+    ],
+  });
+  const snap = projectConnectorSummaryConnectionHealth({
+    freshness: FRESH,
+    lastRun: run,
+    lastSuccessfulRun: null,
+    credential: { capable: true, present: true, rejected: false },
+    schedule: { enabled: true },
+  });
+  const credentialCondition = snap.conditions?.find((c) => c.type === 'CredentialsValid' && c.status === 'false');
+  assert.equal(
+    credentialCondition,
+    undefined,
+    'a login-flow stall with a competing manual_action gap must NOT manufacture a credential/reconnect prompt for an active, non-rejected credential',
+  );
+});
+
+test('§10-C control: a genuine 401/403 auth failure still drives a credential prompt EVEN alongside a competing manual_action gap', () => {
+  // Evidence-specific guard against over-correction: a competing
+  // manual_action gap must defer to a DEFINITIVE credential-rejection signal
+  // (401/403/authentication_error/credential_rejected/invalid_token), never
+  // suppress one. This is the control the memory/task instruction calls for —
+  // do not broadly suppress authentication_error or credential reasons when
+  // current credentials are actually invalid.
+  const run = failedRun({
+    failure_reason: 'connector_reported_failed',
+    known_gaps: [
+      {
+        kind: 'interaction_required',
+        reason: 'interaction_timeout',
+        stream: null,
+        severity: 'actionable',
+        message: 'Manual action requested for an unrelated interactive step.',
+        recovery_hint: { action: 'manual_action_required', retryable: false },
+      },
+      {
+        kind: 'run_failed',
+        reason: 'connector_reported_failed',
+        stream: null,
+        severity: 'actionable',
+        message: 'apiFetch got 401 on GET /accounts (auth - not retryable)',
+        recovery_hint: { action: 'refresh_credentials', retryable: false },
+      },
+    ],
+  });
+  const snap = projectConnectorSummaryConnectionHealth({
+    freshness: FRESH,
+    lastRun: run,
+    lastSuccessfulRun: null,
+    credential: { capable: true, present: true, rejected: false },
+    schedule: { enabled: true },
+  });
+  const credentialCondition = snap.conditions?.find((c) => c.type === 'CredentialsValid' && c.status === 'false');
+  assert.ok(
+    credentialCondition,
+    'a definitive 401 signal must still drive a credential prompt even alongside a competing manual_action gap',
+  );
+  assert.equal(credentialCondition.remediation?.action, 'refresh_credentials');
+});
+
 // ─── Per-Stream Evidence Carry-Forward: proof-age freshness anchor ─────────
 //
 // design.md "Connection Rollup Honesty" / "Per-Stream Evidence Carry-Forward":

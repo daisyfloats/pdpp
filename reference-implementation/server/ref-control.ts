@@ -1823,6 +1823,40 @@ const GENERIC_TERMINAL_FAILURE_REASONS: ReadonlySet<string> = new Set([
   "unknown",
 ]);
 
+// A known-gap recovery-hint action that is a MORE SPECIFIC, connector-emitted
+// classification of "what the owner must do" than a generic credential-reject
+// inference: the connector itself identified this as an interactive/manual
+// step (OTP, a stalled login flow, a captcha) rather than a proven-dead
+// credential. Live evidence (USAA `run_1783787246728`): the SAME run emits
+// BOTH an `interaction_required`/`manual_action_required` gap (self-describing
+// "this exact failure has recurred") AND a generic `run_failed` gap whose
+// message happens to contain "session_failed" and whose recovery_hint is
+// `refresh_credentials` — the two known_gaps disagree about the same failure.
+// `manual_action_required`/`interaction_required` is the connector's own,
+// more-specific read; deferring to it here (rather than manufacturing a
+// `credentials_required`/`session_required` reason from the generic sibling
+// gap) is what stops `credentialsValidCondition` from rendering
+// "Reconnect this account" for a credential that was never actually rejected.
+const OWNER_INTERACTION_RECOVERY_ACTIONS: ReadonlySet<string> = new Set(["manual_action_required"]);
+const OWNER_INTERACTION_GAP_KINDS: ReadonlySet<string> = new Set(["interaction_required"]);
+
+function hasCompetingOwnerInteractionGap(knownGaps: readonly unknown[]): boolean {
+  for (const gap of knownGaps) {
+    if (!gap || typeof gap !== "object" || Array.isArray(gap)) {
+      continue;
+    }
+    const kind = (gap as { kind?: unknown }).kind;
+    const recoveryAction = (gap as { recovery_hint?: { action?: unknown } }).recovery_hint?.action;
+    if (
+      (typeof kind === "string" && OWNER_INTERACTION_GAP_KINDS.has(kind)) ||
+      (typeof recoveryAction === "string" && OWNER_INTERACTION_RECOVERY_ACTIONS.has(recoveryAction))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * §10-C: recover a credential-specific reason from a run whose top-level
  * `failure_reason` is a GENERIC placeholder (e.g. `connector_reported_failed`)
@@ -1831,8 +1865,13 @@ const GENERIC_TERMINAL_FAILURE_REASONS: ReadonlySet<string> = new Set([
  * the gap proves so the downstream `isCredentialReason` gate can preserve the
  * repair surface (browser session vs stored credential) instead of collapsing a
  * session repair into a credential update.
- * Returns `null` when the failure_reason is already specific (left untouched) or
- * no known-gap signals credentials.
+ * Returns `null` when the failure_reason is already specific (left untouched),
+ * a competing owner-interaction gap in the SAME known_gaps array already
+ * classifies this failure more specifically (manual_action/interaction, not a
+ * proven credential rejection — evidence-specific: this does NOT suppress a
+ * genuine `authentication_error`/401/403/credential-rejected signal, only
+ * defers to an explicit sibling gap that is itself present this run), or no
+ * known-gap signals credentials.
  */
 function credentialReasonFromGenericFailure(run: ConnectorRunSummary | null): string | null {
   if (!run) {
@@ -1847,6 +1886,7 @@ function credentialReasonFromGenericFailure(run: ConnectorRunSummary | null): st
   ) {
     return null;
   }
+  const competingOwnerInteraction = hasCompetingOwnerInteractionGap(run.known_gaps);
   for (const gap of run.known_gaps) {
     if (!gap || typeof gap !== "object" || Array.isArray(gap)) {
       continue;
@@ -1860,11 +1900,49 @@ function credentialReasonFromGenericFailure(run: ConnectorRunSummary | null): st
     if (isSourceUnavailableMessage(message)) {
       continue;
     }
+    // A genuine, definitive credential signal (401/403/explicit
+    // credential-rejected/invalid-token language) always wins, even alongside
+    // a competing manual_action gap — a real rejected credential is never
+    // suppressed. Only the WEAKER signals (a bare `refresh_credentials`
+    // recovery_hint with no definitive auth-failure message, or a
+    // `session_failed`-shaped message with no definitive marker) defer to a
+    // more specific sibling gap when one exists.
+    if (isDefinitiveAuthFailureMessage(message)) {
+      return browserSessionReasonFromAuthMessage(message) ?? "credentials_required";
+    }
+    if (competingOwnerInteraction) {
+      continue;
+    }
     if (recoveryAction === "refresh_credentials" || isAuthFailureMessage(message)) {
       return browserSessionReasonFromAuthMessage(message) ?? "credentials_required";
     }
   }
   return null;
+}
+
+/**
+ * True only for an UNAMBIGUOUS, provably-dead-credential signal: an explicit
+ * HTTP 401/403 status or an explicit credential-rejected marker in the
+ * message text. Distinct from the broader `isAuthFailureMessage` (which also
+ * matches softer, ambiguous markers like "session_failed" that a login-flow
+ * stall can trigger just as easily as a genuinely dead session) — this
+ * stricter check is what a competing manual_action gap is allowed to defer
+ * to without risking suppression of a real credential rejection.
+ */
+function isDefinitiveAuthFailureMessage(message: unknown): boolean {
+  if (typeof message !== "string" || message.length === 0) {
+    return false;
+  }
+  const text = message.toLowerCase();
+  return (
+    text.includes("401") ||
+    text.includes("403") ||
+    text.includes("authentication_error") ||
+    text.includes("credential_rejected") ||
+    text.includes("invalid_token") ||
+    text.includes("unauthorized") ||
+    text.includes("forbidden")
+  );
 }
 
 /**
