@@ -36,6 +36,28 @@ test("pickSearchDisplayTimestamp falls back to emitted time when record time is 
   );
 });
 
+test("pickSearchDisplayTimestamp is non-semantic when the stream declares no time field at all (Gmail labels case)", () => {
+  // Gmail's `labels` stream has no consent_time_field/cursor_field declared (the
+  // IMAP LIST response carries no label creation/modification timestamp) — the
+  // manifest correctly omits both, so `metadata` itself is null here, not just
+  // missing the fields on `data`. Regression guard for the bug where a stale
+  // label re-collected moments ago rendered as if "6 minutes ago" were its own
+  // age, when it is really just-now ingestion time.
+  assert.deepEqual(
+    pickSearchDisplayTimestamp({
+      data: { name: "Uniwrap", canonical_name: "uniwrap" },
+      emittedAt: "2026-07-13T12:00:00Z",
+      metadata: null,
+    }),
+    {
+      emittedAt: "2026-07-13T12:00:00Z",
+      isSemantic: false,
+      label: "emitted",
+      value: "2026-07-13T12:00:00Z",
+    }
+  );
+});
+
 test("lookupSearchTimestampMetadata returns null when connector id is not in the map", () => {
   const metadata = new Map([
     [searchTimestampMetadataKey("codex", "messages"), { consent_time_field: "timestamp", cursor_field: "timestamp" }],

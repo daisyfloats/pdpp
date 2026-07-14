@@ -156,6 +156,11 @@ test("recent feed: a chatgpt/messages row renders a TITLED card (title=content, 
   const entry = data.feed[0];
   assert.ok(entry, "feed entry present");
   assert.ok(entry.preview, "feed entry MUST carry a preview (it was undefined/generic before the fix)");
+  assert.equal(
+    entry.displayIsSemantic,
+    true,
+    "a server-provided semantic_time remains semantic even when local timestamp metadata is absent"
+  );
 
   // THE FIX: the declared content→primary-title role drives a content card whose
   // title is the CONTENT value — not a generic "Id: <record_key>" card. The kind is

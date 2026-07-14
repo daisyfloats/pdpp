@@ -57,8 +57,12 @@ const HEADER_FULL_STREAM_USES_HELPER_RE =
 const ROW_ACTION_LABEL_RE = /<span className="rr-x-row__action">\{actionLabel\}<\/span>/;
 // R2: feed rows MUST render a per-record time-of-day in the LIVE FeedRow (the
 // console renders explore-canvas.tsx FeedRow, not the operator-ui card). Pin the
-// <Timestamp precision="time" value={entry.displayAt}> render + its CSS treatment.
-const ROW_TIME_RENDER_RE = /<Timestamp className="rr-x-row__time" precision="time" value=\{entry\.displayAt\} \/>/;
+// semantic contract: the row carries the time wrapper, labels non-semantic rows
+// as "ingested", and still renders a `precision="time"` Timestamp. Keep the
+// assertions loose enough to tolerate JSX reshaping.
+const ROW_TIME_CONTAINER_RE = /<span className="rr-x-row__time">/;
+const ROW_TIME_QUALIFIER_RE = /entry\.displayIsSemantic \? null : <span className="text-muted-foreground">ingested <\/span>/;
+const ROW_TIME_TIMESTAMP_RE = /<Timestamp precision="time" value=\{entry\.displayAt\} \/>/;
 const ROW_TIME_CSS_RE = /\.rr-x-row__time\s*\{/;
 // Future-dated records (e.g. YNAB future budget months) must NOT sit above today:
 // the recent timeline partitions them into a collapsed "Upcoming" section. Pin the
@@ -533,11 +537,9 @@ test("Explore rows expose visible inspect/open selection affordances", async () 
   const css = await readFile(COMPONENTS_CSS_FILE, "utf8");
 
   assert.match(src, ROW_ACTION_LABEL_RE, "feed rows must show the owner what a row action does");
-  assert.match(
-    src,
-    ROW_TIME_RENDER_RE,
-    "feed rows must render a per-record time-of-day (R2: Tim's 'no timestamp on the row')"
-  );
+  assert.match(src, ROW_TIME_CONTAINER_RE, "feed rows must keep the dedicated time wrapper");
+  assert.match(src, ROW_TIME_QUALIFIER_RE, "non-semantic rows must be labelled as ingested");
+  assert.match(src, ROW_TIME_TIMESTAMP_RE, "feed rows must render a per-record time-of-day");
   assert.match(css, ROW_TIME_CSS_RE, "the per-record row time must have a visible CSS treatment");
   assert.match(
     src,

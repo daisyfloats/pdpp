@@ -181,6 +181,7 @@ function fakeEntry(displayAt: string, recordId: string): ExplorerFeedEntry {
     recordId,
     emittedAt: displayAt,
     displayAt,
+    displayIsSemantic: false,
   };
 }
 

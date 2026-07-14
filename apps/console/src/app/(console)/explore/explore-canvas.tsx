@@ -1950,8 +1950,15 @@ function FeedRow({
         </span>
       </span>
       {/* Time right-aligned, abbreviated, recede-able (W1). The day header carries the
-          DATE, so the row carries the TIME (Slack/iMessage/Outlook pattern). */}
-      <Timestamp className="rr-x-row__time" precision="time" value={entry.displayAt} />
+          DATE, so the row carries the TIME (Slack/iMessage/Outlook pattern). When the
+          stream declares no semantic/authored time field (e.g. Gmail labels, which have
+          no API-provided creation date), `displayAt` is ingestion time — label it
+          "ingested" so it is never mistaken for the record's own event/creation time,
+          matching the source-detail and stream-list views (record-timestamps.ts). */}
+      <span className="rr-x-row__time">
+        {entry.displayIsSemantic ? null : <span className="text-muted-foreground">ingested </span>}
+        <Timestamp precision="time" value={entry.displayAt} />
+      </span>
       <span className="rr-x-row__action">{actionLabel}</span>
     </>
   );

@@ -679,14 +679,17 @@ function timelineRecordToEntry(
   // metadata is the seam that silently showed emitted_at when the per-connector
   // metadata lookup missed (the canonical-connector-key bug). Fall back to the local
   // derivation only when an older server omits semantic_time.
-  const displayValue =
-    typeof rec.semantic_time === "string" && rec.semantic_time.length > 0
-      ? rec.semantic_time
-      : pickSearchDisplayTimestamp({
-          data,
-          emittedAt: rec.emitted_at,
-          metadata: lookupSearchTimestampMetadata(timestampMetadata, rec.connector_id, rec.stream),
-        }).value;
+  // The server's semantic_time is authoritative. When an older server omits it,
+  // the local manifest-derived timestamp determines whether the fallback is
+  // semantic or merely the ingestion timestamp.
+  const localDisplay = pickSearchDisplayTimestamp({
+    data,
+    emittedAt: rec.emitted_at,
+    metadata: lookupSearchTimestampMetadata(timestampMetadata, rec.connector_id, rec.stream),
+  });
+  const serverSemanticTime =
+    typeof rec.semantic_time === "string" && rec.semantic_time.length > 0 ? rec.semantic_time : null;
+  const displayValue = serverSemanticTime ?? localDisplay.value;
   // Resolve connection identity from the known summaries (best-effort).
   // F3 fix: prefer matching by connector_instance_id (connection INSTANCE) so a
   // record whose connector_id (type) is "amazon" resolves to the specific Amazon
@@ -715,6 +718,7 @@ function timelineRecordToEntry(
     recordId: rec.record_key,
     emittedAt: rec.emitted_at,
     displayAt: displayValue,
+    displayIsSemantic: serverSemanticTime !== null || localDisplay.isSemantic,
     // No `summary`: a body-backed timeline row renders from declared-role `preview`
     // slots (rowPrimary/rowSecondary), never the old field-name-guessing summarize().
     kind,
@@ -1236,6 +1240,11 @@ function toTimeRangeEntry({
     recordId,
     emittedAt,
     displayAt: new Date(ms).toISOString(),
+    // Always semantic: this path only runs for streams with a declared
+    // consent_time_field (see timeRangeStreamTargets), and only when that
+    // field resolved to a valid timestamp on this record (the `ms === null`
+    // guard above).
+    displayIsSemantic: true,
     // No `summary`: this body-backed row renders from declared-role `preview` slots.
     kind,
     preview: buildRecordPreview(kind, data, declaredFieldTypes, declaredFieldRoles) ?? undefined,
@@ -1593,6 +1602,7 @@ async function loadMostRecentSingleStream(
       recordId: hit.record_key,
       emittedAt: hit.emitted_at,
       displayAt: display.value,
+      displayIsSemantic: display.isSemantic,
       // The matched-text excerpt for this search hit — a clearly-labelled secondary in
       // the row, NEVER a faked title. Absent when the server returns no snippet (the row
       // then shows the neutral record id, which is honest for a bodyless retrieval hit).
@@ -1945,6 +1955,7 @@ async function loadSearchFeed(
         recordId: hit.record_key,
         emittedAt: hit.emitted_at,
         displayAt: display.value,
+        displayIsSemantic: display.isSemantic,
         // The matched-text excerpt for this search hit — a clearly-labelled secondary in
         // the row, NEVER a faked title. Absent when the server returns no snippet (the row
         // then shows the neutral record id, which is honest for a bodyless retrieval hit).
@@ -2016,6 +2027,7 @@ async function loadSearchFeed(
       recordId: hit.record_key,
       emittedAt: hit.emitted_at,
       displayAt: display.value,
+      displayIsSemantic: display.isSemantic,
       // The matched-text excerpt for this search hit — a clearly-labelled secondary in
       // the row, NEVER a faked title. Absent when the server returns no snippet (the row
       // then shows the neutral record id, which is honest for a bodyless retrieval hit).

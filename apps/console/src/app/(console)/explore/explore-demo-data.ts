@@ -41,6 +41,7 @@ export function buildExploreDemoData(): RecordsExplorerData {
         connectionId: "cin_demo_chatgpt_work",
         connectorId: "chatgpt",
         displayAt: "2026-07-01T11:58:00.000Z",
+        displayIsSemantic: true,
         emittedAt: "2026-07-01T11:58:01.000Z",
         kind: "message",
         preview: {
@@ -57,6 +58,7 @@ export function buildExploreDemoData(): RecordsExplorerData {
         connectionId: "cin_demo_amazon_home",
         connectorId: "amazon",
         displayAt: "2026-06-29T18:20:00.000Z",
+        displayIsSemantic: true,
         emittedAt: "2026-06-29T20:57:21.000Z",
         kind: "generic",
         preview: {
@@ -76,6 +78,7 @@ export function buildExploreDemoData(): RecordsExplorerData {
         connectionId: "cin_demo_chatgpt_work",
         connectorId: "chatgpt",
         displayAt: "2026-06-28T15:30:00.000Z",
+        displayIsSemantic: true,
         emittedAt: "2026-06-28T15:30:01.000Z",
         kind: "message",
         preview: {
@@ -164,6 +167,7 @@ export function buildExploreDemoData(): RecordsExplorerData {
         connectionId: "cin_demo_calendar",
         connectorId: "calendar",
         displayAt: "2026-07-03T16:00:00.000Z",
+        displayIsSemantic: true,
         emittedAt: "2026-07-01T12:00:00.000Z",
         kind: "event",
         preview: {

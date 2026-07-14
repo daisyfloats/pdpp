@@ -22,9 +22,6 @@ export type TimelineSubject = "grant" | "trace" | "run";
 /**
  * Derives a yyyy-mm-dd date window from the first and last event's occurred_at.
  * Returns null when no events are present or timestamps are missing.
- * Gap: does not carry connection identity — Explore will show all records in
- * the window across all connections. A future slice can thread connection_id
- * once the timeline envelope exposes it.
  */
 function exploreWindowFromEnvelope(envelope: TimelineEnvelope): { since: string; until: string } | null {
   const timestamps = envelope.events.map((e) => e.occurred_at).filter((t): t is string => Boolean(t));
@@ -44,6 +41,53 @@ function exploreWindowFromEnvelope(envelope: TimelineEnvelope): { since: string;
   const untilMs = new Date(lastDay).getTime() + 24 * 60 * 60 * 1000;
   const until = new Date(untilMs).toISOString().slice(0, 10);
   return { since, until };
+}
+
+/**
+ * Derives the connection ids scoped to this timeline's events.
+ *
+ * `event.source.id` is the connector TYPE (e.g. "github"), not a connection
+ * instance — the real per-connection identity on a run/grant/trace timeline
+ * event lives in `event.data.connector_instance_id` (see the run lifecycle
+ * fixtures in `reference-implementation/test/spine-run-summary-status.test.js`),
+ * with `event.data.connection_id` as an equivalent alias some emitters use
+ * instead. Returns `[]` (no connection scoping) when neither is present —
+ * e.g. grant/trace timelines whose events legitimately span connections.
+ */
+export function connectionIdsFromEnvelope(envelope: TimelineEnvelope): string[] {
+  const ids = new Set<string>();
+  for (const event of envelope.events) {
+    const connectorInstanceId = event.data.connector_instance_id;
+    const connectionId = event.data.connection_id;
+    if (typeof connectorInstanceId === "string" && connectorInstanceId.length > 0) {
+      ids.add(connectorInstanceId);
+    } else if (typeof connectionId === "string" && connectionId.length > 0) {
+      ids.add(connectionId);
+    }
+  }
+  return Array.from(ids);
+}
+
+/** Derives the stream names carried on this timeline's per-record events. */
+export function streamsFromEnvelope(envelope: TimelineEnvelope): string[] {
+  return Array.from(new Set(envelope.events.flatMap((e) => (e.stream_id ? [e.stream_id] : []))));
+}
+
+export function exploreHrefFromEnvelope(routes: Routes, envelope: TimelineEnvelope): string | null {
+  const exploreWindow = exploreWindowFromEnvelope(envelope);
+  const connectionIds = connectionIdsFromEnvelope(envelope);
+  const streams = streamsFromEnvelope(envelope);
+  // Stream ids further narrow the Explore query when present, but the safe
+  // scoped link only requires connection identity plus the derived time window.
+  if (!(exploreWindow && connectionIds.length > 0)) {
+    return null;
+  }
+  return buildExplorerHref(routes, {
+    since: exploreWindow.since,
+    until: exploreWindow.until,
+    connectionIds,
+    streams: streams.length > 0 ? streams : undefined,
+  });
 }
 
 interface PivotKind {
@@ -114,10 +158,7 @@ export function TimelineDetailView({
       />
 
       {(() => {
-        const exploreWindow = exploreWindowFromEnvelope(envelope);
-        const exploreHref = exploreWindow
-          ? buildExplorerHref(routes, { since: exploreWindow.since, until: exploreWindow.until })
-          : null;
+        const exploreHref = exploreHrefFromEnvelope(routes, envelope);
         const hasPivots = pivots.length > 0;
         if (!(hasPivots || exploreHref)) {
           return null;

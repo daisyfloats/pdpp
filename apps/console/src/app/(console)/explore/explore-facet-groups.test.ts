@@ -24,6 +24,7 @@ function entry(connectionId: string, stream: string): ExplorerFeedEntry {
     connectionId,
     connectorId: stream,
     displayAt: "2026-06-22T00:00:00.000Z",
+    displayIsSemantic: false,
     emittedAt: "2026-06-22T00:00:00.000Z",
     recordId: `${connectionId}:${stream}:${Math.random()}`,
     stream,

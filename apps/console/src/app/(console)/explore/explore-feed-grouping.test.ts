@@ -41,6 +41,7 @@ function entry(
     connectionId,
     connectorId: opts.connectorId ?? "whatsapp",
     displayAt: opts.displayAt ?? "2026-06-19T12:00:00Z",
+    displayIsSemantic: false,
     emittedAt: opts.displayAt ?? "2026-06-19T12:00:00Z",
     recordId: opts.recordId ?? "rec_1",
     stream: opts.stream ?? "messages",
