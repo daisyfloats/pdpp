@@ -1,5 +1,6 @@
 {
   "protocol_version": "0.1.0",
+  "connector_id": "https://registry.pdpp.org/connectors/heb",
   "connector_key": "heb",
   "version": "0.1.0",
   "display_name": "H-E-B",

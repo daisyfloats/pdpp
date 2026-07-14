@@ -44,6 +44,7 @@ interface Manifest {
     public_listing?: PublicListing;
     refresh_policy?: RefreshPolicy;
   };
+  connector_id?: unknown;
   runtime_requirements?: {
     bindings?: { local_device?: { required?: unknown } };
   };
@@ -104,6 +105,27 @@ test("manifests with listed=false declare a hidden-by-design status", () => {
     offenders,
     [],
     `manifests with listed=false must declare status="unproven" or "deprecated_upstream": ${offenders.join(", ")}`
+  );
+});
+
+test("listed manifests declare a top-level connector_id for auto-registration", () => {
+  // `register-all` and live manifest reconciliation both consume
+  // `connector_id`. A public listing that is only keyed by `connector_key`
+  // is not auto-registerable and will be skipped by the reconciliation path.
+  const offenders: string[] = [];
+  for (const name of MANIFEST_NAMES) {
+    const manifest = readManifest(name);
+    if (manifest.capabilities?.public_listing?.listed !== true) {
+      continue;
+    }
+    if (typeof manifest.connector_id !== "string" || !manifest.connector_id.trim()) {
+      offenders.push(name);
+    }
+  }
+  assert.deepEqual(
+    offenders,
+    [],
+    `manifests with public_listing.listed=true must declare a top-level connector_id so they can auto-register and reconcile: ${offenders.join(", ")}`
   );
 });
 
