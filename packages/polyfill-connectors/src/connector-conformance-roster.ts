@@ -29,6 +29,7 @@ export const PRODUCTION_READY_CONNECTORS: Record<string, { testFile: string }> =
   codex: { testFile: "connectors/codex/integration.test.ts" },
   github: { testFile: "connectors/github/parsers.test.ts" },
   gmail: { testFile: "connectors/gmail/integration.test.ts" },
+  heb: { testFile: "connectors/heb/index.test.ts" },
   google_maps: { testFile: "connectors/google_maps/parsers.test.ts" },
   google_maps_data_portability: { testFile: "connectors/google_maps_data_portability/api.test.ts" },
   notion: { testFile: "connectors/notion/schemas.test.ts" },
@@ -49,7 +50,6 @@ export const PRODUCTION_READY_CONNECTORS: Record<string, { testFile: string }> =
 export const KNOWN_SCAFFOLD_CONNECTORS = [
   "anthropic",
   "doordash",
-  "heb",
   "linkedin",
   "loom",
   "meta",

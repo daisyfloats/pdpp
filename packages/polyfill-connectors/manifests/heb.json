@@ -1,8 +1,6 @@
 {
   "protocol_version": "0.1.0",
-  "connector_id": "https://registry.pdpp.org/connectors/heb",
   "connector_key": "heb",
-  "manifest_uri": "https://registry.pdpp.org/connectors/heb",
   "version": "0.1.0",
   "display_name": "H-E-B",
   "runtime_requirements": {
@@ -21,25 +19,26 @@
     ],
     "refresh_policy": {
       "recommended_mode": "manual",
-      "minimum_interval_seconds": 3600,
+      "minimum_interval_seconds": 7200,
       "interaction_posture": "manual_action_likely",
       "rate_limit_sensitivity": "medium",
       "bot_detection_sensitivity": "high",
-      "background_safe": false,
-      "rationale": "H-E-B order history is browser-scraped; treat as manual to avoid lockouts and 2FA loops."
+      "background_safe": true,
+      "assisted_after_owner_auth": true,
+      "rationale": "H-E-B is fronted by Imperva Incapsula; manual by default because sign-in and bot challenges are common. Parsers are verified against real logged-in heb.com DOM (order list + order detail). background_safe:true makes background scheduling available once the owner opts in after authenticating; recommended_mode stays manual so it never auto-runs unattended."
     },
     "public_listing": {
-      "listed": false,
-      "status": "unproven"
+      "listed": true,
+      "status": "needs_human_auth"
     }
   },
   "streams": [
     {
       "name": "orders",
-      "description": "H-E-B curbside/delivery orders (in-store purchases not included).",
+      "description": "H-E-B curbside/delivery orders scraped from Your Orders. In-store purchases are not available from heb.com and do not appear here.",
       "display": {
         "label": "Your H-E-B orders",
-        "detail": "Order date, total, store, delivery vs curbside, item count."
+        "detail": "Order date, total, fulfillment method (curbside/delivery), fulfillment location, status, item count. Curbside/delivery orders only; in-store purchases are not available from heb.com. Per-item breakdowns live in the order_items stream."
       },
       "semantics": "mutable_state",
       "schema": {
@@ -49,26 +48,33 @@
             "type": "string"
           },
           "order_date": {
+            "type": "string",
+            "format": "date",
+            "x_pdpp_role": "event-time"
+          },
+          "fulfillment_method": {
+            "type": "string",
+            "enum": [
+              "curbside",
+              "delivery",
+              "unknown"
+            ]
+          },
+          "fulfillment_location": {
             "type": [
               "string",
               "null"
             ],
-            "format": "date-time",
-            "x_pdpp_role": "event-time"
-          },
-          "store": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "x_pdpp_role": "primary-title"
           },
           "status": {
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "x_pdpp_role": "secondary"
           },
-          "method": {
+          "total": {
             "type": [
               "string",
               "null"
@@ -85,10 +91,15 @@
               "integer",
               "null"
             ]
+          },
+          "fetched_at": {
+            "type": "string",
+            "format": "date-time"
           }
         },
         "required": [
-          "id"
+          "id",
+          "order_date"
         ]
       },
       "primary_key": [
@@ -101,10 +112,47 @@
         "resources": true
       },
       "incremental": true,
+      "relationships": [
+        {
+          "name": "items",
+          "stream": "order_items",
+          "foreign_key": "order_id",
+          "cardinality": "has_many"
+        }
+      ],
+      "views": [
+        {
+          "id": "reconciliation",
+          "label": "Fields for matching to bank/YNAB transactions",
+          "fields": [
+            "id",
+            "order_date",
+            "total",
+            "total_cents",
+            "fulfillment_method"
+          ]
+        },
+        {
+          "id": "full",
+          "label": "Everything on the order row",
+          "fields": [
+            "id",
+            "order_date",
+            "fulfillment_method",
+            "fulfillment_location",
+            "status",
+            "total",
+            "total_cents",
+            "item_count",
+            "fetched_at"
+          ]
+        }
+      ],
       "query": {
         "search": {
           "lexical_fields": [
-            "store"
+            "fulfillment_location",
+            "status"
           ]
         },
         "range_filters": {
@@ -113,28 +161,50 @@
             "gt",
             "lte",
             "lt"
+          ],
+          "total_cents": [
+            "gte",
+            "gt",
+            "lte",
+            "lt"
+          ],
+          "item_count": [
+            "gte",
+            "gt",
+            "lte",
+            "lt"
           ]
         },
         "aggregations": {
           "count": true,
-          "group_by_time": [
-            "order_date"
+          "sum": [
+            "total_cents"
           ],
           "group_by": [
-            "status",
-            "method"
+            "fulfillment_method",
+            "status"
+          ],
+          "group_by_time": [
+            "order_date"
           ]
-        }
+        },
+        "expand": [
+          {
+            "name": "items",
+            "default_limit": 25,
+            "max_limit": 200
+          }
+        ]
       },
       "coverage_strategy": "checkpoint_window",
       "freshness_strategy": "manual_as_of"
     },
     {
       "name": "order_items",
-      "description": "Items within H-E-B orders, with nutrition when available.",
+      "description": "Line items within H-E-B orders. Curbside/delivery orders only; in-store purchases are not available from heb.com.",
       "display": {
-        "label": "Your H-E-B items",
-        "detail": "Product name, UPC, quantity, price, nutrition facts from USDA if matched."
+        "label": "Your H-E-B order line items",
+        "detail": "Product name, department, product id, product URL, image, quantity, line total, denormalized order date."
       },
       "semantics": "mutable_state",
       "schema": {
@@ -150,11 +220,31 @@
             "type": "string",
             "x_pdpp_role": "primary-title"
           },
-          "upc": {
+          "department": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "x_pdpp_role": "secondary"
+          },
+          "product_id": {
             "type": [
               "string",
               "null"
             ]
+          },
+          "product_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "image_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "x_pdpp_role": "media"
           },
           "quantity": {
             "type": [
@@ -162,34 +252,40 @@
               "null"
             ]
           },
-          "unit_price_cents": {
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "department": {
+          "line_total": {
             "type": [
               "string",
               "null"
             ]
           },
-          "nutrition": {
+          "line_total_cents": {
             "type": [
-              "object",
+              "integer",
               "null"
             ]
+          },
+          "order_date": {
+            "type": "string",
+            "format": "date",
+            "x_pdpp_role": "event-time"
+          },
+          "fetched_at": {
+            "type": "string",
+            "format": "date-time"
           }
         },
         "required": [
           "id",
           "order_id",
-          "name"
+          "name",
+          "order_date"
         ]
       },
       "primary_key": [
         "id"
       ],
+      "cursor_field": "order_date",
+      "consent_time_field": "order_date",
       "selection": {
         "fields": true,
         "resources": true
@@ -206,12 +302,66 @@
       "query": {
         "search": {
           "lexical_fields": [
+            "name",
+            "department"
+          ],
+          "semantic_fields": [
             "name"
+          ]
+        },
+        "range_filters": {
+          "order_date": [
+            "gte",
+            "gt",
+            "lte",
+            "lt"
+          ],
+          "line_total_cents": [
+            "gte",
+            "gt",
+            "lte",
+            "lt"
+          ],
+          "quantity": [
+            "gte",
+            "gt",
+            "lte",
+            "lt"
+          ]
+        },
+        "aggregations": {
+          "count": true,
+          "sum": [
+            "line_total_cents"
+          ],
+          "group_by": [
+            "department"
+          ],
+          "group_by_time": [
+            "order_date"
+          ],
+          "count_distinct": [
+            "product_id"
           ]
         }
       },
       "coverage_strategy": "parent_detail_accounting",
       "freshness_strategy": "manual_as_of"
+    }
+  ],
+  "profiles": [
+    {
+      "id": "reconciliation",
+      "label": "Orders for bank/YNAB matching",
+      "streams": [
+        {
+          "name": "orders",
+          "view": "reconciliation"
+        },
+        {
+          "name": "order_items"
+        }
+      ]
     }
   ]
 }

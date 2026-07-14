@@ -207,7 +207,7 @@ export const SUPPORTED_LOCAL_COLLECTOR_CONNECTORS = ["claude_code", "codex"] as 
 
 export type SupportedLocalCollectorConnector = (typeof SUPPORTED_LOCAL_COLLECTOR_CONNECTORS)[number];
 
-export const SUPPORTED_BROWSER_COLLECTOR_CONNECTORS = ["amazon"] as const;
+export const SUPPORTED_BROWSER_COLLECTOR_CONNECTORS = ["amazon", "heb"] as const;
 
 export type SupportedBrowserCollectorConnector = (typeof SUPPORTED_BROWSER_COLLECTOR_CONNECTORS)[number];
 
