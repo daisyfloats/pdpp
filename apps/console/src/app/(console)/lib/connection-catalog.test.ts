@@ -112,6 +112,20 @@ test("only proven-creatable dispositions carry an enrollment deep-link key", asy
   }
 });
 
+test("heb is cataloged as a browser_collector_manual source with a deep-link key", async () => {
+  const catalog = buildConnectorCatalog(await loadCommittedManifests());
+  const heb = catalog.find((entry) => entry.connectorKey === "heb");
+  assert.ok(heb, "heb must be present in the catalog");
+  assert.equal(heb?.disposition, "browser_collector_manual");
+  assert.equal(heb?.enrollmentKey, "heb");
+  assert.deepEqual(
+    browserCollectorEntries(catalog)
+      .map((entry) => entry.connectorKey)
+      .sort(),
+    ["heb"]
+  );
+});
+
 test("no browser-bound or API/network connector is one-click-creatable", async () => {
   const catalog = buildConnectorCatalog(await loadCommittedManifests());
   for (const entry of catalog) {
@@ -380,7 +394,7 @@ test("the grouping helpers partition the catalog without overlap or loss", async
   assert.equal(total, catalog.length, "every entry must land in exactly one render group");
   // At least one of each supported path class that still has committed entries.
   assert.ok(localCollectorEntries(catalog).length >= 2, "claude_code + codex");
-  assert.equal(browserCollectorEntries(catalog).length, 0, "credential capture is now the default browser-backed path");
+  assert.equal(browserCollectorEntries(catalog).length, 1, "heb is the explicit browser-collector path");
   assert.ok(browserBoundRunbookEntries(catalog).length >= 1);
   assert.equal(
     staticSecretConnectEntries(catalog).length,

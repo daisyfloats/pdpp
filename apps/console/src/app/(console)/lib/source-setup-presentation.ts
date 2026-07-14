@@ -38,10 +38,12 @@ export interface SourceSetupAction {
  * Whether adding a new account for this disposition is self-service today.
  *
  * `self_service` — the owner can add an account now from a shipped surface
- *   (static-secret capture form, local-collector enrollment).
+ *   (static-secret capture form, local-collector enrollment, browser-session
+ *   connect-account flow).
  * `packaged_path_pending` — supported-direction source whose in-dashboard add
- *   path is still being productized (browser-bound). Existing data keeps
- *   working; this is honest about add-new, never demotion copy.
+ *   path is still being productized (browser-bound or manual-upload pending).
+ *   Existing data keeps working; this is honest about add-new, never demotion
+ *   copy.
  * `deployment_prerequisite` — add-new is blocked on instance-level provider
  *   app config, not a per-account step.
  * `not_self_service` — no shipped owner add path yet (proof-gated / unsupported
@@ -89,8 +91,8 @@ export function sourceSetupStatus(entry: ConnectorCatalogEntry): SourceSetupStat
       return { label: "Add now", tone: "border-[color:var(--success)]/30 bg-status-success-bg text-status-success-fg" };
     case "browser_collector_manual":
       return {
-        label: "Browser setup not packaged",
-        tone: "border-[color:var(--warning)]/30 bg-status-warning-bg text-status-warning-fg",
+        label: "Connect account",
+        tone: "border-[color:var(--success)]/30 bg-status-success-bg text-status-success-fg",
       };
     case "static_secret_connect":
       return {
@@ -135,7 +137,7 @@ export function sourceSetupGuidance(entry: ConnectorCatalogEntry): string {
     case "local_collector_enroll":
       return "Set up the local collector on the machine that has this data. Repeat setup to add another device or account.";
     case "browser_collector_manual":
-      return "This source can collect through a logged-in browser, but this dashboard does not yet package the add-account path safely.";
+      return "Create a browser-session shell to connect a new account. Add an optional source label so the source is easy to distinguish; if you need to reconnect an existing source, go back to Sources and open that source's reconnect flow.";
     case "static_secret_connect":
       return "Enter the required provider credential in the protected setup form. Submit again to add another account.";
     case "manual_upload_connect":
@@ -179,6 +181,11 @@ export function sourceSetupAction(entry: ConnectorCatalogEntry): SourceSetupActi
         href: `/connect/manual-upload/${encodeURIComponent(entry.connectorKey)}`,
         label: "Import file",
       };
+    case "browser_collector_manual":
+      return {
+        href: `/connect/browser-session/${encodeURIComponent(entry.enrollmentKey ?? entry.connectorKey)}`,
+        label: "Connect account",
+      };
     case "provider_auth_deployment_blocked":
       return { href: "/deployment", label: "Open server settings" };
     default:
@@ -191,6 +198,7 @@ export function sourceSetupAvailability(entry: ConnectorCatalogEntry): SourceSet
     case "local_collector_enroll":
     case "static_secret_connect":
     case "manual_upload_connect":
+    case "browser_collector_manual":
       return "available_now";
     case "provider_auth_deployment_blocked":
       return "requires_server_setup";
@@ -210,8 +218,8 @@ export function addAccountSupport(entry: ConnectorCatalogEntry): AddAccountSuppo
     case "local_collector_enroll":
     case "static_secret_connect":
     case "manual_upload_connect":
-      return "self_service";
     case "browser_collector_manual":
+      return "self_service";
     case "browser_bound_runbook":
     case "manual_upload_pending":
       return "packaged_path_pending";

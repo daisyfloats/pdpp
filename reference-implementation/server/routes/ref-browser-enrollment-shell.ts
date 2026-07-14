@@ -103,6 +103,10 @@ interface ConnectorInstanceStore {
   }): Promise<ConnectorInstance> | ConnectorInstance;
 }
 
+interface BrowserEnrollmentShellCreateBody {
+  readonly display_name?: unknown;
+}
+
 export interface MountRefBrowserEnrollmentShellContext {
   canonicalConnectorKey(value: string | null | undefined): string | null;
   createRequestConnectorInstanceStore(): ConnectorInstanceStore;
@@ -163,6 +167,50 @@ async function emitShellAudit(
   });
 }
 
+function parseBrowserEnrollmentShellDisplayName(
+  body: unknown,
+  fallbackDisplayName: string
+): { displayName: string } | { error: { message: string; param?: "display_name" } } {
+  if (body === undefined || body === null || body === "") {
+    return { displayName: fallbackDisplayName };
+  }
+
+  if (typeof body === "string") {
+    if (!body.trim()) {
+      return { displayName: fallbackDisplayName };
+    }
+    return { error: { message: "Request body must be a JSON object" } };
+  }
+
+  if (typeof body !== "object" || Array.isArray(body)) {
+    return { error: { message: "Request body must be a JSON object" } };
+  }
+
+  const record = body as BrowserEnrollmentShellCreateBody;
+  if (!Object.hasOwn(record, "display_name")) {
+    return { displayName: fallbackDisplayName };
+  }
+
+  if (typeof record.display_name !== "string") {
+    return { error: { message: "display_name must be a string", param: "display_name" } };
+  }
+
+  const trimmed = record.display_name.trim();
+  if (!trimmed) {
+    return { displayName: fallbackDisplayName };
+  }
+  if (trimmed.length > 200) {
+    return {
+      error: {
+        message: "display_name must be a string up to 200 characters when provided",
+        param: "display_name",
+      },
+    };
+  }
+
+  return { displayName: trimmed };
+}
+
 // POST /_ref/connectors/:connectorId/browser-enrollment-shell
 //
 // Owner-session-only. Creates one invisible `draft` browser-enrollment shell for
@@ -208,6 +256,22 @@ export function mountRefBrowserEnrollmentShell(app: AppLike, ctx: MountRefBrowse
           return;
         }
 
+        const parsedDisplayName = parseBrowserEnrollmentShellDisplayName(
+          req.body,
+          displayNameForConnector(connectorId, manifest)
+        );
+        if ("error" in parsedDisplayName) {
+          await emitShellAudit(ctx, req, res, {
+            connectorId,
+            error: { code: "invalid_request", message: parsedDisplayName.error.message },
+            operation: "create",
+            outcome: "failed",
+            ownerSubjectId,
+          });
+          ctx.pdppError(res, 400, "invalid_request", parsedDisplayName.error.message, parsedDisplayName.error.param);
+          return;
+        }
+
         const now = ctx.now ? ctx.now() : new Date().toISOString();
         const expiresAt = new Date(new Date(now).getTime() + BROWSER_ENROLLMENT_SHELL_TTL_MS).toISOString();
 
@@ -221,11 +285,10 @@ export function mountRefBrowserEnrollmentShell(app: AppLike, ctx: MountRefBrowse
         };
 
         const store = ctx.createRequestConnectorInstanceStore();
-        const displayName = displayNameForConnector(connectorId, manifest);
         const instance = await store.upsert({
           ownerSubjectId,
           connectorId,
-          displayName,
+          displayName: parsedDisplayName.displayName,
           status: "draft",
           sourceKind: "account",
           sourceBindingKey,
@@ -247,7 +310,7 @@ export function mountRefBrowserEnrollmentShell(app: AppLike, ctx: MountRefBrowse
           connection_id: instance.connectorInstanceId,
           connector_instance_id: instance.connectorInstanceId,
           connector_id: connectorId,
-          display_name: displayName,
+          display_name: parsedDisplayName.displayName,
           status: instance.status,
           enrollment_expires_at: expiresAt,
           next_step: {

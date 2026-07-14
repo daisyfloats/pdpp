@@ -16,6 +16,7 @@ import type { CatalogManifestLike } from "./connection-catalog.ts";
 import { buildSourceAddSupport, resolveSourceAddSupport } from "./source-add-support.ts";
 
 const ADD_ANOTHER_ACCOUNT_LABEL_RE = /add another account/i;
+const CONNECT_BROWSER_SESSION_ROUTE_RE = /\/connect\/browser-session\/amazon/;
 const STATIC_SECRET_ROUTE_RE = /\/connect\/static-secret\/ynab/;
 const DEVICE_EXPORTER_ROUTE_RE = /\/device-exporters\?connector=/;
 const MANUAL_UPLOAD_ROUTE_RE = /\/connect\/manual-upload\/google-maps/;
@@ -55,6 +56,11 @@ function browserBoundManifest(connectorId: string): CatalogManifestLike {
   };
 }
 
+/** A supported browser-collector manifest that should surface a self-service path. */
+function browserCollectorManifest(connectorId: string): CatalogManifestLike {
+  return browserBoundManifest(connectorId);
+}
+
 /** A local-collector connector manifest (filesystem-class). */
 function localCollectorManifest(connectorId: string): CatalogManifestLike {
   return {
@@ -77,6 +83,18 @@ function manualUploadManifest(connectorId: string): CatalogManifestLike {
         import_dir_env_var: "GOOGLE_MAPS_TIMELINE_DIR",
         label: "Timeline export",
       },
+    },
+  };
+}
+
+/** A manifest-declared manual/upload connector with no packaged upload path yet. */
+function manualUploadPendingManifest(connectorId: string): CatalogManifestLike {
+  return {
+    connector_id: connectorId,
+    display_name: connectorId,
+    runtime_requirements: { bindings: { filesystem: {} } },
+    setup: {
+      modality: "manual_or_upload",
     },
   };
 }
@@ -113,16 +131,34 @@ test("supported local collector supports self-service add and routes to enrollme
   assert.match(support.action.href, DEVICE_EXPORTER_ROUTE_RE);
 });
 
-test("browser-bound source is packaged-path-pending with NO action (never demoted to unsupported)", () => {
+test("supported browser collector source is self-service and routes to browser-session setup", () => {
+  const map = buildSourceAddSupport([browserCollectorManifest("amazon")]);
+  const support = resolveSourceAddSupport(map, "amazon");
+  assert.ok(support);
+  assert.equal(support.support, "self_service");
+  assert.ok(support.action);
+  assert.match(support.action.label, ADD_ANOTHER_ACCOUNT_LABEL_RE);
+  assert.match(support.action.href, CONNECT_BROWSER_SESSION_ROUTE_RE);
+  assert.match(support.supportLabel, ADD_ANOTHER_ACCOUNT_LABEL_RE);
+  assert.doesNotMatch(support.supportLabel, DEMOTION_COPY_RE);
+});
+
+test("browser-bound runbook source stays packaged-path-pending", () => {
   const map = buildSourceAddSupport([browserBoundManifest("some_browser_source")]);
   const support = resolveSourceAddSupport(map, "some_browser_source");
   assert.ok(support);
   assert.equal(support.support, "packaged_path_pending");
-  assert.equal(support.action, null, "packaged-path-pending add-new must not render a dead action");
-  // Honest copy: the source is not inert — it is a supported-direction source
-  // whose add-another path is being productized. The chip carries the SHORT
-  // agreed label; the longer "browser setup moves into the dashboard" sentence
-  // lives in setup guidance, not the chip (so it never reads as a second claim).
+  assert.equal(support.action, null);
+  assert.match(support.supportLabel, PACKAGED_PATH_PENDING_RE);
+  assert.doesNotMatch(support.supportLabel, DEMOTION_COPY_RE);
+});
+
+test("manual/upload pending source stays packaged-path-pending", () => {
+  const map = buildSourceAddSupport([manualUploadPendingManifest("google-maps-pending")]);
+  const support = resolveSourceAddSupport(map, "google-maps-pending");
+  assert.ok(support);
+  assert.equal(support.support, "packaged_path_pending");
+  assert.equal(support.action, null);
   assert.match(support.supportLabel, PACKAGED_PATH_PENDING_RE);
   assert.doesNotMatch(support.supportLabel, DEMOTION_COPY_RE);
 });

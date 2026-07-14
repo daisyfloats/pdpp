@@ -22,16 +22,26 @@ const OPERATOR_ARTIFACT_RE = /browser-collector runbook|\bneko\b|n\.eko|hosted C
 const SERVER_ACTION_TRANSPORT_RE = /startBrowserEnrollmentAction|from "\.\/actions\.ts"|<form action=\{[^}]+Action/;
 const POST_ROUTE_TRANSPORT_RE =
   /<form action=\{`\/connect\/browser-session\/\$\{encodeURIComponent\(connectorId\)\}\/start`\} method="post">/;
+const PAGE_SETUP_DESCRIPTION_RE =
+  /Create a new account here\. If you need to reconnect an existing source, go back to Sources and open that source's reconnect flow\./;
+const PAGE_NEW_ACCOUNT_COPY_RE = /Create a new account/;
+const PAGE_OPTIONAL_LABEL_RE = /Source label \(optional\)/;
+const PAGE_DISPLAY_NAME_FIELD_RE = /name="display_name"/;
+const PAGE_EXISTING_SOURCE_LINK_RE = /Choose an existing source/;
 const START_ROUTE_POST_RE = /export async function POST/;
 const START_ROUTE_AUTH_RE = /await requireDashboardAccess\(pagePath\(connectorId\)\)/;
 const START_ROUTE_ORIGIN_RE = /if \(!originMatchesHost\(request\)\)/;
-const START_ROUTE_STRING_FIELD_RE = /readOptionalStringField\(formData, "connection_id"\)/;
-const START_ROUTE_NO_SILENT_NEW_SOURCE_RE = /Adding a new browser-backed source is not packaged from this page yet/;
-const START_ROUTE_FORBIDS_SETUP_RE = /createBrowserEnrollmentShell|browser-enrollment-shell/;
+const START_ROUTE_CONNECTION_FIELD_RE = /readConnectionIdField\(formData\)/;
+const START_ROUTE_DISPLAY_NAME_FIELD_RE = /readOptionalDisplayNameField\(formData\)/;
+const START_ROUTE_SUPPORTED_BROWSER_RE = /isSupportedBrowserCollectorConnector\(connectorId\)/;
+const START_ROUTE_CREATE_SHELL_RE = /createBrowserEnrollmentShell\(connectorId, \{ displayName \}\)/;
+const START_ROUTE_DRAFT_ONE_RE = /draft: "1"/;
+const START_ROUTE_UNSUPPORTED_REDIRECT_RE = /This browser-backed source is not available for self-service setup/;
 const START_ROUTE_LAUNCH_REDIRECT_RE = /\$\{pagePath\(connectorId\)\}\/launch\?\$\{params\.toString\(\)\}/;
 const START_ROUTE_FORBIDS_SLOW_RUN_RE = /runConnectionNow|abandonBrowserEnrollmentShell/;
 const START_ROUTE_PUBLIC_ORIGIN_RE = /x-forwarded-host/;
 const START_ROUTE_REDIRECT_RE = /NextResponse\.redirect\(new URL\(path, publicOrigin\(request\)\), 303\)/;
+const PAGE_CONNECTION_ID_FIELD_RE = /browser-session-connection-id/;
 const LAUNCH_PANEL_FETCH_RE =
   /fetch\(`\/connect\/browser-session\/\$\{encodeURIComponent\(connectorId\)\}\/launch\/start`/;
 const LAUNCH_PANEL_RECOVER_RE =
@@ -54,6 +64,17 @@ test("browser-session page does not send owners to operator/browser-service arti
   assert.doesNotMatch(src, OPERATOR_ARTIFACT_RE);
 });
 
+test("browser-session setup page keeps the new-account form and reconnect escape hatch explicit", async () => {
+  const src = await readFile(PAGE_FILE, "utf8");
+
+  assert.match(src, PAGE_SETUP_DESCRIPTION_RE);
+  assert.match(src, PAGE_NEW_ACCOUNT_COPY_RE);
+  assert.match(src, PAGE_EXISTING_SOURCE_LINK_RE);
+  assert.match(src, PAGE_OPTIONAL_LABEL_RE);
+  assert.match(src, PAGE_DISPLAY_NAME_FIELD_RE);
+  assert.doesNotMatch(src, PAGE_CONNECTION_ID_FIELD_RE);
+});
+
 test("browser-session start uses a normal POST route, not Server Action fetch transport", async () => {
   const src = await readFile(PAGE_FILE, "utf8");
   const route = await readFile(START_ROUTE_FILE, "utf8");
@@ -68,9 +89,12 @@ test("browser-session start route preserves auth and repair handoff semantics", 
 
   assert.match(route, START_ROUTE_AUTH_RE);
   assert.match(route, START_ROUTE_ORIGIN_RE);
-  assert.match(route, START_ROUTE_STRING_FIELD_RE);
-  assert.match(route, START_ROUTE_NO_SILENT_NEW_SOURCE_RE);
-  assert.doesNotMatch(route, START_ROUTE_FORBIDS_SETUP_RE);
+  assert.match(route, START_ROUTE_CONNECTION_FIELD_RE);
+  assert.match(route, START_ROUTE_DISPLAY_NAME_FIELD_RE);
+  assert.match(route, START_ROUTE_SUPPORTED_BROWSER_RE);
+  assert.match(route, START_ROUTE_CREATE_SHELL_RE);
+  assert.match(route, START_ROUTE_DRAFT_ONE_RE);
+  assert.match(route, START_ROUTE_UNSUPPORTED_REDIRECT_RE);
   assert.match(route, START_ROUTE_LAUNCH_REDIRECT_RE);
   assert.doesNotMatch(route, START_ROUTE_FORBIDS_SLOW_RUN_RE);
   assert.match(route, START_ROUTE_PUBLIC_ORIGIN_RE);

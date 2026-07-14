@@ -48,6 +48,7 @@ const OVERRULED_DEMOTION_SENTENCE_RE = /is not self-service yet/i;
 const OVERRULED_STATUS_LABEL_RE = /Not self-service yet/;
 const CONTRADICTORY_CHIP_RE = /moves into the dashboard soon/i;
 const RUNBOOK_COPY_RE = /runbook/i;
+const BROWSER_COLLECTOR_ACTION_HREF_RE = /\/connect\/browser-session\/stub-browser_collector_manual/;
 
 /**
  * Forbidden owner-facing copy. Each entry is a human-readable class + the regex
@@ -117,11 +118,12 @@ test("every first-account setup status label is free of forbidden copy", () => {
   }
 });
 
-test("only packaged add-now and server-setup dispositions expose primary actions", () => {
+test("only self-service and server-setup dispositions expose primary actions", () => {
   const expectedActionDispositions = new Set<ConnectorCatalogEntry["disposition"]>([
     "local_collector_enroll",
     "static_secret_connect",
     "manual_upload_connect",
+    "browser_collector_manual",
     "provider_auth_deployment_blocked",
   ]);
   for (const disposition of ALL_DISPOSITIONS) {
@@ -136,6 +138,18 @@ test("only packaged add-now and server-setup dispositions expose primary actions
     assert.equal(action, null, `${disposition} must not render a fake primary setup action`);
     assert.equal(availability, "not_available_here", `${disposition} must be separated from available setup`);
   }
+});
+
+test("browser_collector_manual is an explicit Connect account route", () => {
+  const entry = entryForDisposition("browser_collector_manual");
+  const status = sourceSetupStatus(entry);
+  const action = sourceSetupAction(entry);
+
+  assert.equal(status.label, "Connect account");
+  assert.equal(sourceSetupAvailability(entry), "available_now");
+  assert.ok(action);
+  assert.equal(action.label, "Connect account");
+  assert.match(action.href, BROWSER_COLLECTOR_ACTION_HREF_RE);
 });
 
 test("every first-account setup guidance line is free of forbidden copy", () => {

@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import { listSpineEventsPage } from '../lib/spine.ts';
+import { getDb } from '../server/db.js';
 import { startServer } from '../server/index.js';
 import {
   expiredEnrollmentShellIds,
@@ -79,19 +80,21 @@ async function ownerLogin(asUrl, password = OWNER_PASSWORD) {
 
 // --- POST /_ref/connectors/:connectorId/browser-enrollment-shell ---
 
-test('browser-enrollment shell: creates draft for browser-bound connector', async () => {
+test('browser-enrollment shell: creates draft for supported browser collector connector', async () => {
   await withServer(async ({ asUrl }) => {
-    await registerConnector(asUrl, 'chase');
+    await registerConnector(asUrl, 'amazon');
     const cookie = await ownerLogin(asUrl);
-    const res = await fetch(`${asUrl}/_ref/connectors/chase/browser-enrollment-shell`, {
+    const res = await fetch(`${asUrl}/_ref/connectors/amazon/browser-enrollment-shell`, {
       method: 'POST',
-      headers: { cookie },
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ display_name: '  Amazon personal  ' }),
     });
     assert.equal(res.status, 201);
     const body = await res.json();
     assert.equal(body.object, 'browser_enrollment_shell');
     assert.ok(body.connection_id, 'connection_id present');
-    assert.equal(body.connector_id, 'chase');
+    assert.equal(body.connector_id, 'amazon');
+    assert.equal(body.display_name, 'Amazon personal');
     assert.equal(body.status, 'draft');
     assert.ok(body.enrollment_expires_at, 'enrollment_expires_at present');
     // TTL should be ~2h in the future
@@ -100,18 +103,30 @@ test('browser-enrollment shell: creates draft for browser-bound connector', asyn
     assert.ok(expiresMs > nowMs + 60 * 60 * 1000, 'expires at least 1h from now');
     assert.ok(expiresMs < nowMs + 3 * 60 * 60 * 1000, 'expires within 3h');
     assert.equal(body.next_step.kind, 'browser_enrollment_run');
+
+    const db = getDb();
+    const row = db
+      .prepare(
+        `SELECT display_name, source_binding_json
+           FROM connector_instances
+          WHERE connector_instance_id = ?`
+      )
+      .get(body.connection_id);
+    assert.ok(row, 'stored shell row present');
+    assert.equal(row.display_name, 'Amazon personal');
+    assert.equal(JSON.parse(row.source_binding_json).kind, 'browser_enrollment_shell');
   });
 });
 
 test('browser-enrollment shell: two calls create two distinct shells', async () => {
   await withServer(async ({ asUrl }) => {
-    await registerConnector(asUrl, 'chatgpt');
+    await registerConnector(asUrl, 'heb');
     const cookie = await ownerLogin(asUrl);
-    const r1 = await fetch(`${asUrl}/_ref/connectors/chatgpt/browser-enrollment-shell`, {
+    const r1 = await fetch(`${asUrl}/_ref/connectors/heb/browser-enrollment-shell`, {
       method: 'POST',
       headers: { cookie },
     });
-    const r2 = await fetch(`${asUrl}/_ref/connectors/chatgpt/browser-enrollment-shell`, {
+    const r2 = await fetch(`${asUrl}/_ref/connectors/heb/browser-enrollment-shell`, {
       method: 'POST',
       headers: { cookie },
     });
@@ -120,6 +135,37 @@ test('browser-enrollment shell: two calls create two distinct shells', async () 
     const b1 = await r1.json();
     const b2 = await r2.json();
     assert.notEqual(b1.connection_id, b2.connection_id);
+  });
+});
+
+test('browser-enrollment shell: rejects malformed bodies safely', async () => {
+  await withServer(async ({ asUrl }) => {
+    await registerConnector(asUrl, 'amazon');
+    const cookie = await ownerLogin(asUrl);
+    const res = await fetch(`${asUrl}/_ref/connectors/amazon/browser-enrollment-shell`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify(['not-an-object']),
+    });
+    assert.equal(res.status, 400);
+    const body = await res.json();
+    assert.equal(body.error?.code, 'invalid_request');
+  });
+});
+
+test('browser-enrollment shell: rejects overlong display_name safely', async () => {
+  await withServer(async ({ asUrl }) => {
+    await registerConnector(asUrl, 'heb');
+    const cookie = await ownerLogin(asUrl);
+    const res = await fetch(`${asUrl}/_ref/connectors/heb/browser-enrollment-shell`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ display_name: 'x'.repeat(201) }),
+    });
+    assert.equal(res.status, 400);
+    const body = await res.json();
+    assert.equal(body.error?.code, 'invalid_request');
+    assert.equal(body.error?.param, 'display_name');
   });
 });
 
@@ -161,9 +207,9 @@ test('browser-enrollment shell: requires owner session (401 without cookie)', as
 
 test('browser-enrollment shell: emits audit spine event on success', async () => {
   await withServer(async ({ asUrl }) => {
-    await registerConnector(asUrl, 'usaa');
+    await registerConnector(asUrl, 'heb');
     const cookie = await ownerLogin(asUrl);
-    const res = await fetch(`${asUrl}/_ref/connectors/usaa/browser-enrollment-shell`, {
+    const res = await fetch(`${asUrl}/_ref/connectors/heb/browser-enrollment-shell`, {
       method: 'POST',
       headers: { cookie },
     });
@@ -176,15 +222,15 @@ test('browser-enrollment shell: emits audit spine event on success', async () =>
     );
     assert.ok(event, 'audit event emitted');
     assert.equal(event.status, 'succeeded');
-    assert.equal(event.data?.connector_id, 'usaa');
+    assert.equal(event.data?.connector_id, 'heb');
   });
 });
 
 test('browser-enrollment shell: shell is not visible in owner connections list', async () => {
   await withServer(async ({ asUrl }) => {
-    await registerConnector(asUrl, 'chase');
+    await registerConnector(asUrl, 'heb');
     const cookie = await ownerLogin(asUrl);
-    await fetch(`${asUrl}/_ref/connectors/chase/browser-enrollment-shell`, {
+    await fetch(`${asUrl}/_ref/connectors/heb/browser-enrollment-shell`, {
       method: 'POST',
       headers: { cookie },
     });
@@ -195,7 +241,7 @@ test('browser-enrollment shell: shell is not visible in owner connections list',
     assert.equal(res.status, 200);
     const body = await res.json();
     const connectorIds = (body.connections ?? body.data ?? []).map((c) => c.connector_id);
-    assert.ok(!connectorIds.includes('chase'), 'chase draft shell not visible in connections list');
+    assert.ok(!connectorIds.includes('heb'), 'heb draft shell not visible in connections list');
   });
 });
 

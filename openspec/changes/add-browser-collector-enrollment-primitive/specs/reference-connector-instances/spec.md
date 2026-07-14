@@ -28,3 +28,24 @@ kind, and it is not promoted into PDPP Core protocol vocabulary.
 - **WHEN** the reference records a `browser_collector` connector-instance source binding
 - **THEN** it SHALL NOT change the spine event source-kind vocabulary
 - **AND** the `browser_collector` value SHALL apply to the connector-instance source binding only
+
+### Requirement: Browser-enrollment shells SHALL preserve an owner-selected display label
+
+When the reference creates a browser-enrollment shell for a supported browser
+collector connector, it SHALL accept an optional `display_name`, trim it before
+storage, persist the trimmed value on the shell, and fall back to the manifest
+display name when the caller omits it or supplies only whitespace. The route
+SHALL reject malformed bodies and overlong labels with a typed `invalid_request`
+error instead of silently creating a mislabeled shell.
+
+#### Scenario: Owner supplies a browser-enrollment label
+
+- **WHEN** the reference creates a browser-enrollment shell and the owner supplies `display_name`
+- **THEN** the shell SHALL persist the trimmed display name
+- **AND** the response SHALL project that trimmed label
+
+#### Scenario: Malformed shell creation bodies fail closed
+
+- **WHEN** the reference receives a browser-enrollment shell creation request whose body is not a JSON object or whose `display_name` is longer than 200 characters
+- **THEN** the reference SHALL reject the request with a typed `invalid_request` error
+- **AND** it SHALL NOT mint a browser-enrollment shell

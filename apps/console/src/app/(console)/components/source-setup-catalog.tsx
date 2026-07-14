@@ -117,7 +117,9 @@ function sourceMethodLine(entry: ConnectorCatalogEntry, existingSourceCount: num
       return "Server provider settings are required before account setup.";
     case "browser_collector_manual":
     case "browser_bound_runbook":
-      return "Browser-backed setup is not packaged in this dashboard yet.";
+      return entry.disposition === "browser_collector_manual"
+        ? "Connect account from a secure browser session."
+        : "Browser-backed setup is not packaged in this dashboard yet.";
     default:
       return "No owner-usable setup path in this build.";
   }

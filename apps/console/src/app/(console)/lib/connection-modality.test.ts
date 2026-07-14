@@ -30,8 +30,8 @@ test("supported local-collector set is exactly claude_code and codex", () => {
   assert.deepEqual([...SUPPORTED_LOCAL_COLLECTOR_CONNECTORS], ["claude_code", "codex"]);
 });
 
-test("supported manual browser-collector set is exactly amazon", () => {
-  assert.deepEqual([...SUPPORTED_BROWSER_COLLECTOR_CONNECTORS], ["amazon"]);
+test("supported manual browser-collector set is exactly amazon and heb", () => {
+  assert.deepEqual([...SUPPORTED_BROWSER_COLLECTOR_CONNECTORS], ["amazon", "heb"]);
 });
 
 test("supported set matches the enrollment form's pinned COLLECTOR_RUN_CONNECTORS literal", async () => {
