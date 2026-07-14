@@ -92,7 +92,13 @@ import {
   WORKSPACE_LIST_ARROW,
 } from "./parsers.ts";
 import { validateRecord } from "./schemas.ts";
-import { fetchAllReminders, fetchAllStars, fetchAllUserGroups, fetchDmReadStates } from "./slack-api.ts";
+import {
+  fetchAllReminders,
+  fetchAllStars,
+  fetchAllUserGroups,
+  fetchDmReadStates,
+  SLACK_API_RETRYABLE_FAILURE_RE,
+} from "./slack-api.ts";
 import type {
   CanvasRow,
   ChannelRow,
@@ -131,6 +137,7 @@ function safeAll<T>(db: DatabaseSync, sql: string): T[] {
 }
 
 const SOURCE_PARTITION_MISSING_REASON = "source_partition_missing";
+const OPTIONAL_STREAM_FAILED_REASON = "optional_stream_failed";
 const MAX_MISSING_CHANNEL_IDS_IN_DIAGNOSTIC = 100;
 
 function normalizeStringRecord(value: unknown): Record<string, string> {
@@ -778,6 +785,7 @@ function messageFamilyRequestedOnly(requested: CollectContext["requested"]): Col
 
 async function mergeScopedMessageArchivePasses(deps: {
   credentials: SlackCredentials;
+  emit: CollectContext["emit"];
   messageResult: MessagesPassResult;
   scopedArchives: readonly SelectedScopedArchive[];
   state: CollectContext["state"];
@@ -787,7 +795,8 @@ async function mergeScopedMessageArchivePasses(deps: {
   // Message-family only: this pass merges scoped-archive resume results for
   // messages/reactions/message_attachments. stars/user_groups/reminders/
   // dm_read_states are never in this filtered `requested` set, so
-  // `deps.credentials` is threaded for type consistency but unused here.
+  // `deps.credentials`/`deps.emit` are threaded for type consistency but
+  // unused here.
   const requested = messageFamilyRequestedOnly(deps.streamDeps.requested);
   for (const archive of deps.scopedArchives) {
     if (!existsSync(archive.paths.sqlitePath)) {
@@ -797,10 +806,16 @@ async function mergeScopedMessageArchivePasses(deps: {
     try {
       merged = mergeMessagesPassResults(
         merged,
-        await runRequestedStreams({ ...deps.streamDeps, db: scopedDb, requested }, deps.state, deps.credentials, {
-          allowLegacyMessageCursorFallback: false,
-          ignoreMessageChannelCursors: false,
-        })
+        await runRequestedStreams(
+          { ...deps.streamDeps, db: scopedDb, requested },
+          deps.state,
+          deps.credentials,
+          deps.emit,
+          {
+            allowLegacyMessageCursorFallback: false,
+            ignoreMessageChannelCursors: false,
+          }
+        )
       );
     } finally {
       scopedDb.close();
@@ -1708,6 +1723,44 @@ async function ensureArchiveOnDisk(deps: EnsureArchiveDeps): Promise<void> {
 }
 
 /**
+ * `stars`, `user_groups`, `reminders`, `dm_read_states` are declared
+ * `required: false` in the manifest (they are supplementary streams a
+ * direct Slack Web API call collects on top of the slackdump archive, not
+ * part of the connector's core value). A thrown error from one of these
+ * four must not propagate to `collect()`'s caller — `connector-runtime.ts`
+ * has exactly one top-level catch (`run().catch(...)`), and anything that
+ * reaches it fails the ENTIRE run, including the required streams that
+ * already succeeded and committed earlier in this same pass. Catching here
+ * and reporting a SKIP_RESULT keeps that failure stream-scoped: the run
+ * still completes and the gap is visible in the Collection Report instead
+ * of taking down messages/channels/files/etc. with it.
+ *
+ * Requiredness is a manifest-only concept — `StreamScope`/START never
+ * threads a `required` bit into the connector subprocess (only
+ * `reference-implementation/`'s post-run health rollup reads the
+ * manifest's `required` field) — so this wrapper is intentionally
+ * connector-local rather than a `connector-runtime.ts` primitive.
+ */
+export async function runOptionalStream(
+  emit: CollectContext["emit"],
+  stream: string,
+  run: () => Promise<void>
+): Promise<void> {
+  try {
+    await run();
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    await emit({
+      type: "SKIP_RESULT",
+      stream,
+      reason: OPTIONAL_STREAM_FAILED_REASON,
+      message: `Slack: ${stream} failed and was skipped (optional stream): ${message}`,
+      recovery_hint: { action: "retry_by_runtime", retryable: SLACK_API_RETRYABLE_FAILURE_RE.test(message) },
+    });
+  }
+}
+
+/**
  * Run every requested record stream against the open sqlite DB in emit
  * order. Returns the max message TS for the post-loop STATE checkpoint.
  */
@@ -1715,6 +1768,7 @@ async function runRequestedStreams(
   deps: StreamDeps,
   state: CollectContext["state"],
   credentials: SlackCredentials,
+  emit: CollectContext["emit"],
   options: { allowLegacyMessageCursorFallback?: boolean; ignoreMessageChannelCursors?: boolean } = {}
 ): Promise<MessagesPassResult> {
   if (deps.requested.has("workspace")) {
@@ -1754,19 +1808,23 @@ async function runRequestedStreams(
   }
   if (deps.requested.has("stars")) {
     deps.progress("Slack: emitting stars", { stream: "stars" });
-    await runStarsStream(deps, credentials.token, credentials.cookie);
+    await runOptionalStream(emit, "stars", () => runStarsStream(deps, credentials.token, credentials.cookie));
   }
   if (deps.requested.has("user_groups")) {
     deps.progress("Slack: emitting user groups", { stream: "user_groups" });
-    await runUserGroupsStream(deps, credentials.token, credentials.cookie);
+    await runOptionalStream(emit, "user_groups", () =>
+      runUserGroupsStream(deps, credentials.token, credentials.cookie)
+    );
   }
   if (deps.requested.has("reminders")) {
     deps.progress("Slack: emitting reminders", { stream: "reminders" });
-    await runRemindersStream(deps, credentials.token, credentials.cookie);
+    await runOptionalStream(emit, "reminders", () => runRemindersStream(deps, credentials.token, credentials.cookie));
   }
   if (deps.requested.has("dm_read_states")) {
     deps.progress("Slack: emitting DM read states", { stream: "dm_read_states" });
-    await runDmReadStatesStream(deps, credentials.token, credentials.cookie);
+    await runOptionalStream(emit, "dm_read_states", () =>
+      runDmReadStatesStream(deps, credentials.token, credentials.cookie)
+    );
   }
   return result;
 }
@@ -1888,18 +1946,14 @@ if (isMainModule(import.meta.url)) {
         await emitMissingChannelDiagnostic(emit, reconciledSourceCache.missingChannelIds);
       }
 
-      let messageResult = await runRequestedStreams(
-        deps,
-        state,
-        { workspace, token, cookie },
-        {
-          allowLegacyMessageCursorFallback: isUnscopedMessageBoundary,
-          ignoreMessageChannelCursors: Boolean(msgResFilter && msgResFilter.size > 0),
-        }
-      );
+      let messageResult = await runRequestedStreams(deps, state, { workspace, token, cookie }, emit, {
+        allowLegacyMessageCursorFallback: isUnscopedMessageBoundary,
+        ignoreMessageChannelCursors: Boolean(msgResFilter && msgResFilter.size > 0),
+      });
       if (messageFamilyRequested && isUnscopedMessageBoundary && reconciledSourceCache.scopedArchives.length > 0) {
         messageResult = await mergeScopedMessageArchivePasses({
           credentials: { workspace, token, cookie },
+          emit,
           messageResult,
           scopedArchives: reconciledSourceCache.scopedArchives,
           state,

@@ -6,11 +6,14 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, before, test } from "node:test";
+import type { EmittedMessage } from "../../src/connector-runtime.ts";
 import {
   runDmReadStatesStream,
+  runOptionalStream,
   runRemindersStream,
   runStarsStream,
   runUserGroupsStream,
+  runUsersStream,
   type StreamDeps,
 } from "./index.ts";
 import { resetSlackApiGovernor } from "./slack-api.ts";
@@ -159,4 +162,120 @@ test("runDmReadStatesStream: zero DM/MPIM channels makes zero API calls and comp
   await runDmReadStatesStream(fakeDeps(db, captured, ["dm_read_states"]), "xoxc-fake", "d-fake");
   assert.equal(captured.records.length, 0);
   assert.equal(captured.considered[0]?.considered, 0);
+});
+
+// ─── runOptionalStream: run-isolation regression (the 7cc177eec class of bug) ───
+//
+// `stars`/`user_groups`/`reminders`/`dm_read_states` are declared
+// `required: false` in the manifest. A thrown error from one of them must
+// stay stream-scoped: `runOptionalStream` is the connector-local seam that
+// catches it and reports a SKIP_RESULT instead of letting it reach
+// `connector-runtime.ts`'s single top-level `run().catch()`, which would
+// fail the entire run (see `packages/polyfill-connectors/src/connector-
+// runtime.ts:766`). This directly regression-tests the failure mode from
+// `tmp/workstreams/2026-07-14-health-regression/slack-stars.md`: a
+// `slack_auth_failed` 401 on `stars.list` used to abort the whole run even
+// though 7 other streams had already succeeded.
+
+function captureEmitted(): { emit: (msg: EmittedMessage) => Promise<void>; messages: EmittedMessage[] } {
+  const messages: EmittedMessage[] = [];
+  return {
+    emit: (msg) => {
+      messages.push(msg);
+      return Promise.resolve();
+    },
+    messages,
+  };
+}
+
+test("runOptionalStream: a failing optional stream resolves (does not reject) and emits a SKIP_RESULT", async () => {
+  const { emit, messages } = captureEmitted();
+
+  await assert.doesNotReject(() =>
+    runOptionalStream(emit, "stars", () => Promise.reject(new Error("slack_auth_failed")))
+  );
+
+  assert.equal(messages.length, 1);
+  const [msg] = messages;
+  assert.equal(msg?.type, "SKIP_RESULT");
+  assert.equal((msg as { stream?: string }).stream, "stars");
+  assert.match((msg as { message?: string }).message ?? "", /slack_auth_failed/);
+  assert.equal((msg as { reason?: string }).reason, "optional_stream_failed");
+});
+
+test("runOptionalStream: a succeeding optional stream runs to completion and emits nothing", async () => {
+  const { emit, messages } = captureEmitted();
+  let ran = false;
+
+  await runOptionalStream(emit, "stars", () => {
+    ran = true;
+    return Promise.resolve();
+  });
+
+  assert.equal(ran, true);
+  assert.equal(messages.length, 0);
+});
+
+test("runOptionalStream: a retryable failure (rate limit) is flagged retryable in the recovery hint", async () => {
+  const { emit, messages } = captureEmitted();
+
+  await runOptionalStream(emit, "reminders", () => Promise.reject(new Error("slack_rate_limited")));
+
+  const [msg] = messages;
+  const hint = (msg as { recovery_hint?: { retryable?: boolean } }).recovery_hint;
+  assert.equal(hint?.retryable, true);
+});
+
+test("runOptionalStream: a non-retryable failure (auth) is flagged non-retryable in the recovery hint", async () => {
+  const { emit, messages } = captureEmitted();
+
+  await runOptionalStream(emit, "stars", () => Promise.reject(new Error("slack_auth_failed")));
+
+  const [msg] = messages;
+  const hint = (msg as { recovery_hint?: { retryable?: boolean } }).recovery_hint;
+  assert.equal(hint?.retryable, false);
+});
+
+function seedUser(db: DatabaseSync, id: string): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS S_USER (
+      ID TEXT NOT NULL,
+      USERNAME TEXT,
+      DATA TEXT,
+      CHUNK_ID INTEGER NOT NULL
+    );
+  `);
+  db.prepare("INSERT INTO S_USER (ID, USERNAME, DATA, CHUNK_ID) VALUES (?, ?, ?, ?)").run(
+    id,
+    "alice",
+    JSON.stringify({ real_name: "Alice" }),
+    1
+  );
+}
+
+test("contrast: a REQUIRED stream's failure is NOT caught by runOptionalStream and propagates", async () => {
+  // Required streams (workspace/channels/users/messages/files/canvases) are
+  // called directly in `runRequestedStreams` — never through
+  // `runOptionalStream` — so a thrown error from one of them must still
+  // reach `collect()`'s caller and fail the whole run (the correct
+  // behavior for a stream the connector's core value depends on). Drive a
+  // REAL required-stream runner (`runUsersStream`) with one row so it
+  // reaches `emitRecord`, and make `emitRecord` throw (the shape a schema-
+  // validation or downstream I/O failure would take), so the error is
+  // genuine, not a stand-in. Unlike the `runOptionalStream`-wrapped tests
+  // above, this call is bare — proving the isolation seam is opt-in per
+  // stream, not a blanket safety net that would also (wrongly) hide a
+  // required stream's failure.
+  const db = new DatabaseSync(":memory:");
+  seedUser(db, "U01");
+  const deps: StreamDeps = {
+    db,
+    emit: () => Promise.resolve(),
+    emitRecord: () => Promise.reject(new Error("emitRecord_boom")),
+    emittedAt: "2026-07-10T00:00:00.000Z",
+    fingerprintCursors: new Map(),
+    progress: () => Promise.resolve(),
+    requested: new Map([["users", { name: "users" }]]),
+  };
+  await assert.rejects(() => runUsersStream(deps), /emitRecord_boom/);
 });

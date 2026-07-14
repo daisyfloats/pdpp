@@ -168,6 +168,7 @@ test("slack manifest declares no unsupported-in-mode streams (all four gap strea
       availability?: { state?: string; mode?: string };
       coverage_policy?: string;
       name?: string;
+      required?: boolean;
     }>;
   };
   const unsupported = (manifest.streams || []).filter((stream) => stream.availability?.state === "unsupported_in_mode");
@@ -183,6 +184,19 @@ test("slack manifest declares no unsupported-in-mode streams (all four gap strea
       stream?.coverage_policy,
       undefined,
       `${streamName} should default to coverage_policy "collect" (no explicit deferred/unsupported/unavailable)`
+    );
+    // Regression guard for the 7cc177eec class of bug: these four streams
+    // are network-callable (direct Slack Web API calls, not slackdump-
+    // archive-derived) and therefore independently failable. `required`
+    // must be explicitly `false` — not merely absent — so a future edit
+    // that touches this stream object can't silently reintroduce the
+    // implicit-required-true default and make one supplementary stream's
+    // failure fail the whole connector run again.
+    assert.equal(
+      stream?.required,
+      false,
+      `${streamName} is collected via an independently-failable direct API call and MUST declare "required": false explicitly ` +
+        "(required defaults to true when absent — see coverage-policy-manifest-honesty.test.ts)"
     );
   }
 });

@@ -1761,6 +1761,7 @@
     },
     {
       "name": "stars",
+      "required": false,
       "description": "Messages, files, or channels the user has starred/saved. Collected via a direct stars.list call using the connector's existing session credential (slackdump's archive mode does not call this method, but the credential it already captures does).",
       "display": {
         "label": "Your starred and saved items",
@@ -1852,6 +1853,7 @@
     },
     {
       "name": "user_groups",
+      "required": false,
       "description": "Workspace user groups (@engineering, @design, etc.): handle, description, members. Collected via a direct usergroups.list call using the connector's existing session credential (slackdump's archive mode does not call this method, but the credential it already captures does).",
       "display": {
         "label": "Slack user groups",
@@ -1985,6 +1987,7 @@
     },
     {
       "name": "reminders",
+      "required": false,
       "description": "User-owned Slack reminders. Collected via a direct reminders.list call using the connector's existing session credential (slackdump's archive mode does not call this method, but the credential it already captures does).",
       "display": {
         "label": "Your Slack reminders",
@@ -2098,6 +2101,7 @@
     },
     {
       "name": "dm_read_states",
+      "required": false,
       "description": "Per-DM last_read timestamps (conversations.info last_read / unread_count_display). Collected via direct conversations.info calls scoped to DM/MPIM channels, using the connector's existing session credential (slackdump's archive mode strips these fields, but the credential it already captures can call the method directly).",
       "display": {
         "label": "DM read states",
