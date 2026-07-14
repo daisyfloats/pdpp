@@ -14,6 +14,11 @@ import {
 
 const DEFAULT_DOCKER_SOCKET_PATH = "/var/run/docker.sock";
 const DEFAULT_LABEL_NAMESPACE = "org.pdpp.reference.neko";
+// Applied automatically by Docker Compose itself to every container it
+// creates (never written by this allocator) — a trustworthy, non-spoofable
+// signal of which Compose project actually created a container, used only
+// to scope legacy-container adoption to this allocator's own project.
+const COMPOSE_PROJECT_LABEL = "com.docker.compose.project";
 const DEFAULT_CONTAINER_HTTP_PORT = 8080;
 const DEFAULT_CONTAINER_CDP_PORT = 9223;
 const DEFAULT_NEKO_HEALTH_PATH = "/neko/health";
@@ -53,7 +58,7 @@ interface DockerContainerInspect {
   readonly Name?: string;
   readonly NetworkSettings?: {
     readonly Ports?: Record<string, readonly DockerPortBinding[] | null>;
-    readonly Networks?: Record<string, unknown>;
+    readonly Networks?: Record<string, { readonly IPAddress?: string } | undefined>;
   };
   readonly State?: {
     readonly Running?: boolean;
@@ -92,12 +97,32 @@ export interface NekoSurfaceAllocatorServerOptions {
   readonly cdpVersionPath?: string;
   readonly containerCdpPort?: number;
   readonly containerHttpPort?: number;
+  // Every container this allocator instance creates, lists, or otherwise
+  // manages MUST carry this exact deployment identity in addition to the
+  // owner label. Required — deliberately with NO default value — because a
+  // shared literal default (even "production") lets two independently
+  // configured allocator instances on the same Docker host collide and
+  // mutate each other's containers purely by omission, which is exactly how
+  // a throwaway smoke instance was able to enumerate and reconfigure network
+  // attachments on live production containers.
+  //
+  // Deliberately the SAME identity as the Compose project name
+  // (COMPOSE_PROJECT_NAME) this allocator instance is running under — not a
+  // second, independently-configured "production identity" concept. This is
+  // what lets #isOwnedByThisDeployment safely recognize genuinely
+  // unnamespaced legacy containers (created before this concept existed)
+  // unconditionally, by cross-checking against Docker Compose's own
+  // `com.docker.compose.project` label, rather than needing a separate
+  // opt-in flag that could be misconfigured. See #listOwnedContainers and
+  // #ownedLabels.
+  readonly deploymentId: string;
   readonly docker?: DockerEngineTransport;
   readonly dockerSocketPath?: string;
   readonly extraEnv?: Readonly<Record<string, string>>;
   readonly fetchImpl?: FetchLike;
   readonly image: string;
   readonly labelNamespace?: string;
+  readonly legacyNetwork?: string;
   readonly listenHost?: string;
   readonly listenPort?: number;
   readonly nekoHealthPath?: string;
@@ -296,6 +321,7 @@ export class NekoSurfaceAllocatorService {
         if (isInspectUnhealthy(existing)) {
           await this.#removeContainer(existing.Id);
         } else {
+          await this.#migrateContainerNetworkIfNeeded(existing.Id);
           return this.#surfaceFromInspect(await this.#inspectContainer(existing.Id), { request });
         }
       } else if (this.#isReplaceableExitedContainer(existing)) {
@@ -308,6 +334,7 @@ export class NekoSurfaceAllocatorService {
         await this.#removeContainer(existing.Id);
       } else {
         await this.#startContainer(existing.Id);
+        await this.#migrateContainerNetworkIfNeeded(existing.Id);
         return this.#surfaceFromInspect(await this.#inspectContainer(existing.Id), { request });
       }
     }
@@ -490,8 +517,22 @@ export class NekoSurfaceAllocatorService {
     if (!isInspectRunning(input.inspect)) {
       return { health: "stopping", reason: "container_not_running" };
     }
-    if (!hasNetwork(input.inspect, this.#options.network)) {
-      return { health: "unhealthy", reason: "missing_expected_network" };
+    // Always re-run the migration step, not only when the expected network
+    // is missing: `ensureSurface`'s own call to #migrateContainerNetworkIfNeeded
+    // may already have attached the expected network while its reachability
+    // probe still failed, in which case the legacy network is deliberately
+    // left attached (see #migrateContainerNetworkIfNeeded). If this check
+    // only looked at `hasNetwork`, that attach-succeeded/reachability-failed
+    // case would fall straight through to the normal neko/CDP probes below,
+    // which resolve by container name and could silently succeed via the
+    // still-attached legacy network — reporting "ready" for a container
+    // whose expected-network path was never actually proven to work. A
+    // legacy container is still fully reachable on its old network while
+    // this runs — reporting "starting" rather than "unhealthy" keeps the
+    // caller's lease alive instead of failing it over a condition the
+    // allocator itself can fix.
+    if (await this.#migrateContainerNetworkIfNeeded(input.inspect.Id) === "pending") {
+      return { health: "starting", reason: "legacy_network_migration_pending" };
     }
     const nekoReady = await probeUrl(
       this.#options.fetchImpl,
@@ -528,13 +569,66 @@ export class NekoSurfaceAllocatorService {
     return this.#inspectContainer(first.Id);
   }
 
+  /**
+   * Docker's `/containers/json` label filter only ANDs `key=value` terms —
+   * it cannot express "deployment_id is absent", which the adoption path
+   * needs. So this fetches every generic-owner container across the whole
+   * Docker host (as before) and narrows to this deployment's own containers
+   * in JS via #isOwnedByThisDeployment, which is the actual isolation
+   * boundary: it is what stops one allocator instance from ever enumerating
+   * — and therefore ever mutating the network attachments of — a container
+   * that belongs to a different, unrelated deployment on the same host.
+   * This is the fix for the incident where a throwaway smoke instance
+   * enumerated and reconfigured live production containers purely because
+   * both shared the same generic `owner=pdpp-reference` label with no
+   * further identity to distinguish them.
+   */
   async #listOwnedContainers(): Promise<DockerContainerSummary[]> {
     const filters = JSON.stringify({ label: [`${this.#options.labelNamespace}.owner=pdpp-reference`] });
     const value = await this.#docker.requestJson("/containers/json", { query: { all: "true", filters } });
     if (!Array.isArray(value)) {
       throw new NekoSurfaceAllocatorServiceError("docker_malformed_response", "Docker container list was not an array");
     }
-    return value.map(parseContainerSummary);
+    return value.map(parseContainerSummary).filter((container) => this.#isOwnedByThisDeployment(container.Labels));
+  }
+
+  /**
+   * True only for: (a) a container explicitly labeled with this exact
+   * deployment id, or (b) a container carrying the generic owner label,
+   * with NO deployment_id label at all (pre-existing containers created
+   * before this concept existed), AND whose Compose-assigned
+   * `com.docker.compose.project` label — set by Docker Compose itself, never
+   * by this allocator, so it cannot be spoofed by our own label-writing code
+   * — exactly equals this instance's `deploymentId`. A container belonging
+   * to any OTHER deployment id, or any other Compose project, is never
+   * eligible under any circumstance.
+   *
+   * `deploymentId` is deliberately the same identity as the Compose project
+   * name (not a second, independently-configured "production identity"
+   * concept) — see readNekoSurfaceAllocatorOptionsFromEnv. This is what
+   * makes legacy-container recognition safe to run unconditionally, with no
+   * opt-in flag: a throwaway/smoke instance's Compose project is, by
+   * construction, never the same string as the real deployment's, so it can
+   * never legacy-adopt a container it didn't create — the same guarantee an
+   * explicit flag would have provided, without the footgun of an operator
+   * forgetting to set it and permanently stranding an unlabeled legacy
+   * container (Docker labels are immutable after creation — there is no
+   * Engine API to add a label to a running container, so recognition must
+   * come from something already on the container, not a flag on us).
+   *
+   * This is a pure, re-derived-every-call decision, never persisted: every
+   * listing pass re-evaluates it fresh from the container's actual current
+   * labels plus this instance's live config.
+   */
+  #isOwnedByThisDeployment(labels: Record<string, string> | undefined): boolean {
+    const deploymentId = labels?.[`${this.#options.labelNamespace}.deployment_id`];
+    if (deploymentId === this.#options.deploymentId) {
+      return true;
+    }
+    if (deploymentId !== undefined) {
+      return false;
+    }
+    return labels?.[COMPOSE_PROJECT_LABEL] === this.#options.deploymentId;
   }
 
   async #inspectContainer(containerId: string): Promise<DockerContainerInspect> {
@@ -579,6 +673,130 @@ export class NekoSurfaceAllocatorService {
       method: "POST",
       body: { Name: this.#options.network, Driver: "bridge", CheckDuplicate: true },
       okStatuses: [201, 409],
+    });
+  }
+
+  /**
+   * Existing surfaces created before this allocator started managing an
+   * externally-owned network are still attached only to whatever network
+   * they were created on (Compose's implicit default network, in the
+   * pre-migration deploy). Once the expected network becomes
+   * `this.#options.network`, such a container would otherwise be flagged
+   * `missing_expected_network` by #readiness — a live-safe in-place
+   * migration here (attach the expected network, verify attachment AND
+   * reachability, then detach the legacy one) keeps the same container/CDP
+   * session alive instead of letting a caller replace it and lose the
+   * credential-bearing browser process.
+   *
+   * Idempotent and best-effort: called on every access to an already-running
+   * or just-(re)started owned container, so a partial migration (e.g. attach
+   * succeeded but the process crashed before detach) is simply retried on
+   * the next access. A failure here NEVER causes the container to be
+   * removed or replaced — the returned state tells #readiness to keep
+   * reporting the container as not-yet-ready
+   * ("starting"/"legacy_network_migration_pending") rather than "unhealthy",
+   * so callers do not fail the lease over a migration that is itself still
+   * possible to retry.
+   *
+   * Returns "migrated" only once the expected network is BOTH attached and,
+   * whenever a legacy network is still attached, proven reachable by direct
+   * IP probe — i.e. only once it is safe for #readiness to trust the normal
+   * neko/CDP probes (which resolve by container name and could otherwise
+   * silently succeed via a still-attached legacy network, masking a broken
+   * expected-network path). Returns "pending" for every other case: no
+   * legacy network configured is the only way "attached but unprobed" can
+   * still count as migrated, since there is then no other path the normal
+   * probes could be silently riding.
+   */
+  async #migrateContainerNetworkIfNeeded(containerId: string): Promise<"migrated" | "pending"> {
+    let inspect = await this.#inspectContainer(containerId);
+    if (!hasNetwork(inspect, this.#options.network)) {
+      try {
+        await this.#connectContainerToNetwork(this.#options.network, containerId);
+      } catch {
+        // Leave the container exactly as it was; #readiness will report the
+        // bounded "migration pending/unavailable" state until a later access
+        // (or an operator fixing the underlying Docker issue) allows it to
+        // succeed.
+        return "pending";
+      }
+      inspect = await this.#inspectContainer(containerId);
+      if (!hasNetwork(inspect, this.#options.network)) {
+        return "pending";
+      }
+    }
+    // The attach half may already be done from a prior access (this method
+    // is idempotent and re-run on every access) while a legacy detach
+    // attempt still failed and needs retrying — so the detach check runs
+    // independently of whether an attach just happened above.
+    const legacyNetwork = this.#options.legacyNetwork;
+    if (legacyNetwork === undefined || legacyNetwork === this.#options.network) {
+      return "migrated";
+    }
+    if (!hasNetwork(inspect, legacyNetwork)) {
+      return "migrated";
+    }
+    // `hasNetwork` above only proves Docker created the endpoint — it says
+    // nothing about whether the container is actually reachable OVER that
+    // network path yet. Detaching legacy before confirming that would risk
+    // cutting the only working path to a container whose expected-network
+    // endpoint exists but isn't functional (e.g. the neko/CDP process is
+    // still binding, or the bridge is still initializing). Probe the
+    // container directly by its IP address ON the expected network — not by
+    // container-name DNS, which this allocator (attached to both networks)
+    // could resolve via either network and would prove nothing
+    // network-specific — before ever detaching the legacy network.
+    if (!(await this.#isReachableOnExpectedNetwork(inspect))) {
+      return "pending";
+    }
+    try {
+      await this.#disconnectContainerFromNetwork(legacyNetwork, containerId);
+    } catch {
+      // The container is already reachable on the expected network at this
+      // point (verified above), so a failed legacy detach is not a
+      // durability problem for the live surface — only a cleanup step that
+      // can be retried on the next access. Never surface this as replacing
+      // or dropping the container.
+    }
+    return "migrated";
+  }
+
+  /**
+   * Bounded, non-recursive reachability check used only to gate the legacy
+   * network detach in #migrateContainerNetworkIfNeeded. Deliberately does
+   * NOT call #readiness (which itself calls
+   * #migrateContainerNetworkIfNeeded) — this probes the neko HTTP health
+   * endpoint directly against the container's IP address on
+   * `this.#options.network`, read straight from Docker's own inspect
+   * response, so a positive result can only mean the expected-network path
+   * specifically is working, never the legacy path.
+   */
+  async #isReachableOnExpectedNetwork(inspect: DockerContainerInspect): Promise<boolean> {
+    const ip = inspect.NetworkSettings?.Networks?.[this.#options.network]?.IPAddress;
+    if (ip === undefined || ip.length === 0) {
+      return false;
+    }
+    const url = new URL(this.#options.nekoHealthPath, `http://${ip}:${String(this.#options.containerHttpPort)}`);
+    return probeUrl(this.#options.fetchImpl, url);
+  }
+
+  async #connectContainerToNetwork(network: string, containerId: string): Promise<void> {
+    await this.#docker.requestJson(`/networks/${encodeURIComponent(network)}/connect`, {
+      method: "POST",
+      body: { Container: containerId },
+      // 403 here means Docker already considers the container attached
+      // (e.g. a concurrent migration attempt won the race) — treat that
+      // exactly like success, matching the create-then-tolerate-conflict
+      // idiom used by ensureNetworkExists.
+      okStatuses: [200, 201, 204, 403],
+    });
+  }
+
+  async #disconnectContainerFromNetwork(network: string, containerId: string): Promise<void> {
+    await this.#docker.requestJson(`/networks/${encodeURIComponent(network)}/disconnect`, {
+      method: "POST",
+      body: { Container: containerId, Force: false },
+      okStatuses: [200, 204, 404],
     });
   }
 
@@ -644,6 +862,16 @@ export class NekoSurfaceAllocatorService {
         "Docker resource is not owned by the PDPP reference allocator"
       );
     }
+    // Deployment-scoped, not just owner-scoped: a container with the generic
+    // owner label but a DIFFERENT deployment_id, or no deployment_id from a
+    // different Compose project, belongs to another allocator instance and
+    // must be treated as foreign, never read or acted on by this one.
+    if (!this.#isOwnedByThisDeployment(labels)) {
+      throw new NekoSurfaceAllocatorServiceError(
+        "foreign_resource",
+        "Docker resource belongs to a different allocator deployment"
+      );
+    }
     return labels;
   }
 
@@ -662,6 +890,7 @@ export class NekoSurfaceAllocatorService {
   #labelsForRequest(request: SurfaceRequest, names: ResourceNames, webrtcHostPort: number): Record<string, string> {
     const labels: Record<string, string> = {
       [`${this.#options.labelNamespace}.owner`]: "pdpp-reference",
+      [`${this.#options.labelNamespace}.deployment_id`]: this.#options.deploymentId,
       [`${this.#options.labelNamespace}.backend`]: BROWSER_SURFACE_BACKEND_NEKO,
       [`${this.#options.labelNamespace}.surface_id`]: request.surfaceId,
       [`${this.#options.labelNamespace}.connector_id`]: request.connectorId,
@@ -833,6 +1062,7 @@ export async function startNekoSurfaceAllocatorServer(
 function assertAllocatorOptions(options: NekoSurfaceAllocatorServerOptions): void {
   assertNonEmpty(options.image, "image");
   assertNonEmpty(options.network, "network");
+  assertNonEmpty(options.deploymentId, "deploymentId");
   assertNonEmpty(options.profileRoot, "profileRoot");
   assertNonEmpty(options.streamBaseUrlTemplate, "streamBaseUrlTemplate");
   assertNonEmpty(options.cdpBaseUrlTemplate, "cdpBaseUrlTemplate");
@@ -1155,6 +1385,17 @@ export function readNekoSurfaceAllocatorOptionsFromEnv(
   return {
     image: readRequiredEnv(env, "NEKO_IMAGE"),
     network: readRequiredEnv(env, "PDPP_NEKO_DOCKER_NETWORK"),
+    // Required, no default: two independently configured allocator
+    // instances on the same Docker host must never be able to collide by
+    // omission. Deliberately the same identity as this instance's Compose
+    // project (COMPOSE_PROJECT_NAME). See
+    // NekoSurfaceAllocatorServerOptions#deploymentId.
+    deploymentId: readRequiredEnv(env, "PDPP_NEKO_DEPLOYMENT_ID"),
+    // Explicit, not inferred: only ever detach the one legacy network an
+    // operator configures (or the exact default this repo's own Compose
+    // files used before pdpp_neko_dynamic existed). The allocator must never
+    // guess at or detach a network it did not create/was not told about.
+    legacyNetwork: readOptionalEnv(env, "PDPP_NEKO_LEGACY_DOCKER_NETWORK") ?? legacyComposeDefaultNetwork(env),
     profileRoot,
     webrtcHostPortStart: hostPortStart,
     webrtcHostPortEnd: hostPortEnd,
@@ -1198,6 +1439,20 @@ function readRequiredEnv(env: NodeJS.ProcessEnv, name: string): string {
     throw new NekoSurfaceAllocatorServiceError("bad_request", `${name} is required`);
   }
   return value;
+}
+
+function readOptionalEnv(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  const value = env[name];
+  return value === undefined || value.length === 0 ? undefined : value;
+}
+
+// Matches this repo's own pre-durability-fix Compose default (see
+// docker-compose.neko.yml history before pdpp_neko_dynamic existed), so an
+// operator upgrading from that prior deploy gets automatic in-place
+// migration without needing to set PDPP_NEKO_LEGACY_DOCKER_NETWORK by hand.
+function legacyComposeDefaultNetwork(env: NodeJS.ProcessEnv): string {
+  const projectName = readOptionalEnv(env, "COMPOSE_PROJECT_NAME") ?? "pdpp";
+  return `${projectName}_default`;
 }
 
 function readIntegerEnv(env: NodeJS.ProcessEnv, name: string, fallback: number): number {

@@ -11,9 +11,11 @@ import {
 } from "../server/neko-surface-allocator-server.ts";
 
 const LABEL = "org.pdpp.reference.neko";
+const DEPLOYMENT_ID = "test-deployment";
 const BASE_OPTIONS = Object.freeze({
   image: "ghcr.io/m1k1o/neko/chromium:pdpp-pinned",
   network: "pdpp-neko",
+  deploymentId: DEPLOYMENT_ID,
   profileRoot: "/var/lib/pdpp/neko-profiles",
   webrtcHostPortStart: 59000,
   webrtcHostPortEnd: 59002,
@@ -95,6 +97,7 @@ test("parses env-driven HTTP listen config and allocator defaults", () => {
   const options = readNekoSurfaceAllocatorOptionsFromEnv({
     NEKO_IMAGE: "pdpp-neko:local",
     PDPP_NEKO_DOCKER_NETWORK: "pdpp_default",
+    PDPP_NEKO_DEPLOYMENT_ID: "test-deployment",
     PDPP_NEKO_PROFILE_STORAGE_ROOT: "/srv/pdpp/neko-profiles",
     PDPP_NEKO_ALLOCATOR_PORT: "7331",
     NEKO_DESKTOP_SCREEN: "1440x900@30",
@@ -124,18 +127,46 @@ test("dynamic surface network default does not derive from COMPOSE_PROJECT_NAME"
   const withProjectName = readNekoSurfaceAllocatorOptionsFromEnv({
     NEKO_IMAGE: "pdpp-neko:local",
     PDPP_NEKO_DOCKER_NETWORK: "pdpp_neko_dynamic",
+    PDPP_NEKO_DEPLOYMENT_ID: "test-deployment",
     PDPP_NEKO_PROFILE_STORAGE_ROOT: "/srv/pdpp/neko-profiles",
     COMPOSE_PROJECT_NAME: "some-other-project",
   });
   const withoutProjectName = readNekoSurfaceAllocatorOptionsFromEnv({
     NEKO_IMAGE: "pdpp-neko:local",
     PDPP_NEKO_DOCKER_NETWORK: "pdpp_neko_dynamic",
+    PDPP_NEKO_DEPLOYMENT_ID: "test-deployment",
     PDPP_NEKO_PROFILE_STORAGE_ROOT: "/srv/pdpp/neko-profiles",
   });
 
   assert.equal(withProjectName.network, "pdpp_neko_dynamic");
   assert.equal(withoutProjectName.network, "pdpp_neko_dynamic");
   assert.equal(withProjectName.network, withoutProjectName.network);
+});
+
+test("readNekoSurfaceAllocatorOptionsFromEnv requires PDPP_NEKO_DEPLOYMENT_ID with no default value", () => {
+  // No default is deliberate: see NekoSurfaceAllocatorServerOptions#deploymentId
+  // — two independently configured allocator instances on the same Docker
+  // host must never be able to collide on a shared default.
+  assert.throws(
+    () =>
+      readNekoSurfaceAllocatorOptionsFromEnv({
+        NEKO_IMAGE: "pdpp-neko:local",
+        PDPP_NEKO_DOCKER_NETWORK: "pdpp_neko_dynamic",
+        PDPP_NEKO_PROFILE_STORAGE_ROOT: "/srv/pdpp/neko-profiles",
+      }),
+    (error) => error instanceof NekoSurfaceAllocatorServiceError && error.code === "bad_request",
+  );
+});
+
+test("readNekoSurfaceAllocatorOptionsFromEnv parses deploymentId", () => {
+  const options = readNekoSurfaceAllocatorOptionsFromEnv({
+    NEKO_IMAGE: "pdpp-neko:local",
+    PDPP_NEKO_DOCKER_NETWORK: "pdpp_neko_dynamic",
+    PDPP_NEKO_DEPLOYMENT_ID: "prod-2026-07-14",
+    PDPP_NEKO_PROFILE_STORAGE_ROOT: "/srv/pdpp/neko-profiles",
+  });
+
+  assert.equal(options.deploymentId, "prod-2026-07-14");
 });
 
 test("ensureNetworkExists creates the network only when it does not already exist", async () => {
@@ -164,6 +195,413 @@ test("ensureNetworkExists tolerates a concurrent creator racing the same network
   const service = new NekoSurfaceAllocatorService({ ...BASE_OPTIONS, docker, fetchImpl: readyFetch() });
 
   await assert.doesNotReject(() => service.ensureNetworkExists());
+});
+
+test("ensureSurface migrates a legacy-network-only owned container to the expected network and detaches the legacy one", async () => {
+  // Fixture shape verified against live Docker (2026-07-14, independent
+  // review of commit 43249a265): `docker inspect` on real pre-change
+  // pdpp-neko-* containers confirms Docker Compose itself sets
+  // com.docker.compose.project on every container it creates, matching this
+  // instance's own project/deploymentId — addLegacyNetworkOwnedContainer's
+  // default `composeProject: DEPLOYMENT_ID` models exactly that observed
+  // shape, not a synthetic best-case. #isOwnedByThisDeployment therefore
+  // recognizes real legacy containers without needing the allocator's own
+  // container-create path to write com.docker.compose.project (it never
+  // could — that label belongs to Compose, not this allocator's code).
+  const docker = new FakeDocker();
+  docker.networks.add(BASE_OPTIONS.network);
+  docker.addLegacyNetworkOwnedContainer("container_1", { surfaceId: "surface_1", legacyNetwork: "pdpp_default" });
+  const service = new NekoSurfaceAllocatorService({
+    ...BASE_OPTIONS,
+    docker,
+    fetchImpl: readyFetch(),
+    legacyNetwork: "pdpp_default",
+  });
+
+  const surface = await service.ensureSurface({ surfaceId: "surface_1", connectorId: "chatgpt", profileKey: "profile_1" });
+
+  assert.equal(surface.container_id, "container_1", "the same container must survive the migration, never be replaced");
+  assert.equal(surface.health, "ready");
+  const migrated = docker.containers.get("container_1");
+  assert.ok(migrated.networks.has(BASE_OPTIONS.network), "expected network must be attached");
+  assert.equal(migrated.networks.has("pdpp_default"), false, "legacy network must be detached after successful migration");
+  const connectCall = docker.calls.find((call) => call.path === `/networks/${BASE_OPTIONS.network}/connect`);
+  assert.equal(connectCall.init.body.Container, "container_1");
+  const disconnectCall = docker.calls.find((call) => call.path === "/networks/pdpp_default/disconnect");
+  assert.equal(disconnectCall.init.body.Container, "container_1");
+});
+
+test("ensureSurface does NOT detach the legacy network until the expected network is proven reachable by direct IP probe, not just attached", async () => {
+  // hasNetwork() proves Docker created the endpoint, not that the neko
+  // process is actually reachable over it yet. This proves the allocator
+  // gates the legacy detach on an explicit reachability probe against the
+  // expected network's own IP address (never container-name DNS, which
+  // could silently succeed via the still-attached legacy network instead).
+  const docker = new FakeDocker();
+  docker.networks.add(BASE_OPTIONS.network);
+  docker.addLegacyNetworkOwnedContainer("container_1", { surfaceId: "surface_1", legacyNetwork: "pdpp_default" });
+  const expectedNetworkIp = docker.ipAddressFor("container_1", BASE_OPTIONS.network);
+  const requestedHosts = [];
+  let expectedNetworkReachable = false;
+  const service = new NekoSurfaceAllocatorService({
+    ...BASE_OPTIONS,
+    docker,
+    legacyNetwork: "pdpp_default",
+    fetchImpl: async (input) => {
+      const url = new URL(String(input));
+      requestedHosts.push(url.hostname);
+      if (url.hostname === expectedNetworkIp) {
+        // The expected-network IP specifically is unreachable — legacy
+        // must stay attached even though the attach step itself succeeded.
+        return expectedNetworkReachable
+          ? new Response("ok", { status: 200 })
+          : new Response("unreachable", { status: 503 });
+      }
+      // Container-name-DNS-routed probes (neko HTTP / CDP) always succeed,
+      // simulating the exact risk the commit calls out: the container is
+      // fully reachable via the still-attached legacy network path, so if
+      // readiness ever fell through to these probes while the expected
+      // network is unproven, it would misreport "ready".
+      if (url.pathname.includes("/json/version")) {
+        return Response.json({ Browser: "Chrome/126.0.0.0", webSocketDebuggerUrl: "ws://127.0.0.1/devtools/browser/1" });
+      }
+      return new Response("ok", { status: 200 });
+    },
+  });
+
+  const surface = await service.ensureSurface({ surfaceId: "surface_1", connectorId: "chatgpt", profileKey: "profile_1" });
+
+  const migrated = docker.containers.get("container_1");
+  assert.ok(migrated.networks.has(BASE_OPTIONS.network), "the expected network attach step itself must still have succeeded");
+  assert.ok(migrated.networks.has("pdpp_default"), "legacy network must remain attached because reachability on the expected network was never proven");
+  assert.equal(
+    docker.calls.some((call) => call.path === "/networks/pdpp_default/disconnect"),
+    false,
+    "no detach call may ever be issued before the expected-network reachability probe succeeds",
+  );
+  assert.ok(requestedHosts.includes(expectedNetworkIp), "the allocator must probe the container's IP address on the expected network directly");
+  assert.equal(surface.container_id, "container_1", "a still-pending migration must never replace the container");
+  // The core of this bug: attach succeeded but the direct-IP reachability
+  // probe failed. That state must be surfaced as a bounded, retryable
+  // "pending" result — never "ready" via the container-name-DNS probes that
+  // would otherwise be silently satisfied through the still-attached legacy
+  // network.
+  assert.equal(surface.health, "starting", "attach-success + reachability-fail must never report ready");
+  assert.equal(
+    surface.allocator_metadata.readiness,
+    "legacy_network_migration_pending",
+    "the specific reason must identify the pending migration, not a generic probe-unready reason",
+  );
+
+  // Retry: a later access with the same still-unreachable expected network
+  // must keep reporting the same bounded pending state, not flap to some
+  // other reason or health.
+  const retried = await service.getSurfaceStatus("surface_1");
+  assert.equal(retried.health, "starting");
+  assert.equal(retried.allocator_metadata.readiness, "legacy_network_migration_pending");
+  assert.ok(docker.containers.get("container_1").networks.has("pdpp_default"), "legacy network still must not be detached on a retry that keeps failing reachability");
+
+  // Eventual success: once the expected network actually becomes reachable,
+  // the next access must complete the migration and detach the legacy
+  // network, converging on a normal ready surface.
+  expectedNetworkReachable = true;
+  const recovered = await service.getSurfaceStatus("surface_1");
+  assert.equal(recovered.health, "ready");
+  assert.equal(recovered.allocator_metadata.readiness, "ready");
+  const recoveredContainer = docker.containers.get("container_1");
+  assert.ok(recoveredContainer.networks.has(BASE_OPTIONS.network));
+  assert.equal(recoveredContainer.networks.has("pdpp_default"), false, "legacy network must be detached once reachability is finally proven");
+});
+
+test("ensureSurface migration is idempotent when the container is already attached to the expected network", async () => {
+  const docker = new FakeDocker();
+  docker.networks.add(BASE_OPTIONS.network);
+  const service = new NekoSurfaceAllocatorService({
+    ...BASE_OPTIONS,
+    docker,
+    fetchImpl: readyFetch(),
+    legacyNetwork: "pdpp_default",
+  });
+  await service.ensureSurface({ surfaceId: "surface_1", connectorId: "chatgpt", profileKey: "profile_1" });
+  docker.calls.length = 0;
+
+  await service.ensureSurface({ surfaceId: "surface_1", connectorId: "chatgpt", profileKey: "profile_1" });
+
+  assert.equal(docker.calls.some((call) => call.path.includes("/connect")), false);
+  assert.equal(docker.calls.some((call) => call.path.includes("/disconnect")), false);
+});
+
+test("ensureSurface never detaches a network other than the explicitly configured legacy network", async () => {
+  const docker = new FakeDocker();
+  docker.networks.add(BASE_OPTIONS.network);
+  const id = "container_1";
+  docker.addLegacyNetworkOwnedContainer(id, { surfaceId: "surface_1", legacyNetwork: "pdpp_default" });
+  // A second, unrelated user network the container happens to also be on.
+  // Nothing in this migration is allowed to touch it, configured or not.
+  docker.containers.get(id).networks.add("some-other-user-network");
+  const service = new NekoSurfaceAllocatorService({
+    ...BASE_OPTIONS,
+    docker,
+    fetchImpl: readyFetch(),
+    legacyNetwork: "pdpp_default",
+  });
+
+  await service.ensureSurface({ surfaceId: "surface_1", connectorId: "chatgpt", profileKey: "profile_1" });
+
+  const migrated = docker.containers.get(id);
+  assert.ok(migrated.networks.has("some-other-user-network"), "unrelated user networks must never be touched");
+  assert.equal(migrated.networks.has("pdpp_default"), false);
+  assert.equal(
+    docker.calls.some((call) => call.path === "/networks/some-other-user-network/disconnect"),
+    false,
+  );
+});
+
+test("ensureSurface does not detach the legacy network when legacyNetwork is not configured", async () => {
+  const docker = new FakeDocker();
+  docker.networks.add(BASE_OPTIONS.network);
+  docker.addLegacyNetworkOwnedContainer("container_1", { surfaceId: "surface_1", legacyNetwork: "pdpp_default" });
+  const service = new NekoSurfaceAllocatorService({
+    ...BASE_OPTIONS,
+    docker,
+    fetchImpl: readyFetch(),
+  });
+
+  const surface = await service.ensureSurface({ surfaceId: "surface_1", connectorId: "chatgpt", profileKey: "profile_1" });
+
+  assert.equal(surface.container_id, "container_1");
+  const migrated = docker.containers.get("container_1");
+  assert.ok(migrated.networks.has(BASE_OPTIONS.network), "network attach must still happen without legacyNetwork config");
+  assert.ok(migrated.networks.has("pdpp_default"), "without an explicit legacyNetwork, nothing is ever detached");
+});
+
+test("ensureSurface preserves the container and reports a bounded pending state when the network attach fails", async () => {
+  const docker = new FakeDocker();
+  docker.networks.add(BASE_OPTIONS.network);
+  docker.addLegacyNetworkOwnedContainer("container_1", { surfaceId: "surface_1", legacyNetwork: "pdpp_default" });
+  docker.networkConnectFailFor.add("container_1");
+  const service = new NekoSurfaceAllocatorService({
+    ...BASE_OPTIONS,
+    docker,
+    fetchImpl: readyFetch(),
+    legacyNetwork: "pdpp_default",
+  });
+
+  const surface = await service.ensureSurface({ surfaceId: "surface_1", connectorId: "chatgpt", profileKey: "profile_1" });
+
+  assert.equal(surface.container_id, "container_1", "a failed migration must never replace the existing container");
+  assert.equal(surface.health, "starting");
+  assert.equal(surface.allocator_metadata.readiness, "legacy_network_migration_pending");
+  const migrated = docker.containers.get("container_1");
+  assert.ok(migrated.networks.has("pdpp_default"), "legacy network must remain attached when migration fails");
+  assert.equal(migrated.networks.has(BASE_OPTIONS.network), false);
+});
+
+test("ensureSurface keeps the legacy network attached when detach fails, but still reports the surface as reachable", async () => {
+  const docker = new FakeDocker();
+  docker.networks.add(BASE_OPTIONS.network);
+  docker.addLegacyNetworkOwnedContainer("container_1", { surfaceId: "surface_1", legacyNetwork: "pdpp_default" });
+  docker.networkDisconnectFailFor.add("container_1");
+  const service = new NekoSurfaceAllocatorService({
+    ...BASE_OPTIONS,
+    docker,
+    fetchImpl: readyFetch(),
+    legacyNetwork: "pdpp_default",
+  });
+
+  const surface = await service.ensureSurface({ surfaceId: "surface_1", connectorId: "chatgpt", profileKey: "profile_1" });
+
+  assert.equal(surface.container_id, "container_1");
+  assert.equal(surface.health, "ready", "the container is already reachable on the new network, so detach failure is not a health problem");
+  const migrated = docker.containers.get("container_1");
+  assert.ok(migrated.networks.has(BASE_OPTIONS.network));
+  assert.ok(migrated.networks.has("pdpp_default"), "legacy network stays attached until a later detach attempt succeeds");
+});
+
+test("ensureSurface retries a previously failed legacy detach on the next access", async () => {
+  const docker = new FakeDocker();
+  docker.networks.add(BASE_OPTIONS.network);
+  docker.addLegacyNetworkOwnedContainer("container_1", { surfaceId: "surface_1", legacyNetwork: "pdpp_default" });
+  docker.networkDisconnectFailFor.add("container_1");
+  const service = new NekoSurfaceAllocatorService({
+    ...BASE_OPTIONS,
+    docker,
+    fetchImpl: readyFetch(),
+    legacyNetwork: "pdpp_default",
+  });
+  await service.ensureSurface({ surfaceId: "surface_1", connectorId: "chatgpt", profileKey: "profile_1" });
+  docker.networkDisconnectFailFor.delete("container_1");
+
+  await service.ensureSurface({ surfaceId: "surface_1", connectorId: "chatgpt", profileKey: "profile_1" });
+
+  assert.equal(docker.containers.get("container_1").networks.has("pdpp_default"), false);
+});
+
+test("getSurfaceStatus migrates a legacy-network-only container without going through ensureSurface", async () => {
+  const docker = new FakeDocker();
+  docker.networks.add(BASE_OPTIONS.network);
+  docker.addLegacyNetworkOwnedContainer("container_1", { surfaceId: "surface_1", legacyNetwork: "pdpp_default" });
+  const service = new NekoSurfaceAllocatorService({
+    ...BASE_OPTIONS,
+    docker,
+    fetchImpl: readyFetch(),
+    legacyNetwork: "pdpp_default",
+  });
+
+  const status = await service.getSurfaceStatus("surface_1");
+
+  assert.equal(status?.container_id, "container_1");
+  assert.equal(status?.health, "ready");
+  const migrated = docker.containers.get("container_1");
+  assert.ok(migrated.networks.has(BASE_OPTIONS.network));
+  assert.equal(migrated.networks.has("pdpp_default"), false);
+});
+
+test("listSurfaces migrates every legacy-network-only owned container it discovers", async () => {
+  const docker = new FakeDocker();
+  docker.networks.add(BASE_OPTIONS.network);
+  docker.addLegacyNetworkOwnedContainer("container_1", { surfaceId: "surface_1", legacyNetwork: "pdpp_default", hostPort: 59000 });
+  docker.addLegacyNetworkOwnedContainer("container_2", { surfaceId: "surface_2", legacyNetwork: "pdpp_default", hostPort: 59001 });
+  const service = new NekoSurfaceAllocatorService({
+    ...BASE_OPTIONS,
+    docker,
+    fetchImpl: readyFetch(),
+    legacyNetwork: "pdpp_default",
+  });
+
+  const surfaces = await service.listSurfaces();
+
+  assert.deepEqual(
+    surfaces.map((surface) => [surface.surface_id, surface.health]),
+    [
+      ["surface_1", "ready"],
+      ["surface_2", "ready"],
+    ],
+  );
+  assert.equal(docker.containers.get("container_1").networks.has("pdpp_default"), false);
+  assert.equal(docker.containers.get("container_2").networks.has("pdpp_default"), false);
+});
+
+test("ensureSurface migrates a container being restarted from an exited-but-not-replaceable state", async () => {
+  // Mirrors the "restart into new config" race: the container was stopped
+  // cleanly (not exited/dead) and only needs a start, not a replace — the
+  // network migration must still run on that path.
+  const docker = new FakeDocker();
+  docker.networks.add(BASE_OPTIONS.network);
+  docker.addLegacyNetworkOwnedContainer("container_1", { surfaceId: "surface_1", legacyNetwork: "pdpp_default" });
+  docker.containers.get("container_1").running = false;
+  docker.containers.get("container_1").state = "created";
+  const service = new NekoSurfaceAllocatorService({
+    ...BASE_OPTIONS,
+    docker,
+    fetchImpl: readyFetch(),
+    legacyNetwork: "pdpp_default",
+  });
+
+  const surface = await service.ensureSurface({ surfaceId: "surface_1", connectorId: "chatgpt", profileKey: "profile_1" });
+
+  assert.equal(surface.container_id, "container_1");
+  assert.equal(docker.containers.get("container_1").running, true);
+  assert.equal(docker.containers.get("container_1").networks.has(BASE_OPTIONS.network), true);
+  assert.equal(docker.containers.get("container_1").networks.has("pdpp_default"), false);
+});
+
+test("an unnamespaced legacy container from a DIFFERENT Compose project is invisible and untouched", async () => {
+  // A genuinely unnamespaced legacy container (no deployment_id label at
+  // all) is only recognized when its Docker-Compose-assigned
+  // com.docker.compose.project label matches THIS instance's deploymentId.
+  // A container from an unrelated Compose project must never be reused,
+  // migrated, or otherwise touched, even though it carries the same generic
+  // owner label — this is the actual isolation boundary, not an opt-in flag.
+  const docker = new FakeDocker();
+  docker.networks.add(BASE_OPTIONS.network);
+  docker.addLegacyNetworkOwnedContainer("preexisting_legacy_container", {
+    surfaceId: "surface_1",
+    legacyNetwork: "pdpp_default",
+    composeProject: "some-other-compose-project",
+  });
+  const service = new NekoSurfaceAllocatorService({
+    ...BASE_OPTIONS,
+    docker,
+    fetchImpl: readyFetch(),
+    legacyNetwork: "pdpp_default",
+  });
+
+  const surface = await service.ensureSurface({ surfaceId: "surface_1", connectorId: "chatgpt", profileKey: "profile_1" });
+
+  assert.notEqual(surface.container_id, "preexisting_legacy_container", "a legacy container from a different Compose project must never be reused");
+  assert.equal(docker.containers.get("preexisting_legacy_container").networks.has("pdpp_default"), true, "the foreign-project container itself must be left completely untouched");
+  assert.equal(
+    docker.calls.some((call) => call.init?.body?.Container === "preexisting_legacy_container"),
+    false,
+    "no network connect/disconnect call may ever reference a container from a different Compose project",
+  );
+});
+
+test("a container belonging to a DIFFERENT deployment id is never enumerated, migrated, or otherwise touched", async () => {
+  // This is the regression guard for the isolation failure: two allocator
+  // instances (e.g. a throwaway smoke run and a real deployment) sharing a
+  // Docker daemon and the same generic owner label must never be able to
+  // see or mutate each other's containers. Recognition of a genuinely
+  // unnamespaced legacy container (Compose-project match, no explicit
+  // opt-in flag) is exclusively for containers with NO deployment_id label
+  // at all — never for resolving a conflict between two EXPLICITLY named
+  // deployments, which is what this test covers.
+  const docker = new FakeDocker();
+  docker.networks.add(BASE_OPTIONS.network);
+  docker.addLegacyNetworkOwnedContainer("foreign_deployment_container", {
+    surfaceId: "surface_1",
+    legacyNetwork: "pdpp_default",
+  });
+  docker.containers.get("foreign_deployment_container").labels[`${LABEL}.deployment_id`] = "some-other-deployment";
+  const service = new NekoSurfaceAllocatorService({
+    ...BASE_OPTIONS,
+    docker,
+    fetchImpl: readyFetch(),
+    legacyNetwork: "pdpp_default",
+  });
+
+  const surface = await service.ensureSurface({ surfaceId: "surface_1", connectorId: "chatgpt", profileKey: "profile_1" });
+  const listed = await service.listSurfaces();
+  const status = await service.getSurfaceStatus("surface_1");
+
+  assert.notEqual(surface.container_id, "foreign_deployment_container");
+  assert.equal(
+    listed.some((s) => s.container_id === "foreign_deployment_container"),
+    false,
+    "listSurfaces must never enumerate a container belonging to a different deployment id",
+  );
+  assert.equal(status?.container_id, surface.container_id, "getSurfaceStatus for this surface_id must resolve to this deployment's own new container, never the foreign one");
+  assert.equal(
+    docker.containers.get("foreign_deployment_container").networks.has("pdpp_default"),
+    true,
+    "the foreign-deployment container's network attachment must be completely unchanged",
+  );
+  assert.equal(
+    docker.calls.some((call) => call.init?.body?.Container === "foreign_deployment_container"),
+    false,
+    "no network connect/disconnect call may ever reference a different deployment's container",
+  );
+});
+
+test("readNekoSurfaceAllocatorOptionsFromEnv defaults legacyNetwork to the Compose default network name", () => {
+  const withProjectName = readNekoSurfaceAllocatorOptionsFromEnv({
+    NEKO_IMAGE: "pdpp-neko:local",
+    PDPP_NEKO_DOCKER_NETWORK: "pdpp_neko_dynamic",
+    PDPP_NEKO_DEPLOYMENT_ID: "test-deployment",
+    PDPP_NEKO_PROFILE_STORAGE_ROOT: "/srv/pdpp/neko-profiles",
+    COMPOSE_PROJECT_NAME: "pdpp",
+  });
+  const withExplicitOverride = readNekoSurfaceAllocatorOptionsFromEnv({
+    NEKO_IMAGE: "pdpp-neko:local",
+    PDPP_NEKO_DOCKER_NETWORK: "pdpp_neko_dynamic",
+    PDPP_NEKO_DEPLOYMENT_ID: "test-deployment",
+    PDPP_NEKO_PROFILE_STORAGE_ROOT: "/srv/pdpp/neko-profiles",
+    PDPP_NEKO_LEGACY_DOCKER_NETWORK: "custom_legacy_net",
+  });
+
+  assert.equal(withProjectName.legacyNetwork, "pdpp_default");
+  assert.equal(withExplicitOverride.legacyNetwork, "custom_legacy_net");
 });
 
 test("startNekoSurfaceAllocatorServer ensures the dynamic surface network exists before listening", async () => {
@@ -207,6 +645,15 @@ test("compose declares the dynamic surface network as externally managed, not Co
   assert.doesNotMatch(compose, /PDPP_NEKO_DOCKER_NETWORK:.*COMPOSE_PROJECT_NAME/);
 });
 
+test("compose declares an explicit legacy network for in-place migration of pre-existing surfaces", async () => {
+  const compose = await readFile(new URL("../../docker-compose.neko.yml", import.meta.url), "utf8");
+
+  assert.match(
+    compose,
+    /PDPP_NEKO_LEGACY_DOCKER_NETWORK: \$\{PDPP_NEKO_LEGACY_DOCKER_NETWORK:-\$\{COMPOSE_PROJECT_NAME:-pdpp\}_default\}/,
+  );
+});
+
 test("managed n.eko Chrome policy restores prior browser session", async () => {
   const policies = JSON.parse(await readFile(new URL("../../docker/neko/policies.json", import.meta.url), "utf8"));
 
@@ -221,6 +668,7 @@ test("parses explicit n.eko profile owner uid and gid overrides", () => {
   const options = readNekoSurfaceAllocatorOptionsFromEnv({
     NEKO_IMAGE: "pdpp-neko:local",
     PDPP_NEKO_DOCKER_NETWORK: "pdpp_default",
+    PDPP_NEKO_DEPLOYMENT_ID: "test-deployment",
     PDPP_NEKO_PROFILE_STORAGE_ROOT: "/srv/pdpp/neko-profiles",
     PDPP_NEKO_PROFILE_OWNER_UID: "1001",
     PDPP_NEKO_PROFILE_OWNER_GID: "1002",
@@ -756,6 +1204,9 @@ class FakeDocker {
   omitPortBindingsWhenStopped = false;
   removeOnStop = false;
   networkCreateConflict = false;
+  networkConnectFailFor = new Set();
+  networkDisconnectFailFor = new Set();
+  ipAssignments = new Map();
 
   async requestJson(path, init = {}) {
     this.calls.push({ path, init });
@@ -780,6 +1231,34 @@ class FakeDocker {
       }
       this.networks.add(init.body.Name);
       return { Id: init.body.Name };
+    }
+    const connectMatch = path.match(/^\/networks\/([^/]+)\/connect$/);
+    if (connectMatch) {
+      const network = decodeURIComponent(connectMatch[1]);
+      const containerId = init.body.Container;
+      if (this.networkConnectFailFor.has(containerId)) {
+        throw new NekoSurfaceAllocatorServiceError(
+          "docker_http_error",
+          `Docker POST /networks/${network}/connect returned HTTP 500: simulated connect failure`,
+        );
+      }
+      const container = this.containers.get(containerId);
+      container?.networks.add(network);
+      return null;
+    }
+    const disconnectMatch = path.match(/^\/networks\/([^/]+)\/disconnect$/);
+    if (disconnectMatch) {
+      const network = decodeURIComponent(disconnectMatch[1]);
+      const containerId = init.body.Container;
+      if (this.networkDisconnectFailFor.has(containerId)) {
+        throw new NekoSurfaceAllocatorServiceError(
+          "docker_http_error",
+          `Docker POST /networks/${network}/disconnect returned HTTP 500: simulated disconnect failure`,
+        );
+      }
+      const container = this.containers.get(containerId);
+      container?.networks.delete(network);
+      return null;
     }
     if (path === "/containers/json") {
       return [...this.containers.values()]
@@ -806,7 +1285,7 @@ class FakeDocker {
         name: init.query.name,
         running: false,
         hostPort,
-        network: init.body.HostConfig.NetworkMode,
+        networks: new Set([init.body.HostConfig.NetworkMode]),
         listAsOwned: true,
       });
       return { Id: id };
@@ -865,7 +1344,9 @@ class FakeDocker {
         },
         NetworkSettings: {
           Ports: ports,
-          Networks: { [container.network]: {} },
+          Networks: Object.fromEntries(
+            [...container.networks].map((name) => [name, { IPAddress: this.ipAddressFor(container.id, name) }]),
+          ),
         },
       };
     }
@@ -879,7 +1360,7 @@ class FakeDocker {
       name: "foreign",
       running: true,
       hostPort: 59001,
-      network: BASE_OPTIONS.network,
+      networks: new Set([BASE_OPTIONS.network]),
       listAsOwned: false,
     });
   }
@@ -887,11 +1368,11 @@ class FakeDocker {
   addOwnedContainerWithoutPublishedPorts(id, labels) {
     this.containers.set(id, {
       id,
-      labels,
+      labels: { [`${LABEL}.deployment_id`]: DEPLOYMENT_ID, ...labels },
       name: "created-without-published-ports",
       running: false,
       hostPort: undefined,
-      network: BASE_OPTIONS.network,
+      networks: new Set([BASE_OPTIONS.network]),
       listAsOwned: true,
       state: "created",
     });
@@ -900,11 +1381,11 @@ class FakeDocker {
   addStoppedOwnedContainerWithoutPublishedPorts(id, labels) {
     this.containers.set(id, {
       id,
-      labels,
+      labels: { [`${LABEL}.deployment_id`]: DEPLOYMENT_ID, ...labels },
       name: "stopped-without-published-ports",
       running: false,
       hostPort: undefined,
-      network: BASE_OPTIONS.network,
+      networks: new Set([BASE_OPTIONS.network]),
       listAsOwned: true,
       state: "exited",
     });
@@ -914,17 +1395,59 @@ class FakeDocker {
     this.startFailurePorts.add(port);
   }
 
+  ipAddressFor(containerId, network) {
+    const key = `${containerId}:${network}`;
+    let index = this.ipAssignments.get(key);
+    if (index === undefined) {
+      index = this.ipAssignments.size + 10;
+      this.ipAssignments.set(key, index);
+    }
+    return `10.99.0.${index}`;
+  }
+
   addOwnedSummaryForForeignInspect(id, surfaceId) {
     this.containers.set(id, {
       id,
-      labels: { [`${LABEL}.owner`]: "pdpp-reference", [`${LABEL}.surface_id`]: surfaceId },
+      labels: {
+        [`${LABEL}.owner`]: "pdpp-reference",
+        [`${LABEL}.deployment_id`]: DEPLOYMENT_ID,
+        [`${LABEL}.surface_id`]: surfaceId,
+      },
       name: "foreign-inspect",
       running: true,
       hostPort: 59000,
-      network: BASE_OPTIONS.network,
+      networks: new Set([BASE_OPTIONS.network]),
       listAsOwned: true,
     });
     this.foreignInspectIds.add(id);
+  }
+
+  // Simulates a container created before pdpp_neko_dynamic existed: running,
+  // owned, healthy, but attached only to the legacy network — never the
+  // allocator's expected network.
+  // composeProject defaults to this test file's own deployment id, matching
+  // the real-world case: a legacy container created by THIS SAME Compose
+  // project before deployment_id existed. Pass a different value to
+  // simulate a container from an unrelated Compose project, which must
+  // never be recognized regardless of the generic owner label matching.
+  addLegacyNetworkOwnedContainer(id, { surfaceId, legacyNetwork, hostPort = 59000, composeProject = DEPLOYMENT_ID }) {
+    this.containers.set(id, {
+      id,
+      labels: {
+        [`${LABEL}.owner`]: "pdpp-reference",
+        [`${LABEL}.backend`]: "neko",
+        [`${LABEL}.surface_id`]: surfaceId,
+        [`${LABEL}.connector_id`]: "chatgpt",
+        [`${LABEL}.profile_key`]: "profile_1",
+        [`${LABEL}.webrtc_host_port`]: String(hostPort),
+        "com.docker.compose.project": composeProject,
+      },
+      name: `pdpp-neko-chatgpt-${id}`,
+      running: true,
+      hostPort,
+      networks: new Set([legacyNetwork]),
+      listAsOwned: true,
+    });
   }
 }
 

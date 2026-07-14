@@ -20,25 +20,42 @@ DENYLIST_RE='^(pdpp|pdpp_default|pdpp-reference)$'
 RANDOM_SUFFIX="$(od -An -N4 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' || echo "$$$(date +%s 2>/dev/null || echo 0)")"
 PROJECT_NAME="pdppnetdurasmoke-$$-${RANDOM_SUFFIX}"
 DYNAMIC_NETWORK="${PROJECT_NAME}-neko-dynamic"
+# Required by the allocator with no code-level default (see
+# NekoSurfaceAllocatorServerOptions#deploymentId). Deliberately the SAME
+# value as PROJECT_NAME (== COMPOSE_PROJECT_NAME) — this instance's
+# deploymentId must equal its own Compose project identity for
+# #isOwnedByThisDeployment to work correctly and never collide with a
+# different deployment's containers on a shared Docker host.
+DEPLOYMENT_ID="$PROJECT_NAME"
 
 if [[ "$PROJECT_NAME" =~ $DENYLIST_RE || "$DYNAMIC_NETWORK" =~ $DENYLIST_RE ]]; then
   echo "n.eko network durability Docker smoke refused to run: synthesized identifier collided with a denylisted live/default name ($PROJECT_NAME / $DYNAMIC_NETWORK)." >&2
   exit 1
 fi
-if [[ -z "$PROJECT_NAME" || -z "$DYNAMIC_NETWORK" ]]; then
-  echo "n.eko network durability Docker smoke refused to run: failed to synthesize a non-empty throwaway project/network name." >&2
+if [[ -z "$PROJECT_NAME" || -z "$DYNAMIC_NETWORK" || -z "$DEPLOYMENT_ID" ]]; then
+  echo "n.eko network durability Docker smoke refused to run: failed to synthesize a non-empty throwaway identifier." >&2
   exit 1
 fi
 
-PROFILE_ROOT="${PDPP_NEKO_PROFILE_STORAGE_ROOT:-/tmp/pdpp-neko-profiles-net-durability-smoke}"
+# Deliberately does NOT read PDPP_NEKO_PROFILE_STORAGE_ROOT from the
+# inherited environment, for the same reason COMPOSE_PROJECT_NAME and
+# PDPP_NEKO_DOCKER_NETWORK above are never inherited: a real deploy shell is
+# likely to already have this set, and honoring it here would let this
+# throwaway harness read/write a live deployment's Chromium profile
+# directories instead of its own. Always synthesized fresh, scoped by this
+# run's own PROJECT_NAME, so two concurrent invocations (or one that failed
+# to clean up a prior run) never collide or race on each other's profile
+# state.
+PROFILE_ROOT="/tmp/pdpp-neko-profiles-${PROJECT_NAME}"
 HOST_PORT_START="${PDPP_NEKO_WEBRTC_HOST_PORT_START:-59201}"
 HOST_PORT_END="${PDPP_NEKO_WEBRTC_HOST_PORT_END:-59201}"
 LABEL_OWNER="org.pdpp.reference.neko.owner=pdpp-reference"
-SURFACE_LABEL="org.pdpp.reference.neko.surface_id"
+LABEL_DEPLOYMENT="org.pdpp.reference.neko.deployment_id=${DEPLOYMENT_ID}"
 SMOKE_SURFACE="net-durability-smoke-surface"
 
 export COMPOSE_PROJECT_NAME="$PROJECT_NAME"
 export PDPP_NEKO_DOCKER_NETWORK="$DYNAMIC_NETWORK"
+export PDPP_NEKO_DEPLOYMENT_ID="$DEPLOYMENT_ID"
 export PDPP_NEKO_PROFILE_STORAGE_ROOT="$PROFILE_ROOT"
 export PDPP_NEKO_WEBRTC_HOST_PORT_START="$HOST_PORT_START"
 export PDPP_NEKO_WEBRTC_HOST_PORT_END="$HOST_PORT_END"
@@ -48,12 +65,36 @@ export NEKO_USERNAME="${NEKO_USERNAME:-operator}"
 
 DC=(docker compose -f docker-compose.yml -f docker-compose.neko.yml --profile neko-dynamic)
 
+# Defense in depth beyond the docker ps --filter match itself: re-inspect
+# each candidate id and refuse to remove it unless the label value on the
+# container is BYTE-IDENTICAL to this run's own synthesized identifier.
+# Never trust a filter match alone for a destructive operation.
+rm_if_labeled_exactly() {
+  local label_key="$1" expected_value="$2" id
+  shift 2
+  for id in "$@"; do
+    [[ -n "$id" ]] || continue
+    local actual_value
+    actual_value="$(docker inspect -f "{{ index .Config.Labels \"$label_key\" }}" "$id" 2>/dev/null || true)"
+    if [[ "$actual_value" == "$expected_value" ]]; then
+      docker rm -f "$id" >/dev/null 2>&1 || true
+    else
+      echo "n.eko network durability Docker smoke: refused to remove $id — $label_key was '$actual_value', expected exactly '$expected_value'." >&2
+    fi
+  done
+}
+
 cleanup() {
   set +e
   local ids
-  ids="$(docker ps -aq --filter "label=$LABEL_OWNER" --filter "label=$SURFACE_LABEL=$SMOKE_SURFACE" 2>/dev/null || true)"
+  # Scoped by this exact run's OWN deployment_id label — never the fixed
+  # surface-id label alone, which is a constant string shared across every
+  # invocation of this script (concurrent runs, or a coincidental unrelated
+  # live surface using the same id) and would let one run's cleanup remove
+  # a container it does not own.
+  ids="$(docker ps -aq --filter "label=$LABEL_OWNER" --filter "label=$LABEL_DEPLOYMENT" 2>/dev/null || true)"
   if [[ -n "$ids" ]]; then
-    docker rm -f $ids >/dev/null 2>&1 || true
+    rm_if_labeled_exactly "org.pdpp.reference.neko.deployment_id" "$DEPLOYMENT_ID" $ids
   fi
   "${DC[@]}" down --remove-orphans >/dev/null 2>&1 || true
   # Only this smoke's throwaway network is removed here — an externally

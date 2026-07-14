@@ -109,6 +109,28 @@ services:
       # reachability. The name is fixed, not COMPOSE_PROJECT_NAME-scoped,
       # because its whole purpose is to outlive any one project's lifecycle.
       PDPP_NEKO_DOCKER_NETWORK: ${PDPP_NEKO_DOCKER_NETWORK:-pdpp_neko_dynamic}
+      # Required by the allocator with NO code-level default (see
+      # NekoSurfaceAllocatorServerOptions#deploymentId) — two independently
+      # configured allocator instances sharing a Docker host (e.g. a
+      # throwaway smoke/test instance and this real deployment) must never
+      # be able to collide by omission. Deliberately defaults to
+      # COMPOSE_PROJECT_NAME itself, not a separate literal: this identity
+      # must equal the Compose-assigned com.docker.compose.project label for
+      # #isOwnedByThisDeployment to safely recognize this project's own
+      # pre-existing unnamespaced legacy containers (see
+      # migrate-in-place notes below) without a misconfigurable opt-in flag.
+      # A throwaway/smoke instance MUST override both COMPOSE_PROJECT_NAME
+      # and this to distinct, generated values (see
+      # docker-neko-network-migration-smoke.sh's own denylist) — never rely
+      # on or reproduce this default.
+      PDPP_NEKO_DEPLOYMENT_ID: ${PDPP_NEKO_DEPLOYMENT_ID:-${COMPOSE_PROJECT_NAME:-pdpp}}
+      # Existing surfaces from before pdpp_neko_dynamic existed are still
+      # attached only to Compose's implicit default network (see
+      # neko-surface-allocator-server.ts#migrateContainerNetworkIfNeeded).
+      # Naming it explicitly here — rather than having the allocator infer it
+      # — keeps "which network may this allocator ever detach" an explicit,
+      # reviewable config value, never a guess.
+      PDPP_NEKO_LEGACY_DOCKER_NETWORK: ${PDPP_NEKO_LEGACY_DOCKER_NETWORK:-${COMPOSE_PROJECT_NAME:-pdpp}_default}
       PDPP_NEKO_PROFILE_STORAGE_ROOT: ${PDPP_NEKO_PROFILE_STORAGE_ROOT:-/var/lib/pdpp/neko-profiles}
       PDPP_NEKO_PROFILE_OWNER_UID: ${PDPP_NEKO_PROFILE_OWNER_UID:-1000}
       PDPP_NEKO_PROFILE_OWNER_GID: ${PDPP_NEKO_PROFILE_OWNER_GID:-1000}
