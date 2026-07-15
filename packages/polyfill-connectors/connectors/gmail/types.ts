@@ -1,7 +1,12 @@
 // Shapes for the Gmail connector. Extracted from index.ts so parsers.ts
 // and tests can import them without pulling in the IMAP runtime entry.
 
-import type { DetailCoverageMessage, DetailGapMessage } from "../../src/connector-runtime.ts";
+import type {
+  DetailCoverageMessage,
+  DetailGapMessage,
+  DetailGapRecoveredMessage,
+  DetailGapStartEntry,
+} from "../../src/connector-runtime.ts";
 
 export interface StreamRequest {
   name: string;
@@ -10,6 +15,7 @@ export interface StreamRequest {
 }
 
 export interface StartMessage {
+  detail_gaps?: readonly DetailGapStartEntry[];
   scope?: { streams?: readonly StreamRequest[] };
   state?: Record<string, unknown>;
   streamsToBackfill?: readonly string[];
@@ -86,7 +92,11 @@ export type EmittedMessage =
   // host commit-gate can credit the missing key against a durable pending gap
   // (gap_keys alone do not satisfy it). Already a known runtime protocol
   // message; added to the local union so `emit()` can carry it.
-  | DetailGapMessage;
+  | DetailGapMessage
+  // Reference-only recovery acknowledgement for a served pending attachment
+  // gap. The Gmail connector emits this only after the matching attachment
+  // record actually lands.
+  | DetailGapRecoveredMessage;
 
 export interface AttachmentRecord {
   blob_ref: BlobRef | null;

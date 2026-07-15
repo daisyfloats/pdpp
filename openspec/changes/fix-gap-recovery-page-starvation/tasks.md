@@ -1,0 +1,61 @@
+## 1. Store Fix (connector-neutral)
+
+- [x] Recover the aging-bucket `ORDER BY` (attempt_count minus a capped
+      age-bonus, tie-broken by last_attempt_at/created_at/gap_id) from
+      `waspflow/gmail-completeness-revise-0714` in both the SQLite and
+      Postgres `listPendingGaps` implementations.
+- [x] Reconcile the recovered diff against current `main` (typecheck + full
+      store test suite green).
+
+## 2. Gmail Connector Fix
+
+- [x] Recover the Gmail attachment-recovery wiring: match served
+      `START.detail_gaps` attachments by id/message_id/part_index, emit
+      `DETAIL_GAP_RECOVERED` on successful hydration.
+- [x] Recover activating historical attachment backfill when a pending
+      attachment detail backlog exists (not only on explicit
+      `streamsToBackfill`).
+- [x] Reconcile the recovered diff against current `main` (typecheck + full
+      Gmail connector test suite green).
+
+## 3. Additional Regression Tests (beyond the recovered branch)
+
+- [x] Reproduce a backlog larger than one recovery page across many
+      successive 15-minute-cadence runs and prove every eligible row
+      eventually advances (not just single-selection ordering).
+- [x] Prove backoff-deferred rows stay excluded across runs regardless of
+      attempt_count or age.
+- [x] Prove terminal rows never resurface across runs regardless of
+      attempt_count or age.
+- [x] Prove a backlog within one page is unaffected (membership, not just
+      order).
+- [x] Prove the multi-run drain test is mutation-resistant (fails under the
+      original `ORDER BY created_at` behavior).
+
+## 4. Validation
+
+- [x] Run focused `connector-detail-gap-store.test.js`,
+      `detail-gap-page-request-oracle.test.js`, `recovery-decision.test.js`,
+      terminal-gap suites, Gmail connector suites, Chase gap-recovery suite.
+- [x] Run typecheck for `reference-implementation` and
+      `packages/polyfill-connectors`.
+- [x] Lint touched `.ts` files (`.js` store files are exempt from lint per
+      repo policy pending TS migration).
+- [x] `openspec validate fix-gap-recovery-page-starvation --strict`.
+
+## 5. Revision (independent gate review, 2026-07-15)
+
+- [x] Fix B1: gate `DETAIL_GAP_RECOVERED` on `hydration_status === "hydrated"`
+      only (not merely "record emitted") — `failed`/`deferred` never recover.
+- [x] Decide `too_large`: excluded from recovery (never the subject of a
+      durable `DETAIL_GAP`; already covered via `optional_skip_keys`), and
+      documented in code comments + spec.
+- [x] Add mutation-resistant regression: served gap re-fails hydration → no
+      `DETAIL_GAP_RECOVERED`, attachment lands in `gapKeys`/`failedRecords`
+      (the ordinary requeue path) so the durable gap stays pending/retryable.
+- [x] Make SQLite's `last_attempt_at` fallback symmetric with Postgres via
+      `NULLIF(last_attempt_at, '')` in both engines' `ORDER BY`.
+- [x] Re-run focused SQLite suite, isolated-throwaway-Postgres suite (never
+      touching the live `pdpp-postgres-1`), Gmail suite, typecheck, lint,
+      `openspec validate --strict`, diff review.
+- [x] Amend commit `d66f38302`; update maker report.

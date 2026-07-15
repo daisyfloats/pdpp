@@ -467,6 +467,288 @@ test('listPendingGaps returns only retry-eligible pending gaps', withTempDb(asyn
   );
 }));
 
+test('listPendingGaps prefers lower-attempt work so one hot row cannot starve fresh gaps', withTempDb(async () => {
+  const store = createSqliteConnectorDetailGapStore();
+  const hot = await store.upsertPendingGap({
+    connectorId: 'chatgpt',
+    grantId: 'grant_1',
+    stream: 'conversations',
+    recordKey: 'hot',
+    detailLocator: { conversation_id: 'hot' },
+  });
+
+  for (let attempt = 0; attempt < 24; attempt++) {
+    await store.markGapStatus(hot.gap_id, 'in_progress', { runId: `run_hot_${attempt}` });
+    await store.resetServedInProgressGaps([hot.gap_id]);
+  }
+
+  const cold = await store.upsertPendingGap({
+    connectorId: 'chatgpt',
+    grantId: 'grant_1',
+    stream: 'conversations',
+    recordKey: 'cold',
+    detailLocator: { conversation_id: 'cold' },
+  });
+
+  const pending = await store.listPendingGaps({
+    connectorId: 'chatgpt',
+    grantId: 'grant_1',
+    streams: ['conversations'],
+  });
+
+  assert.deepEqual(
+    pending.map((gap) => gap.gap_id),
+    [cold.gap_id, hot.gap_id],
+    'fresh work must be served ahead of a repeatedly failing pending row'
+  );
+  assert.equal(pending[0].attempt_count, 0);
+  assert.equal(pending[1].attempt_count, 24);
+}));
+
+test('listPendingGaps ages older eligible work ahead of fresh arrivals after the rotation window', withTempDb(async () => {
+  const store = createSqliteConnectorDetailGapStore();
+  const now = '2026-07-14T12:00:00.000Z';
+  const agedFresh = await store.upsertPendingGap({
+    connectorId: 'chatgpt',
+    grantId: 'grant_1',
+    stream: 'conversations',
+    recordKey: 'aged-fresh',
+    detailLocator: { conversation_id: 'aged-fresh' },
+    now: '2026-07-14T11:30:00.000Z',
+  });
+
+  const fresh = await store.upsertPendingGap({
+    connectorId: 'chatgpt',
+    grantId: 'grant_1',
+    stream: 'conversations',
+    recordKey: 'fresh',
+    detailLocator: { conversation_id: 'fresh' },
+    now: '2026-07-14T11:59:30.000Z',
+  });
+
+  const hot = await store.upsertPendingGap({
+    connectorId: 'chatgpt',
+    grantId: 'grant_1',
+    stream: 'conversations',
+    recordKey: 'hot-aged',
+    detailLocator: { conversation_id: 'hot-aged' },
+    now: '2026-07-14T11:58:00.000Z',
+  });
+  await store.markGapStatus(hot.gap_id, 'in_progress', { now: '2026-07-14T11:58:30.000Z', runId: 'run_hot_aged' });
+  await store.resetServedInProgressGaps([hot.gap_id]);
+
+  const pending = await store.listPendingGaps({
+    connectorId: 'chatgpt',
+    grantId: 'grant_1',
+    streams: ['conversations'],
+    now,
+  });
+
+  assert.deepEqual(
+    pending.map((gap) => gap.gap_id),
+    [agedFresh.gap_id, fresh.gap_id, hot.gap_id],
+    'older eligible work should outrank younger arrivals once it has aged into the rotation bucket'
+  );
+  assert.equal(pending[0].attempt_count, 0);
+  assert.equal(pending[1].attempt_count, 0);
+  assert.equal(pending[2].attempt_count, 1);
+}));
+
+// ─── Recovery-page fair-progress across multiple runs (gap starvation) ────
+//
+// Reproduces the live Gmail attachment shape: a pending backlog larger than
+// one recovery page, where a fixed head-of-queue subset is served every run
+// (every 15 minutes, matching the live cadence) but never recovered. Proves
+// that with the aging-bucket ordering every eligible row eventually gets a
+// turn across successive runs, while backoff and terminal rows are still
+// respected regardless of attempt_count or age.
+
+const RUN_CADENCE_ISO_STEP_MS = 15 * 60 * 1000; // matches PENDING_GAP_ROTATION_WINDOW_SECONDS
+
+function isoAfter(baseIso, stepIndex, stepMs = RUN_CADENCE_ISO_STEP_MS) {
+  return new Date(Date.parse(baseIso) + stepIndex * stepMs).toISOString();
+}
+
+/** Seed `headCount` "stuck" gaps (oldest by created_at) plus `tailCount`
+ * "fresh" gaps (created later, never yet served), matching the live shape:
+ * 256 rows repeatedly re-attempted vs. 10,012 rows at attempt_count=0. */
+async function seedStarvationBacklog(store, { headCount, tailCount, connectorId, grantId, stream, baseIso }) {
+  const head = [];
+  for (let i = 0; i < headCount; i++) {
+    head.push(await store.upsertPendingGap({
+      connectorId, grantId, stream,
+      recordKey: `head-${i}`,
+      detailLocator: { id: `head-${i}` },
+      reason: 'temporary_unavailable',
+      now: isoAfter(baseIso, 0, 1000 * i),
+    }));
+  }
+  const tail = [];
+  for (let i = 0; i < tailCount; i++) {
+    tail.push(await store.upsertPendingGap({
+      connectorId, grantId, stream,
+      recordKey: `tail-${i}`,
+      detailLocator: { id: `tail-${i}` },
+      reason: 'temporary_unavailable',
+      now: isoAfter(baseIso, 1, 1000 * i),
+    }));
+  }
+  return { head, tail };
+}
+
+/** Simulate one run: page `pageSize` eligible gaps as of `runIso`, serve them
+ * (in_progress), then reset every served-but-unrecovered gap back to pending
+ * at run cleanup — mirroring a connector (like pre-fix Gmail attachments)
+ * that never consumes served detail gaps for recovery. */
+async function simulateOneStarvedRun(store, { connectorId, grantId, stream, pageSize, runId, runIso }) {
+  const page = await store.listPendingGaps({ connectorId, grantId, streams: [stream], limit: pageSize, now: runIso });
+  for (const gap of page) {
+    await store.markGapStatus(gap.gap_id, 'in_progress', { runId, now: runIso });
+  }
+  await store.resetServedInProgressGaps(page.map((gap) => gap.gap_id));
+  return page;
+}
+
+test('fair-progress: a multi-page backlog eventually serves every eligible row across successive 15-minute runs, not just the head-of-queue subset', withTempDb(async () => {
+  const store = createSqliteConnectorDetailGapStore();
+  const connectorId = 'gmail';
+  const grantId = 'grant_1';
+  const stream = 'attachments';
+  const headCount = 20;
+  const tailCount = 60;
+  const pageSize = 20; // page size « backlog size, matching the live byte-bounded page « 10,268-row backlog shape.
+  const baseIso = '2026-07-01T00:00:00.000Z';
+
+  const { head, tail } = await seedStarvationBacklog(store, { headCount, tailCount, connectorId, grantId, stream, baseIso });
+
+  // Simulate many successful runs, each 15 minutes apart (the live cadence),
+  // where the connector never recovers or re-defers what it's served.
+  const seenGapIds = new Set();
+  for (let run = 0; run < 40; run++) {
+    const runIso = isoAfter(baseIso, run + 2);
+    const served = await simulateOneStarvedRun(store, { connectorId, grantId, stream, pageSize, runId: `run_${run}`, runIso });
+    for (const gap of served) seenGapIds.add(gap.gap_id);
+  }
+
+  const allIds = [...head, ...tail].map((gap) => gap.gap_id);
+  const neverServed = allIds.filter((id) => !seenGapIds.has(id));
+  assert.deepEqual(
+    neverServed,
+    [],
+    `every eligible row must eventually be served across successive runs; starved: ${neverServed.length}/${allIds.length}`,
+  );
+
+  // The tail rows (initially unattempted) must have been served, not just the
+  // original head-of-queue subset repeating forever.
+  for (const gap of tail) {
+    assert.ok(seenGapIds.has(gap.gap_id), `tail row ${gap.record_key} was never selected for a recovery page`);
+  }
+}));
+
+test('fair-progress: backoff-deferred rows stay excluded across runs regardless of attempt_count or age', withTempDb(async () => {
+  const store = createSqliteConnectorDetailGapStore();
+  const connectorId = 'gmail';
+  const grantId = 'grant_1';
+  const stream = 'attachments';
+  const baseIso = '2026-07-15T12:00:00.000Z';
+
+  // A row served many times (high attempt_count, old) but currently under its
+  // own backoff floor must never be selected, even though both the
+  // attempt_count and age components of the ordering would otherwise favor it.
+  // `markGapStatus('in_progress')` clears next_attempt_after unconditionally (a
+  // row being actively attempted has no floor), so attempt_count is built by
+  // re-upserting WITH a floor each time (the connector-re-defer shape), not the
+  // plain serve/reset cycle used elsewhere in this suite.
+  let backedOff = await store.upsertPendingGap({
+    connectorId, grantId, stream, recordKey: 'backed-off', detailLocator: { id: 'backed-off' },
+    reason: 'temporary_unavailable', nextAttemptAfter: isoAfter(baseIso, 100),
+    now: baseIso,
+  });
+  for (let i = 0; i < 5; i++) {
+    await store.markGapStatus(backedOff.gap_id, 'in_progress', { runId: `r${i}`, now: baseIso });
+    backedOff = await store.upsertPendingGap({
+      connectorId, grantId, stream, recordKey: 'backed-off', detailLocator: { id: 'backed-off' },
+      reason: 'temporary_unavailable', nextAttemptAfter: isoAfter(baseIso, 100),
+      lastRunId: `r${i}`, now: baseIso,
+    });
+  }
+  assert.ok(backedOff.attempt_count >= 5, 'backed-off row has a high attempt_count going into the assertion');
+
+  const fresh = await store.upsertPendingGap({
+    connectorId, grantId, stream, recordKey: 'fresh', detailLocator: { id: 'fresh' },
+    reason: 'temporary_unavailable', now: baseIso,
+  });
+
+  for (let run = 0; run < 10; run++) {
+    const runIso = isoAfter(baseIso, run);
+    const page = await store.listPendingGaps({ connectorId, grantId, streams: [stream], now: runIso });
+    assert.deepEqual(
+      page.map((gap) => gap.gap_id),
+      [fresh.gap_id],
+      `a backoff-deferred row must be excluded from the page at run ${run} even with a favorable attempt_count/age sort key`,
+    );
+  }
+}));
+
+test('fair-progress: terminal rows never resurface into a recovery page across runs regardless of attempt_count or age', withTempDb(async () => {
+  const store = createSqliteConnectorDetailGapStore();
+  const connectorId = 'gmail';
+  const grantId = 'grant_1';
+  const stream = 'attachments';
+  const baseIso = '2026-07-01T00:00:00.000Z';
+
+  const terminalCandidate = await store.upsertPendingGap({
+    connectorId, grantId, stream, recordKey: 'gone', detailLocator: { id: 'gone' },
+    reason: 'temporary_unavailable', now: baseIso,
+  });
+  await store.markGapStatus(terminalCandidate.gap_id, 'terminal', { reason: 'quarantined', now: baseIso });
+
+  const fresh = await store.upsertPendingGap({
+    connectorId, grantId, stream, recordKey: 'fresh', detailLocator: { id: 'fresh' },
+    reason: 'temporary_unavailable', now: baseIso,
+  });
+
+  for (let run = 0; run < 10; run++) {
+    const runIso = isoAfter(baseIso, run);
+    const page = await store.listPendingGaps({ connectorId, grantId, streams: [stream], now: runIso });
+    assert.deepEqual(
+      page.map((gap) => gap.gap_id),
+      [fresh.gap_id],
+      `a terminal row must never be selected for a recovery page at run ${run} regardless of its attempt_count or age`,
+    );
+  }
+}));
+
+test('fair-progress: a backlog within one page is unaffected by the aging-bucket ordering (membership, not just order)', withTempDb(async () => {
+  const store = createSqliteConnectorDetailGapStore();
+  const connectorId = 'gmail';
+  const grantId = 'grant_1';
+  const stream = 'attachments';
+  const baseIso = '2026-07-01T00:00:00.000Z';
+
+  const gaps = [];
+  for (let i = 0; i < 5; i++) {
+    gaps.push(await store.upsertPendingGap({
+      connectorId, grantId, stream, recordKey: `g${i}`, detailLocator: { id: `g${i}` },
+      reason: 'temporary_unavailable', now: baseIso,
+    }));
+  }
+  // Serve the first a few times (raising its attempt_count) without a large
+  // backlog — every row should still be returned since the page limit
+  // exceeds the total backlog size.
+  for (let i = 0; i < 3; i++) {
+    await store.markGapStatus(gaps[0].gap_id, 'in_progress', { runId: `r${i}`, now: baseIso });
+    await store.resetServedInProgressGaps([gaps[0].gap_id]);
+  }
+
+  const page = await store.listPendingGaps({ connectorId, grantId, streams: [stream], limit: 100, now: baseIso });
+  assert.deepEqual(
+    page.map((gap) => gap.gap_id).sort(),
+    gaps.map((gap) => gap.gap_id).sort(),
+    'a backlog smaller than the page limit still returns every eligible row',
+  );
+}));
+
 test('connector detail gaps are isolated by connector instance', withTempDb(async () => {
   const store = createSqliteConnectorDetailGapStore();
   const first = await store.upsertPendingGap({
@@ -1518,6 +1800,9 @@ if (!POSTGRES_URL) {
   test('Postgres locator drift re-upserts the same identity and recovery closes the old-shape pending (skipped: PDPP_TEST_POSTGRES_URL unset)', {
     skip: true,
   }, () => {});
+  test('fair-progress: a multi-page backlog eventually serves every eligible row across successive runs (Postgres) (skipped: PDPP_TEST_POSTGRES_URL unset)', {
+    skip: true,
+  }, () => {});
 } else {
   test('countGapsByStatusForConnector returns an exact reason-scoped recovered count (Postgres)', async () => {
     const suffix = `${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
@@ -1624,6 +1909,45 @@ if (!POSTGRES_URL) {
       await closePostgresStorage();
       closeDb();
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  test('fair-progress: a multi-page backlog eventually serves every eligible row across successive runs (Postgres)', async () => {
+    const suffix = `${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
+    const connectorId = `gmail_pg_fairness_${suffix}`;
+    const grantId = `grant_pg_fairness_${suffix}`;
+    const stream = 'attachments';
+    const baseIso = '2026-07-01T00:00:00.000Z';
+
+    initDb(':memory:');
+    await initPostgresStorage({ backend: 'postgres', databaseUrl: POSTGRES_URL });
+
+    try {
+      const store = createPostgresConnectorDetailGapStore();
+      const headCount = 20;
+      const tailCount = 60;
+      const pageSize = 20;
+      const { head, tail } = await seedStarvationBacklog(store, { headCount, tailCount, connectorId, grantId, stream, baseIso });
+
+      const seenGapIds = new Set();
+      for (let run = 0; run < 40; run++) {
+        const runIso = isoAfter(baseIso, run + 2);
+        const served = await simulateOneStarvedRun(store, { connectorId, grantId, stream, pageSize, runId: `run_${run}`, runIso });
+        for (const gap of served) seenGapIds.add(gap.gap_id);
+      }
+
+      const allIds = [...head, ...tail].map((gap) => gap.gap_id);
+      const neverServed = allIds.filter((id) => !seenGapIds.has(id));
+      assert.deepEqual(
+        neverServed,
+        [],
+        `Postgres: every eligible row must eventually be served across successive runs; starved: ${neverServed.length}/${allIds.length}`,
+      );
+    } finally {
+      try {
+        await postgresQuery('DELETE FROM connector_detail_gaps WHERE connector_id = $1', [connectorId]);
+      } catch {}
+      await closePostgresStorage();
+      closeDb();
     }
   });
 }

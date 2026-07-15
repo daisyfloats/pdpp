@@ -32,9 +32,10 @@ import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
 import { mock, test } from "node:test";
 import type { FetchMessageObject, MessageEnvelopeObject, MessageStructureObject } from "imapflow";
+import type { DetailGapStartEntry } from "../../src/connector-runtime.ts";
 import { buildDetailCoverageMessage } from "../../src/connector-runtime.ts";
 import { runtimeBlobUploadAvailable } from "../../src/reference-blob-uploader.ts";
-import { type EmittedRecord, makeRecordingEmit } from "../../src/test-harness.ts";
+import { type EmittedRecord, makeRecordingEmit, type RecordedEvent } from "../../src/test-harness.ts";
 import {
   type AttachmentDetailCoverage,
   addAttachmentBackfillRecordToSummary,
@@ -60,6 +61,7 @@ import {
   resolveMaxAttachmentBytes,
   selectAllMailFetchRange,
   selectAttachmentBackfillFetchRange,
+  shouldBackfillAttachments,
   validateAttachmentHydrationPreflight,
 } from "./index.ts";
 import type { AttachmentRecord, ProgressMessage, StreamRequest } from "./types.ts";
@@ -67,7 +69,9 @@ import type { AttachmentRecord, ProgressMessage, StreamRequest } from "./types.t
 interface RecordingHarness {
   deps: PerMessageDeps;
   emitted: EmittedRecord[];
+  events: RecordedEvent[];
   progress: ProgressMessage[];
+  protocolMessages: ReturnType<typeof makeRecordingEmit>["protocolMessages"];
 }
 
 const FROZEN_NOW = "2026-04-22T12:00:00.000Z";
@@ -88,6 +92,7 @@ const defaultFetchBodies: FetchBodiesFn = (): Promise<FetchedBodies> =>
 
 interface HarnessOverrides {
   attachmentCoverage?: AttachmentDetailCoverage;
+  detailGaps?: readonly DetailGapStartEntry[];
   fetchBodies?: FetchBodiesFn;
   hydrateAttachment?: HydrateAttachmentFn;
   nowIso?: () => string;
@@ -106,20 +111,32 @@ function makeHarness(overrides: HarnessOverrides = {}): RecordingHarness {
   const requested = overrides.requested ?? makeRequested(["messages", "attachments"]);
   const deps: PerMessageDeps = {
     ...(overrides.attachmentCoverage ? { attachmentCoverage: overrides.attachmentCoverage } : {}),
+    ...(overrides.detailGaps ? { detailGaps: overrides.detailGaps } : {}),
     emitProgress: (m: ProgressMessage): Promise<void> => {
       progress.push(m);
       return Promise.resolve();
     },
-    emitRecord: harness.emitRecord,
+    emitProtocol: harness.emit,
+    emitRecord: async (stream, data, _keyField) => {
+      await harness.emitRecord(stream, data);
+      return true;
+    },
     fetchBodies: overrides.fetchBodies ?? defaultFetchBodies,
     hydrateAttachment: overrides.hydrateAttachment ?? ((_, attachment) => Promise.resolve(attachment)),
+    recoveredAttachmentGapIds: new Set<string>(),
     nowIso: overrides.nowIso ?? ((): string => FROZEN_NOW),
     requested,
     timeRange: overrides.timeRange,
     wantBodies: overrides.wantBodies ?? false,
     wantMessages: overrides.wantMessages ?? true,
   };
-  return { deps, emitted: harness.emitted, progress };
+  return {
+    deps,
+    emitted: harness.emitted,
+    events: harness.events,
+    progress,
+    protocolMessages: harness.protocolMessages,
+  };
 }
 
 function makeAttachmentMsg(): FetchMessageObject {
@@ -267,6 +284,151 @@ test("processMessage: hydrates requested attachments with blob_ref, hash, MIME t
     size_bytes: bytes.length,
   });
   assert.deepEqual(uploadCalls, [{ recordKey: "gmmsgid-1111:2", sha256: expectedSha }]);
+});
+
+test("processMessage: emits DETAIL_GAP_RECOVERED only after the matching attachment record lands", async () => {
+  const bytes = Buffer.from("recoverable attachment");
+  const hydrateAttachment = makeAttachmentHydrator({
+    connectorId: "https://registry.pdpp.org/connectors/gmail",
+    fetchAttachment: () =>
+      Promise.resolve({
+        content: Readable.from([bytes]),
+        expectedSize: bytes.length,
+        mimeType: "application/pdf",
+      }),
+    uploadBlob: async ({ content, mimeType }) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of content) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      const uploaded = Buffer.concat(chunks);
+      const sha256 = createHash("sha256").update(uploaded).digest("hex");
+      return {
+        blob_id: `blob_sha256_${sha256}`,
+        mime_type: mimeType,
+        sha256,
+        size_bytes: uploaded.byteLength,
+      };
+    },
+  });
+  const matchingGap: DetailGapStartEntry = {
+    gap_id: "gap-match",
+    reference_only: true,
+    status: "pending",
+    stream: "attachments",
+    record_key: "gmmsgid-1111:2",
+    detail_locator: {
+      kind: "gmail.attachment_detail",
+      attachment_id: "gmmsgid-1111:2",
+      message_id: "gmmsgid-1111",
+      part_index: "2",
+    },
+  };
+  const nearMissGap: DetailGapStartEntry = {
+    gap_id: "gap-near-miss",
+    reference_only: true,
+    status: "pending",
+    stream: "attachments",
+    record_key: "gmmsgid-1111:2",
+    detail_locator: {
+      kind: "gmail.attachment_detail",
+      attachment_id: "gmmsgid-1111:2",
+      message_id: "gmmsgid-1111",
+      part_index: "9",
+    },
+  };
+  const harness = makeHarness({
+    detailGaps: [matchingGap, nearMissGap],
+    hydrateAttachment,
+    requested: makeRequested(["attachments"]),
+    wantBodies: false,
+    wantMessages: false,
+  });
+
+  await processMessage(harness.deps, makeAttachmentMsg());
+
+  const attachmentIdx = harness.events.findIndex((event) => event.kind === "record" && event.stream === "attachments");
+  const recoveryIdx = harness.events.findIndex(
+    (event) => event.kind === "message" && event.message.type === "DETAIL_GAP_RECOVERED"
+  );
+  assert.ok(attachmentIdx !== -1, "expected attachment record to emit");
+  assert.ok(recoveryIdx !== -1, "expected DETAIL_GAP_RECOVERED protocol emit");
+  assert.ok(attachmentIdx < recoveryIdx, "recovery ack must land after the attachment record");
+  const emittedRecovery = harness.protocolMessages.filter((msg) => msg.type === "DETAIL_GAP_RECOVERED");
+  assert.deepEqual(
+    emittedRecovery.map((msg) => (msg as { gap_id?: string }).gap_id),
+    ["gap-match"],
+    "only the exact matching gap should recover"
+  );
+  assert.equal(emittedRecovery.length, 1);
+});
+
+test("processMessage: a served gap whose attachment fails hydration AGAIN is never acknowledged as recovered", async () => {
+  // The commit-gate credits a required key against a durable gap whose status
+  // is `pending` OR `recovered` (reference-implementation/runtime/index.js
+  // assertDetailCoverageSatisfiedBeforeCommit), and the store's same-run
+  // stickiness rule keeps a `recovered` row recovered when the re-upserted
+  // DETAIL_GAP shares the same run id. So if a re-failed attachment were
+  // wrongly acknowledged as recovered, the run would still commit and the
+  // durable gap would never surface as retryable again — a silent,
+  // undetectable data loss on exactly the population this fix targets (a
+  // served gap that fails again). This pins the guard against that.
+  const hydrateAttachment = makeAttachmentHydrator({
+    connectorId: "https://registry.pdpp.org/connectors/gmail",
+    fetchAttachment: () => Promise.reject(new Error("download failed again")),
+    uploadBlob: () => Promise.reject(new Error("should not upload when download fails")),
+  });
+  const servedGap: DetailGapStartEntry = {
+    gap_id: "gap-refail",
+    reference_only: true,
+    status: "pending",
+    stream: "attachments",
+    record_key: "gmmsgid-1111:2",
+    detail_locator: {
+      kind: "gmail.attachment_detail",
+      attachment_id: "gmmsgid-1111:2",
+      message_id: "gmmsgid-1111",
+      part_index: "2",
+    },
+  };
+  const attachmentCoverage = makeAttachmentDetailCoverage();
+  const harness = makeHarness({
+    attachmentCoverage,
+    detailGaps: [servedGap],
+    hydrateAttachment,
+    requested: makeRequested(["attachments"]),
+    wantBodies: false,
+    wantMessages: false,
+  });
+
+  await processMessage(harness.deps, makeAttachmentMsg());
+
+  const attachment = harness.emitted.find((record) => record.stream === "attachments");
+  assert.ok(attachment, "expected the failed attachment metadata to still emit");
+  assert.equal(
+    attachment.data.hydration_status,
+    "failed",
+    "hydration must have actually failed for this probe to be valid"
+  );
+
+  const emittedRecovery = harness.protocolMessages.filter((msg) => msg.type === "DETAIL_GAP_RECOVERED");
+  assert.deepEqual(emittedRecovery, [], "a re-failed served gap must NOT emit DETAIL_GAP_RECOVERED");
+
+  // A `failed` hydration lands in `gapKeys`/`failedRecords`, which is exactly
+  // what `emitAttachmentDetailGaps` (the end-of-pass emitter) turns into one
+  // DETAIL_GAP per failed record — the ordinary requeue path that keeps the
+  // durable gap pending and retryable next run, instead of it being silently
+  // abandoned as `recovered`.
+  assert.deepEqual(
+    attachmentCoverage.gapKeys,
+    ["gmmsgid-1111:2"],
+    "the re-failed attachment must be a retryable gap key"
+  );
+  assert.deepEqual(
+    attachmentCoverage.failedRecords.map((r) => r.id),
+    ["gmmsgid-1111:2"],
+    "the re-failed attachment must be retained so a fresh DETAIL_GAP is emitted for it"
+  );
 });
 
 test("processMessage: emits bounded failed attachment metadata without fake blob ids", async () => {
@@ -592,6 +754,46 @@ test("validateAttachmentHydrationPreflight: explicit backfill requires upload co
       },
       requested: makeRequested(["messages"]),
       streamsToBackfill: ["attachments"],
+    }),
+    "blob upload unavailable: PDPP_RS_URL and PDPP_OWNER_TOKEN must be provided by the runtime"
+  );
+});
+
+test("shouldBackfillAttachments: pending attachment detail gaps trigger historical backfill without the CLI flag", () => {
+  const attachmentGap: DetailGapStartEntry = {
+    gap_id: "gap-attachment-1",
+    reference_only: true,
+    status: "pending",
+    stream: "attachments",
+  };
+  const messageGap: DetailGapStartEntry = {
+    gap_id: "gap-message-1",
+    reference_only: true,
+    status: "pending",
+    stream: "messages",
+  };
+
+  assert.equal(shouldBackfillAttachments({ detailGaps: [attachmentGap] }), true);
+  assert.equal(shouldBackfillAttachments({ detailGaps: [messageGap] }), false);
+  assert.equal(shouldBackfillAttachments({ streamsToBackfill: ["attachments"] }), true);
+});
+
+test("validateAttachmentHydrationPreflight: pending attachment detail gaps require blob upload config even without explicit backfill", () => {
+  assert.equal(
+    validateAttachmentHydrationPreflight({
+      detailGaps: [
+        {
+          gap_id: "gap-attachment-1",
+          reference_only: true,
+          status: "pending",
+          stream: "attachments",
+        },
+      ],
+      env: {
+        GMAIL_ADDRESS: "me@example.com",
+        GOOGLE_APP_PASSWORD_PDPP: "app-password",
+      },
+      requested: makeRequested(["messages"]),
     }),
     "blob upload unavailable: PDPP_RS_URL and PDPP_OWNER_TOKEN must be provided by the runtime"
   );
@@ -951,8 +1153,8 @@ test("backfill mode: historical UID below priorUidnext hydrates attachment bytes
   // counts.
   const summary = createAttachmentBackfillSummary();
   const originalEmitRecord = deps.emitRecord;
-  deps.emitRecord = async (stream, data, keyField) => {
-    await originalEmitRecord(stream, data, keyField);
+  deps.emitRecord = async (stream, data, _keyField) => {
+    await originalEmitRecord(stream, data);
     if (stream === "attachments") {
       addAttachmentBackfillRecordToSummary(summary, data);
     }
@@ -1047,8 +1249,8 @@ test("backfill mode: a failed historical attachment fetch is counted as a remain
 
   const summary = createAttachmentBackfillSummary();
   const originalEmitRecord = deps.emitRecord;
-  deps.emitRecord = async (stream, data, keyField) => {
-    await originalEmitRecord(stream, data, keyField);
+  deps.emitRecord = async (stream, data, _keyField) => {
+    await originalEmitRecord(stream, data);
     if (stream === "attachments") {
       addAttachmentBackfillRecordToSummary(summary, data);
     }

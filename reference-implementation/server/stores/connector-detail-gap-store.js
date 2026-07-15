@@ -12,6 +12,8 @@ const MAX_STRING_LENGTH = 300;
 const MAX_ARRAY_LENGTH = 20;
 const MAX_OBJECT_KEYS = 40;
 const MAX_DEPTH = 5;
+const PENDING_GAP_ROTATION_WINDOW_SECONDS = 15 * 60;
+const PENDING_GAP_MAX_AGE_BUCKETS = 8;
 const SAFE_ROUTE_TEMPLATE_KEY_PATTERN = /^(endpoint_route|route_template)$/i;
 const SAFE_ROUTE_TEMPLATE_PATTERN = /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) \/[A-Za-z0-9._~!$&'()*+,;=:@/%{}-]+$/;
 
@@ -268,6 +270,44 @@ function assertValidGapStatus(status) {
 
 function optionalSqlPlaceholders(values) {
   return values?.length ? values.map(() => '?').join(', ') : null;
+}
+
+// `NULLIF(last_attempt_at, '')` normalizes an empty-string last_attempt_at to
+// NULL before the COALESCE fallback to created_at, on BOTH engines. Not
+// reachable today (last_attempt_at is only ever NULL or a non-empty ISO
+// string — see the `options.now || nowIso()` writes in markGapStatus), but an
+// engine-specific empty-string special-case would otherwise be a silent trap:
+// SQLite's bare COALESCE treats '' as a real (non-NULL) value and ages from
+// epoch 1970, while Postgres's NULLIF'd COALESCE falls back to created_at.
+function pendingGapOrderBySql(isPostgres) {
+  if (isPostgres) {
+    return `
+        (
+          attempt_count - LEAST(
+            ${PENDING_GAP_MAX_AGE_BUCKETS},
+            COALESCE(
+              FLOOR(EXTRACT(EPOCH FROM ($4::timestamptz - COALESCE(NULLIF(last_attempt_at, ''), created_at)::timestamptz)) / ${PENDING_GAP_ROTATION_WINDOW_SECONDS}),
+              0
+            )
+          )
+        ),
+        COALESCE(NULLIF(last_attempt_at, ''), created_at),
+        gap_id
+      `;
+  }
+  return `
+        (
+          attempt_count - MIN(
+            ${PENDING_GAP_MAX_AGE_BUCKETS},
+            COALESCE(
+              CAST((unixepoch(?) - unixepoch(COALESCE(NULLIF(last_attempt_at, ''), created_at))) / ${PENDING_GAP_ROTATION_WINDOW_SECONDS} AS INTEGER),
+              0
+            )
+          )
+        ),
+        COALESCE(NULLIF(last_attempt_at, ''), created_at),
+        gap_id
+      `;
 }
 
 function normalizePendingGapScope(rawInput, connectorId, grantId, streams, limit, now) {
@@ -559,7 +599,12 @@ export function createSqliteConnectorDetailGapStore() {
     async listPendingGaps({ connectorId, grantId = null, streams = null, limit = 100, now = nowIso() } = {}) {
       const scope = normalizePendingGapScope(arguments[0], connectorId, grantId, streams, limit, now);
       const streamPlaceholders = optionalSqlPlaceholders(scope.streamList);
-      // REVIEWED-DYNAMIC: bounded pending-gap recovery selection over the store-owned table.
+      // REVIEWED-DYNAMIC: bounded pending-gap recovery selection over the
+      // store-owned table. The order rotates with age: newer zero-attempt
+      // work stays near the front, but older eligible rows gain priority over
+      // time so a steady stream of fresh work cannot starve already-waiting
+      // gaps. `next_attempt_after` still gates eligibility before the order
+      // applies.
       const rows = [...iterateDynamicSqlAcknowledged(`
         SELECT * FROM connector_detail_gaps
         WHERE connector_instance_id = ?
@@ -568,9 +613,9 @@ export function createSqliteConnectorDetailGapStore() {
           AND status = 'pending'
           AND (next_attempt_after IS NULL OR next_attempt_after <= ?)
           ${streamPlaceholders ? `AND stream IN (${streamPlaceholders})` : ''}
-        ORDER BY created_at
+        ORDER BY ${pendingGapOrderBySql(false)}
         LIMIT ?
-      `, [scope.connectorInstanceId, scope.connectorId, scope.grantId, scope.grantId, scope.eligibleAt, ...(scope.streamList ?? []), scope.limit])];
+      `, [scope.connectorInstanceId, scope.connectorId, scope.grantId, scope.grantId, scope.eligibleAt, ...(scope.streamList ?? []), scope.eligibleAt, scope.limit])];
       return rows.map(rowToGap);
     },
 
@@ -820,7 +865,7 @@ export function createPostgresConnectorDetailGapStore() {
           AND status = 'pending'
           AND (next_attempt_after IS NULL OR next_attempt_after <= $4)
           AND ($5::text[] IS NULL OR stream = ANY($5::text[]))
-        ORDER BY created_at
+        ORDER BY ${pendingGapOrderBySql(true)}
         LIMIT $6
       `, [
         connectorInstanceId,

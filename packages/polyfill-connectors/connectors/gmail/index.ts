@@ -36,6 +36,7 @@ import {
   buildDetailGap,
   type DetailCoverageMessage,
   type DetailGapMessage,
+  type DetailGapStartEntry,
 } from "../../src/connector-runtime.ts";
 import { type FingerprintCursor, openFingerprintCursor } from "../../src/fingerprint-cursor.ts";
 import { isMainModule } from "../../src/is-main-module.ts";
@@ -226,7 +227,11 @@ function internalDateToIso(date: Date | string | undefined): string {
  *  behavior; tests rely on the boundary. */
 export const FETCH_MSG_PROGRESS = 500;
 
-export type EmitRecordFn = (stream: string, data: Record<string, unknown>, keyField?: "id" | "name") => Promise<void>;
+export type EmitRecordFn = (
+  stream: string,
+  data: Record<string, unknown>,
+  keyField?: "id" | "name"
+) => Promise<boolean> | Promise<void>;
 
 export type ProgressEmitter = (msg: ProgressMessage) => Promise<void>;
 
@@ -466,6 +471,111 @@ export function buildAttachmentDetailGap(attachment: AttachmentRecord): DetailGa
   });
 }
 
+function normalizeAttachmentRecoveryKey(recordKey: string | number | null | undefined): string | null {
+  if (recordKey == null) {
+    return null;
+  }
+  const key = String(recordKey).trim();
+  return key.length > 0 ? key : null;
+}
+
+function attachmentDetailGapMatches(
+  gap: DetailGapStartEntry,
+  attachment: AttachmentRecord,
+  normalizedAttachmentKey: string
+): boolean {
+  if (gap.stream !== "attachments" || gap.status !== "pending") {
+    return false;
+  }
+  if (normalizeAttachmentRecoveryKey(gap.record_key) !== normalizedAttachmentKey) {
+    return false;
+  }
+  const locator = gap.detail_locator;
+  if (!locator || typeof locator !== "object" || Array.isArray(locator)) {
+    return true;
+  }
+  const typedLocator = locator as Record<string, unknown>;
+  if (typedLocator.kind !== "gmail.attachment_detail") {
+    return false;
+  }
+  if (typedLocator.attachment_id != null && typedLocator.attachment_id !== attachment.id) {
+    return false;
+  }
+  if (typedLocator.message_id != null && typedLocator.message_id !== attachment.message_id) {
+    return false;
+  }
+  if (typedLocator.part_index != null && typedLocator.part_index !== attachment.part_index) {
+    return false;
+  }
+  return true;
+}
+
+function findRecoveredAttachmentDetailGaps(
+  detailGaps: readonly DetailGapStartEntry[] | undefined,
+  attachment: AttachmentRecord,
+  recoveredGapIds: ReadonlySet<string>
+): DetailGapStartEntry[] {
+  const normalizedAttachmentKey = normalizeAttachmentRecoveryKey(attachment.id);
+  if (!(normalizedAttachmentKey && Array.isArray(detailGaps)) || detailGaps.length === 0) {
+    return [];
+  }
+  const matches: DetailGapStartEntry[] = [];
+  for (const gap of detailGaps) {
+    if (!gap || recoveredGapIds.has(gap.gap_id)) {
+      continue;
+    }
+    if (attachmentDetailGapMatches(gap, attachment, normalizedAttachmentKey)) {
+      matches.push(gap);
+    }
+  }
+  return matches;
+}
+
+async function emitAttachmentRecords(
+  deps: PerMessageDeps,
+  msg: FetchMessageObject,
+  attachments: readonly AttachmentRecord[]
+): Promise<void> {
+  if (!deps.requested.has("attachments") || attachments.length === 0) {
+    return;
+  }
+  const recoveredAttachmentGapIds = deps.recoveredAttachmentGapIds ?? new Set<string>();
+  for (const a of attachments) {
+    const hydrated = await deps.hydrateAttachment(msg, a);
+    // Record the outcome BEFORE emitting so the coverage denominator counts
+    // every attempt even if the emit is scope-filtered downstream.
+    if (deps.attachmentCoverage) {
+      recordAttachmentCoverage(deps.attachmentCoverage, hydrated);
+    }
+    const emitted = await deps.emitRecord("attachments", { ...hydrated });
+    // `emitted` only proves the record landed, not that hydration succeeded —
+    // a `failed` (and `deferred`) attachment still emits a record so the
+    // coverage denominator is honest. Only `hydrated` (a real blob fill) may
+    // acknowledge a served gap as recovered. `too_large` is deliberately
+    // excluded even though the commit-gate already treats it as covered via
+    // `optionalSkipKeys`: it is a permanent by-policy skip, never the subject
+    // of a durable DETAIL_GAP in the first place (gaps are only ever created
+    // for `failed`, see `emitAttachmentDetailGaps`), so there is nothing to
+    // recover — the pre-existing pending row (from an earlier `failed`
+    // attempt, before a size cap started applying) is already harmless and
+    // left to age/terminalize on its own.
+    if (!emitted || hydrated.hydration_status !== "hydrated") {
+      continue;
+    }
+    const recoveredGaps = findRecoveredAttachmentDetailGaps(deps.detailGaps, hydrated, recoveredAttachmentGapIds);
+    for (const gap of recoveredGaps) {
+      recoveredAttachmentGapIds.add(gap.gap_id);
+      await deps.emitProtocol({
+        type: "DETAIL_GAP_RECOVERED",
+        reference_only: true,
+        gap_id: gap.gap_id,
+        record_key: hydrated.id,
+        stream: "attachments",
+      });
+    }
+  }
+}
+
 /**
  * Emit one DETAIL_GAP per failed attachment retained during the run, mirroring
  * `emitAttachmentDetailCoverage`. Emitted right after the coverage report and
@@ -489,11 +599,14 @@ export interface PerMessageDeps {
    * settles. Absent for passes that have no attachments denominator.
    */
   attachmentCoverage?: AttachmentDetailCoverage;
+  detailGaps?: readonly DetailGapStartEntry[] | undefined;
   emitProgress: ProgressEmitter;
+  emitProtocol: (msg: EmittedMessage) => Promise<void>;
   emitRecord: EmitRecordFn;
   fetchBodies: FetchBodiesFn;
   hydrateAttachment: HydrateAttachmentFn;
   nowIso: () => string;
+  recoveredAttachmentGapIds?: Set<string>;
   requested: Map<string, StreamRequest>;
   timeRange: { since?: string; until?: string } | undefined;
   wantBodies: boolean;
@@ -584,17 +697,7 @@ export async function processMessage(deps: PerMessageDeps, msg: FetchMessageObje
     );
   }
 
-  if (deps.requested.has("attachments") && attachments.length) {
-    for (const a of attachments) {
-      const hydrated = await deps.hydrateAttachment(msg, a);
-      // Record the outcome BEFORE emitting so the coverage denominator counts
-      // every attempt even if the emit is scope-filtered downstream.
-      if (deps.attachmentCoverage) {
-        recordAttachmentCoverage(deps.attachmentCoverage, hydrated);
-      }
-      await deps.emitRecord("attachments", { ...hydrated });
-    }
-  }
+  await emitAttachmentRecords(deps, msg, attachments);
   return true;
 }
 
@@ -1043,11 +1146,10 @@ export function selectAllMailFetchRange(
   // and `processMessage` emits attachment records for them
   // (lines 357-361).
   //
-  // For first-time attachment backfill on already-fetched UIDs, the
-  // correct path is an explicit per-stream backfill run scope
-  // (`streamsToBackfill: ["attachments"]`) carrying a separate
-  // `attachments.backfilled_through_uid` cursor. Tracked as follow-up;
-  // see docs/run-reconciliation-design-brief.md pattern for shape.
+  // Historical attachment recovery is still bounded by the dedicated
+  // attachment backfill cursor, but a pending attachment detail backlog also
+  // activates that path so a healthy-looking messages cursor does not hide
+  // durable attachment work.
   if (session.fullResync) {
     return "1:*";
   }
@@ -1056,6 +1158,25 @@ export function selectAllMailFetchRange(
 
 export function isAttachmentBackfillRequested(streamsToBackfill: readonly string[] | undefined): boolean {
   return Array.isArray(streamsToBackfill) && streamsToBackfill.includes("attachments");
+}
+
+function hasPendingAttachmentBacklog(detailGaps: readonly DetailGapStartEntry[] | undefined): boolean {
+  return (
+    Array.isArray(detailGaps) && detailGaps.some((gap) => gap.stream === "attachments" && gap.status === "pending")
+  );
+}
+
+/**
+ * Historical attachment backfill should run when the operator asked for it or
+ * when the runtime hands the connector pending attachment detail gaps. The
+ * latter is the recovery-first seam: durable attachment backlog should not
+ * look healthy just because the ordinary messages cursor is current.
+ */
+export function shouldBackfillAttachments(args: {
+  detailGaps?: readonly DetailGapStartEntry[] | undefined;
+  streamsToBackfill?: readonly string[] | undefined;
+}): boolean {
+  return isAttachmentBackfillRequested(args.streamsToBackfill) || hasPendingAttachmentBacklog(args.detailGaps);
 }
 
 export function selectAttachmentBackfillFetchRange(session: {
@@ -1270,11 +1391,12 @@ function buildRuntimeBlobUploader(): UploadAttachmentBlobFn {
 
 export function validateAttachmentHydrationPreflight(args: {
   env?: NodeJS.ProcessEnv;
+  detailGaps?: readonly DetailGapStartEntry[] | undefined;
   requested: Map<string, StreamRequest>;
   streamsToBackfill?: readonly string[] | undefined;
 }): string | null {
   const env = args.env ?? process.env;
-  const hydrationRequested = args.requested.has("attachments") || isAttachmentBackfillRequested(args.streamsToBackfill);
+  const hydrationRequested = args.requested.has("attachments") || shouldBackfillAttachments(args);
   if (!hydrationRequested) {
     return null;
   }
@@ -1447,6 +1569,7 @@ export function readPriorThreadFingerprints(state: Record<string, unknown>): Map
 // ─── All Mail orchestration (inside the mailbox lock) ───────────────────
 
 interface AllMailDeps {
+  detailGaps?: readonly DetailGapStartEntry[] | undefined;
   emitRecord: EmitRecordFn;
   emittedAt: string;
   requested: Map<string, StreamRequest>;
@@ -1481,7 +1604,10 @@ async function runAllMailPasses(
   //   (CHANGEDSINCE priorModseq).
   const timeRange = deps.requested.get("messages")?.time_range || deps.requested.get("attachments")?.time_range;
   const fetchRange = selectAllMailFetchRange(session, deps.requested);
-  const attachmentBackfillRequested = isAttachmentBackfillRequested(deps.streamsToBackfill);
+  const attachmentBackfillRequested = shouldBackfillAttachments({
+    detailGaps: deps.detailGaps,
+    streamsToBackfill: deps.streamsToBackfill,
+  });
   await emit({
     type: "PROGRESS",
     message: `Fetching ${session.fullResync ? "all" : "new"} messages (${fetchRange}) from ${allMail.path}`,
@@ -1552,12 +1678,15 @@ async function runAllMailPasses(
   // and there is no denominator to report.
   const wantsAttachments = deps.requested.has("attachments") || attachmentBackfillRequested;
   const attachmentCoverage = wantsAttachments ? makeAttachmentDetailCoverage() : undefined;
+  const recoveredAttachmentGapIds = new Set<string>();
   const perMessageDeps: PerMessageDeps = {
     ...(attachmentCoverage ? { attachmentCoverage } : {}),
+    emitProtocol: emit,
     emitProgress: (m) => emit(m),
     emitRecord: deps.emitRecord,
     fetchBodies: fetchBodiesBound,
     hydrateAttachment,
+    recoveredAttachmentGapIds,
     nowIso,
     requested: deps.requested,
     timeRange,
@@ -1583,15 +1712,18 @@ async function runAllMailPasses(
       await emitMessagesPass(
         {
           ...(attachmentCoverage ? { attachmentCoverage } : {}),
+          emitProtocol: emit,
           emitProgress: (m) => emit({ ...m, stream: "attachments" }),
-          emitRecord: async (stream, data, keyField) => {
-            await deps.emitRecord(stream, data, keyField);
-            if (stream === "attachments") {
+          emitRecord: async (stream, data, keyField): Promise<boolean> => {
+            const emitted = await deps.emitRecord(stream, data, keyField);
+            if (stream === "attachments" && emitted === true) {
               addAttachmentBackfillRecordToSummary(backfillSummary, data);
             }
+            return emitted === true;
           },
           fetchBodies: fetchBodiesBound,
           hydrateAttachment,
+          recoveredAttachmentGapIds,
           nowIso,
           requested: new Map([["attachments", { name: "attachments" }]]),
           timeRange: deps.requested.get("attachments")?.time_range,
@@ -1679,15 +1811,15 @@ function makeEmitRecord(
   emittedAt: string,
   incTotal: () => void
 ): EmitRecordFn {
-  return async (stream: string, data: Record<string, unknown>, keyField: "id" | "name" = "id"): Promise<void> => {
+  return async (stream: string, data: Record<string, unknown>, keyField: "id" | "name" = "id"): Promise<boolean> => {
     const keyCandidate = data[keyField] ?? data.name;
     if (keyCandidate == null) {
-      return;
+      return false;
     }
     const canonical = String(keyCandidate);
     const resSet = resFilters.get(stream);
     if (resSet && !resSet.has(canonical)) {
-      return;
+      return false;
     }
 
     // Validate record against schema.
@@ -1700,7 +1832,7 @@ function makeEmitRecord(
         message: `${stream} ${canonical}: ${validation.issues.map((i) => `${i.path}: ${i.message}`).join("; ")}`,
         diagnostics: { issues: validation.issues },
       });
-      return;
+      return false;
     }
 
     const key: string | number = typeof keyCandidate === "number" ? keyCandidate : canonical;
@@ -1712,6 +1844,7 @@ function makeEmitRecord(
       emitted_at: emittedAt,
     });
     incTotal();
+    return true;
   };
 }
 
@@ -1744,6 +1877,7 @@ async function main(): Promise<void> {
     return;
   }
   const preflightError = validateAttachmentHydrationPreflight({
+    detailGaps: startMsg.detail_gaps,
     requested,
     streamsToBackfill: startMsg.streamsToBackfill,
   });
@@ -1792,6 +1926,7 @@ async function main(): Promise<void> {
       await runAllMailPasses(client, allMail, state, {
         emitRecord,
         emittedAt,
+        detailGaps: startMsg.detail_gaps,
         requested,
         streamsToBackfill: startMsg.streamsToBackfill,
       });
