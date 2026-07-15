@@ -14,7 +14,7 @@
  */
 
 import type { Locator, Page } from "playwright";
-import { isIncapsulaBlocked, looksLoggedOut } from "../../connectors/heb/parsers.ts";
+import { isIncapsulaBlocked } from "../../connectors/heb/parsers.ts";
 import { manualAction } from "../browser-handoff.ts";
 import type { InteractionRequest, InteractionResponse, SessionCheckpointFn } from "../connector-runtime.ts";
 import type { CaptureSession } from "../fixture-capture.ts";
@@ -29,6 +29,7 @@ const SUBMIT_SELECTOR = 'button[type="submit"], input[type="submit"]';
 const PASSKEY_RE = /\bpasskey\b/i;
 const VERIFICATION_CODE_RE = /\b(verification code|security code|one[- ]time code|code sent)\b/i;
 const CAPTCHA_RE = /\b(captcha|verify you are human|security check)\b/i;
+const LOGIN_FORM_SELECTOR = "form";
 
 export type HebAuthSurface =
   | "live"
@@ -46,7 +47,23 @@ interface EnsureHebSessionArgs {
   sendInteraction: (req: InteractionRequest) => Promise<InteractionResponse>;
 }
 
-async function fillWhenVisible(
+async function countUsableCandidates(locator: Locator): Promise<number> {
+  const count = await locator.count().catch((): number => 0);
+  let usable = 0;
+  for (let i = 0; i < count; i++) {
+    const candidate = locator.nth(i);
+    const [visible, enabled] = await Promise.all([
+      candidate.isVisible().catch((): boolean => false),
+      candidate.isEnabled().catch((): boolean => false),
+    ]);
+    if (visible && enabled) {
+      usable += 1;
+    }
+  }
+  return usable;
+}
+
+async function fillWhenUsable(
   page: Page,
   locator: Locator,
   value: string,
@@ -57,7 +74,11 @@ async function fillWhenVisible(
     const count = await locator.count().catch((): number => 0);
     for (let i = 0; i < count; i++) {
       const candidate = locator.nth(i);
-      if (await candidate.isVisible().catch((): boolean => false)) {
+      const [visible, enabled] = await Promise.all([
+        candidate.isVisible().catch((): boolean => false),
+        candidate.isEnabled().catch((): boolean => false),
+      ]);
+      if (visible && enabled) {
         await candidate.fill(value);
         return true;
       }
@@ -67,22 +88,7 @@ async function fillWhenVisible(
   return false;
 }
 
-async function hasVisibleCandidate(locator: Locator): Promise<boolean> {
-  const count = await locator.count().catch((): number => 0);
-  for (let i = 0; i < count; i++) {
-    if (
-      await locator
-        .nth(i)
-        .isVisible()
-        .catch((): boolean => false)
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
-async function clickWhenVisible(
+async function clickWhenUsable(
   page: Page,
   locator: Locator,
   { timeout = FIELD_TIMEOUT_MS }: { timeout?: number } = {}
@@ -92,7 +98,11 @@ async function clickWhenVisible(
     const count = await locator.count().catch((): number => 0);
     for (let i = 0; i < count; i++) {
       const candidate = locator.nth(i);
-      if (await candidate.isVisible().catch((): boolean => false)) {
+      const [visible, enabled] = await Promise.all([
+        candidate.isVisible().catch((): boolean => false),
+        candidate.isEnabled().catch((): boolean => false),
+      ]);
+      if (visible && enabled) {
         await candidate.click();
         return true;
       }
@@ -102,16 +112,54 @@ async function clickWhenVisible(
   return false;
 }
 
-async function loginFormVisible(page: Page): Promise<boolean> {
-  const email = page.locator(EMAIL_SELECTOR);
-  const password = page.locator(PASSWORD_SELECTOR);
-  const submit = page.locator(SUBMIT_SELECTOR);
-  const [emailVisible, passwordVisible, submitVisible] = await Promise.all([
-    hasVisibleCandidate(email),
-    hasVisibleCandidate(password),
-    hasVisibleCandidate(submit),
-  ]);
-  return emailVisible && passwordVisible && submitVisible;
+async function hasUniqueLoginFormRoot(page: Page): Promise<boolean> {
+  return (await resolveUniqueLoginFormRoot(page)) !== null;
+}
+
+async function resolveUniqueLoginFormRoot(page: Page): Promise<Locator | null> {
+  const forms = page.locator(LOGIN_FORM_SELECTOR);
+  const count = await forms.count().catch((): number => 0);
+  let resolved: Locator | null = null;
+  let viableRoots = 0;
+
+  for (let i = 0; i < count; i++) {
+    const root = forms.nth(i);
+    const [visible, enabled] = await Promise.all([
+      root.isVisible().catch((): boolean => false),
+      root.isEnabled().catch((): boolean => false),
+    ]);
+    if (!(visible && enabled)) {
+      continue;
+    }
+    const emailCount = await countUsableCandidates(root.locator(EMAIL_SELECTOR));
+    const passwordCount = await countUsableCandidates(root.locator(PASSWORD_SELECTOR));
+    const submitCount = await countUsableCandidates(root.locator(SUBMIT_SELECTOR));
+    if (emailCount === 1 && passwordCount === 1 && submitCount === 1) {
+      viableRoots += 1;
+      resolved = root;
+      if (viableRoots > 1) {
+        return null;
+      }
+    }
+  }
+
+  return viableRoots === 1 ? resolved : null;
+}
+
+function classifyChallengeSurface(
+  url: string,
+  html: string
+): Exclude<HebAuthSurface, "live" | "login_form" | "unknown"> | null {
+  if (PASSKEY_RE.test(html) || PASSKEY_RE.test(url)) {
+    return "passkey";
+  }
+  if (VERIFICATION_CODE_RE.test(html) || VERIFICATION_CODE_RE.test(url)) {
+    return "verification_code";
+  }
+  if (CAPTCHA_RE.test(html) || CAPTCHA_RE.test(url)) {
+    return "captcha";
+  }
+  return null;
 }
 
 function manualLoginMessage(surface: Exclude<HebAuthSurface, "live">): string {
@@ -140,17 +188,12 @@ async function inspectAuthSurface(page: Page): Promise<HebAuthSurface> {
   if (isIncapsulaBlocked(html)) {
     return "incapsula";
   }
-  if (PASSKEY_RE.test(html) || PASSKEY_RE.test(url)) {
-    return "passkey";
+  if (await hasUniqueLoginFormRoot(page)) {
+    return "login_form";
   }
-  if (VERIFICATION_CODE_RE.test(html) || VERIFICATION_CODE_RE.test(url)) {
-    return "verification_code";
-  }
-  if (CAPTCHA_RE.test(html) || CAPTCHA_RE.test(url)) {
-    return "captcha";
-  }
-  if (looksLoggedOut(url, html)) {
-    return (await loginFormVisible(page)) ? "login_form" : "unknown";
+  const challengeSurface = classifyChallengeSurface(url, html);
+  if (challengeSurface) {
+    return challengeSurface;
   }
   if (url === ORDERS_URL) {
     return "live";
@@ -194,19 +237,24 @@ async function handOffToOwner({
   return reProbeAfterManualAction(page);
 }
 
-async function submitVerifiedLoginForm(page: Page, username: string, password: string): Promise<boolean> {
-  const email = page.locator(EMAIL_SELECTOR);
-  const pass = page.locator(PASSWORD_SELECTOR);
-  const submit = page.locator(SUBMIT_SELECTOR);
-  const emailFilled = await fillWhenVisible(page, email, username);
+async function submitVerifiedLoginForm(
+  root: Locator,
+  page: Page,
+  username: string,
+  password: string
+): Promise<boolean> {
+  const email = root.locator(EMAIL_SELECTOR);
+  const pass = root.locator(PASSWORD_SELECTOR);
+  const submit = root.locator(SUBMIT_SELECTOR);
+  const emailFilled = await fillWhenUsable(page, email, username);
   if (!emailFilled) {
     return false;
   }
-  const passwordFilled = await fillWhenVisible(page, pass, password);
+  const passwordFilled = await fillWhenUsable(page, pass, password);
   if (!passwordFilled) {
     return false;
   }
-  const clicked = await clickWhenVisible(page, submit);
+  const clicked = await clickWhenUsable(page, submit);
   return clicked;
 }
 
@@ -228,11 +276,12 @@ export async function ensureHebSession({
 
   const username = process.env.HEB_USERNAME;
   const password = process.env.HEB_PASSWORD;
-  const surface = await inspectAuthSurface(page);
+  const loginFormRoot = await resolveUniqueLoginFormRoot(page);
+  const surface = loginFormRoot ? "login_form" : await inspectAuthSurface(page);
 
-  if (username && password && surface === "login_form") {
+  if (username && password && loginFormRoot) {
     await checkpoint?.("heb-login-form-loaded");
-    const submitted = await submitVerifiedLoginForm(page, username, password);
+    const submitted = await submitVerifiedLoginForm(loginFormRoot, page, username, password);
     if (submitted) {
       await checkpoint?.("heb-post-submit-recheck");
       if (await probeHebSession(page)) {

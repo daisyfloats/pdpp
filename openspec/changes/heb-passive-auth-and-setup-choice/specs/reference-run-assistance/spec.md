@@ -23,6 +23,13 @@ The reference runtime SHALL probe a live browser session first for browser-bound
 - **THEN** the runtime SHALL keep the secure-browser-only path
 - **AND** it SHALL hand off to the owner rather than invent a credential path
 
+#### Scenario: Optional alternative login affordances do not preempt a visible credential form
+
+- **WHEN** the browser renders a visible, enabled email/password sign-in form
+- **AND** the page body also advertises optional passkey or one-time-code affordances
+- **THEN** the runtime SHALL fill the verified sign-in form
+- **AND** it SHALL NOT hand off to the secure browser before attempting that form
+
 #### Scenario: Challenge or unknown UI forces owner handoff and re-probe
 
 - **WHEN** the browser shows a passkey, verification-code, CAPTCHA, Incapsula, unknown UI, or the automated submit does not establish a session

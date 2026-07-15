@@ -22,6 +22,7 @@ The browser-session connector lifecycle remains the source of truth for session 
 
 - probe the live browser session first,
 - if dead, attempt the verified login form only when encrypted credentials are present,
+- prefer the verified login form when it is visible and enabled even if the page also advertises optional passkey or verification-code affordances,
 - re-probe after any automated submit,
 - and hand off to the secure browser on any passkey / code / CAPTCHA / Incapsula / unknown-UI / failed-login path.
 
