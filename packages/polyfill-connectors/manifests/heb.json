@@ -49,7 +49,8 @@
   },
   "capabilities": {
     "human_interaction": [
-      "manual_action"
+      "manual_action",
+      "otp"
     ],
     "refresh_policy": {
       "recommended_mode": "manual",
@@ -69,6 +70,7 @@
   "streams": [
     {
       "name": "orders",
+      "required": true,
       "description": "H-E-B curbside/delivery orders scraped from Your Orders. In-store purchases are not available from heb.com and do not appear here.",
       "display": {
         "label": "Your H-E-B orders",
@@ -235,6 +237,7 @@
     },
     {
       "name": "order_items",
+      "required": true,
       "description": "Line items within H-E-B orders. Curbside/delivery orders only; in-store purchases are not available from heb.com.",
       "display": {
         "label": "Your H-E-B order line items",

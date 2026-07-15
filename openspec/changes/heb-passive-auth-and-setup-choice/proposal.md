@@ -10,8 +10,8 @@ The runtime currently falls back to a manual browser handoff when H-E-B's sessio
 ## What Changes
 
 - Add H-E-B browser auto-login that probes a live session first, fills only the verified login form when stored sign-in details are available, and waits for a bounded post-submit page-state transition before any re-probe.
-- Treat optional passkey / verification-code / one-time-code affordances as non-authoritative when a visible, enabled credential form is available; only hand off when the normal credential path is absent, blocked, or actually challenged after submit.
-- Route all H-E-B passkey, verification-code, CAPTCHA, Incapsula, unknown-UI, timeout, and failed-auto-login cases to the secure browser with a precise owner handoff and a post-handoff re-probe.
+- Treat optional passkey / one-time-code affordances as non-authoritative when a visible, enabled credential form is available; handle verification-code pages through structured OTP and only hand off when the normal credential path is absent, blocked, or actually challenged after submit.
+- Route all H-E-B passkey, CAPTCHA, Incapsula, unknown-UI, timeout, and failed-auto-login cases to the secure browser with a precise owner handoff and a post-handoff re-probe.
 - Declare H-E-B credential capture in the manifest only because the implementation exists, and keep the existing browser-session lifecycle intact.
 - Expose the browser-session vs saved-sign-in-details choice in the shared console setup presentation for any browser-bound connector that also has static-secret capture.
 - Preserve the existing generic static-secret capture path for non-browser connectors.

@@ -2,7 +2,7 @@
 
 ### Requirement: Browser-session repair and saved sign-in-details capture SHALL remain connector-neutral
 
-The reference runtime SHALL probe a live browser session first for browser-bound connectors. If the live session is still valid, the runtime SHALL reuse it and SHALL NOT ask the owner to re-enter credentials. If the live session is dead and the connector declares static-secret capture, the runtime SHALL allow the owner to save encrypted sign-in details for automatic session repair, and it SHALL fill only the verified login form when those stored details are available. If the connector does not declare static-secret capture, the runtime SHALL keep the secure-browser-only path. After a verified login submit, the runtime SHALL wait for a bounded page-state transition before any re-probe. The runtime SHALL hand off to the secure browser and re-probe before success on any passkey, verification-code, CAPTCHA, Incapsula, unknown-UI, timeout, or failed-auto-login path. Provider passwords SHALL NOT be persisted in browser/session state or logs.
+The reference runtime SHALL probe a live browser session first for browser-bound connectors. If the live session is still valid, the runtime SHALL reuse it and SHALL NOT ask the owner to re-enter credentials. If the live session is dead and the connector declares static-secret capture, the runtime SHALL allow the owner to save encrypted sign-in details for automatic session repair, and it SHALL fill only the verified login form when those stored details are available. If the connector does not declare static-secret capture, the runtime SHALL keep the secure-browser-only path. After a verified login submit, the runtime SHALL wait for a bounded page-state transition before any re-probe. Verification-code pages that can be satisfied by entering a code field SHALL use structured `otp` / `provide_value`, fill and submit the code in the browser, and re-probe before success. The runtime SHALL hand off to the secure browser and re-probe before success on any passkey, CAPTCHA, Incapsula, unknown-UI, timeout, or failed-auto-login path. Provider passwords SHALL NOT be persisted in browser/session state or logs.
 
 #### Scenario: Live browser session is reused
 
@@ -30,6 +30,14 @@ The reference runtime SHALL probe a live browser session first for browser-bound
 - **THEN** the runtime SHALL fill the verified sign-in form
 - **AND** it SHALL NOT hand off to the secure browser before attempting that form
 
+#### Scenario: Verification-code pages are handled as structured OTP
+
+- **WHEN** the browser renders a verification-code page with a code input that can be submitted in the browser
+- **THEN** the runtime SHALL emit structured `otp` / `provide_value`
+- **AND** it SHALL fill and submit the code in the browser
+- **AND** it SHALL re-probe before reporting success
+- **AND** it SHALL NOT route that page through `manual_action`
+
 #### Scenario: A submitted login waits for a bounded transition before the orders probe
 
 - **WHEN** the runtime submits a verified login form
@@ -38,7 +46,7 @@ The reference runtime SHALL probe a live browser session first for browser-bound
 
 #### Scenario: Challenge, unknown UI, or timeout forces owner handoff and re-probe
 
-- **WHEN** the browser shows a passkey, verification-code, CAPTCHA, Incapsula, unknown UI, or the automated submit times out without establishing a session
+- **WHEN** the browser shows a passkey, CAPTCHA, Incapsula, or unknown UI, or the automated submit times out without establishing a session
 - **THEN** the runtime SHALL hand off to the secure browser with a precise owner instruction
 - **AND** it SHALL re-probe before reporting success
 

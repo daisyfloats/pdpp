@@ -99,6 +99,12 @@ The reference runtime SHALL continue accepting existing `INTERACTION` messages w
 - **WHEN** a connector emits an existing `INTERACTION` with kind `otp`
 - **THEN** the reference SHALL treat it as progress posture `blocked`, owner action `provide_value`, response obligation `response_required`, and secret sensitivity
 
+#### Scenario: Verification-code pages are structured OTP, not browser-control handoffs
+- **WHEN** a connector can satisfy a verification-code page by entering a submitted code into a field
+- **THEN** the connector SHALL emit an existing `INTERACTION` with kind `otp`
+- **AND** the reference SHALL treat it as progress posture `blocked`, owner action `provide_value`, response obligation `response_required`, and secret sensitivity
+- **AND** the reference SHALL NOT infer `manual_action` from the presence of a verification-code page alone
+
 #### Scenario: Existing manual action with browser handoff is received
 - **WHEN** a connector emits an existing `INTERACTION` with kind `manual_action` and a registered browser streaming target
 - **THEN** the reference SHALL treat it as progress posture `blocked`, owner action `operate_attachment`, response obligation `response_required`, and a `browser_surface` attachment

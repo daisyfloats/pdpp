@@ -52,14 +52,27 @@ const SECURE_BROWSER_MSG_RE = /secure browser/i;
 
 function makeInteractionHarness({
   makeSessionLiveOnManualAction = true,
+  responseForRequest,
 }: {
   makeSessionLiveOnManualAction?: boolean;
+  responseForRequest?: (req: InteractionRequest) => InteractionResponse;
 } = {}): InteractionHarness {
   const requests: InteractionRequest[] = [];
   return {
     requests,
     sendInteraction(req: InteractionRequest): Promise<InteractionResponse> {
       requests.push(req);
+      if (responseForRequest) {
+        return Promise.resolve(responseForRequest(req));
+      }
+      if (req.kind === "otp") {
+        return Promise.resolve({
+          data: { code: "123456" },
+          request_id: req.request_id ?? "test_interaction",
+          status: "success",
+          type: "INTERACTION_RESPONSE",
+        });
+      }
       if (makeSessionLiveOnManualAction && req.kind === "manual_action") {
         state.live = true;
         state.url = ORDERS_URL;
@@ -76,7 +89,7 @@ function makeInteractionHarness({
 }
 
 type PageStateKind = "live" | "login" | "incapsula" | "passkey" | "verification" | "captcha" | "unknown";
-type ControlKind = "email" | "password" | "submit";
+type ControlKind = "email" | "password" | "submit" | "code";
 type PostSubmitOutcomeKind = Exclude<PageStateKind, "login">;
 
 interface PostSubmitTransition {
@@ -93,11 +106,13 @@ interface FakeControlState {
 }
 
 interface FakeFormState {
+  codeControls: FakeControlState[];
   emailControls: FakeControlState[];
   enabled: boolean;
   passwordControls: FakeControlState[];
   submitControls: FakeControlState[];
   values: {
+    code?: string;
     email?: string;
     password?: string;
   };
@@ -133,6 +148,7 @@ function createControl(visible: boolean, enabled = visible): FakeControlState {
 
 function createForm({
   emailControls = [createControl(true)],
+  codeControls = [],
   enabled = true,
   passwordControls = [createControl(true)],
   submitControls = [createControl(true)],
@@ -141,6 +157,7 @@ function createForm({
   return {
     enabled,
     emailControls,
+    codeControls,
     passwordControls,
     submitControls,
     visible,
@@ -190,7 +207,7 @@ function applyPostSubmitOutcome(outcome: PostSubmitTransition): void {
       state.live = false;
       state.url = outcome.url ?? SIGNIN_URL;
       state.html = outcome.html ?? VERIFICATION_HTML;
-      state.forms = [];
+      state.forms = [createForm({ codeControls: [createControl(true)], submitControls: [] })];
       state.view = "verification";
       return;
     case "captcha":
@@ -216,23 +233,21 @@ function maybeApplyPostSubmitOutcome(): void {
   if (state.postSubmitOutcomes.length === 0) {
     return;
   }
-  while (state.postSubmitOutcomes.length > 0) {
-    const outcome = state.postSubmitOutcomes[0];
-    if (!outcome) {
-      return;
-    }
-    if (state.submitClicks === 0 || state.nowMs < outcome.atMs) {
-      return;
-    }
-    state.postSubmitOutcomes.shift();
-    applyPostSubmitOutcome(outcome);
+  const outcome = state.postSubmitOutcomes[0];
+  if (!outcome) {
+    return;
   }
+  if (state.submitClicks === 0 || state.nowMs < outcome.atMs) {
+    return;
+  }
+  state.postSubmitOutcomes.shift();
+  applyPostSubmitOutcome(outcome);
 }
 
 function emptyLocator(): Locator {
   const locator: Pick<
     Locator,
-    "click" | "count" | "fill" | "first" | "inputValue" | "isEnabled" | "isVisible" | "locator" | "nth"
+    "click" | "count" | "fill" | "first" | "inputValue" | "isEnabled" | "isVisible" | "locator" | "nth" | "press"
   > = {
     click: (): Promise<void> => Promise.resolve(),
     count: async (): Promise<number> => 0,
@@ -246,6 +261,7 @@ function emptyLocator(): Locator {
     locator(): Locator {
       return emptyLocator();
     },
+    press: (): Promise<void> => Promise.resolve(),
     nth(): Locator {
       return locator as Locator;
     },
@@ -254,6 +270,14 @@ function emptyLocator(): Locator {
 }
 
 function controlKindFromSelector(selector: string): ControlKind | null {
+  if (
+    selector.includes("code") ||
+    selector.includes("one-time-code") ||
+    selector.includes("verification_code") ||
+    selector.includes("otp")
+  ) {
+    return "code";
+  }
   if (selector.includes("email") || selector.includes("username")) {
     return "email";
   }
@@ -270,6 +294,8 @@ function controlListFor(form: FakeFormState, kind: ControlKind): FakeControlStat
   switch (kind) {
     case "email":
       return form.emailControls;
+    case "code":
+      return form.codeControls;
     case "password":
       return form.passwordControls;
     case "submit":
@@ -284,25 +310,26 @@ function controlLocator(form: FakeFormState, _formIndex: number, kind: ControlKi
   if (!control) {
     return emptyLocator();
   }
+  function triggerSubmit(): void {
+    state.submitClicks += 1;
+    const canSucceed =
+      process.env.HEB_LOGIN_SHOULD_SUCCEED !== "0" &&
+      Boolean(form.values.code || (form.values.email && form.values.password));
+    if (canSucceed && state.postSubmitOutcomes.length === 0) {
+      state.live = true;
+      state.url = ORDERS_URL;
+      state.html = LIVE_HTML;
+      state.view = "live";
+      state.forms = [];
+    }
+  }
   const locator: Pick<
     Locator,
-    "click" | "count" | "fill" | "first" | "inputValue" | "isEnabled" | "isVisible" | "locator" | "nth"
+    "click" | "count" | "fill" | "first" | "inputValue" | "isEnabled" | "isVisible" | "locator" | "nth" | "press"
   > = {
     click: (): Promise<void> => {
       if (kind === "submit") {
-        state.submitClicks += 1;
-        if (
-          form.values.email &&
-          form.values.password &&
-          process.env.HEB_LOGIN_SHOULD_SUCCEED !== "0" &&
-          state.postSubmitOutcomes.length === 0
-        ) {
-          state.live = true;
-          state.url = ORDERS_URL;
-          state.html = LIVE_HTML;
-          state.view = "live";
-          state.forms = [];
-        }
+        triggerSubmit();
       }
       return Promise.resolve();
     },
@@ -311,6 +338,8 @@ function controlLocator(form: FakeFormState, _formIndex: number, kind: ControlKi
       control.filledValue = value;
       if (kind === "email") {
         form.values.email = value;
+      } else if (kind === "code") {
+        form.values.code = value;
       } else if (kind === "password") {
         form.values.password = value;
       }
@@ -325,6 +354,12 @@ function controlLocator(form: FakeFormState, _formIndex: number, kind: ControlKi
     locator(): Locator {
       return emptyLocator();
     },
+    press: (key: string): Promise<void> => {
+      if (kind === "code" && key === "Enter") {
+        triggerSubmit();
+      }
+      return Promise.resolve();
+    },
     nth(): Locator {
       return locator as Locator;
     },
@@ -336,13 +371,13 @@ function controlListLocator(form: FakeFormState, formIndex: number, kind: Contro
   const controls = controlListFor(form, kind);
   const locator: Pick<
     Locator,
-    "click" | "count" | "fill" | "first" | "inputValue" | "isEnabled" | "isVisible" | "locator" | "nth"
+    "click" | "count" | "fill" | "first" | "inputValue" | "isEnabled" | "isVisible" | "locator" | "nth" | "press"
   > = {
     click: (): Promise<void> => Promise.resolve(),
     count: async (): Promise<number> => controls.length,
     fill: (): Promise<void> => Promise.resolve(),
     first(): Locator {
-      return locator as Locator;
+      return controls[0] ? controlLocator(form, formIndex, kind, 0) : emptyLocator();
     },
     inputValue: async (): Promise<string> => "",
     isEnabled: async (): Promise<boolean> => controls.some((control) => control.enabled && control.visible),
@@ -350,6 +385,7 @@ function controlListLocator(form: FakeFormState, formIndex: number, kind: Contro
     locator(): Locator {
       return emptyLocator();
     },
+    press: (): Promise<void> => Promise.resolve(),
     nth(index: number): Locator {
       return controlLocator(form, formIndex, kind, index);
     },
@@ -360,7 +396,7 @@ function controlListLocator(form: FakeFormState, formIndex: number, kind: Contro
 function formLocator(form: FakeFormState, formIndex: number): Locator {
   const locator: Pick<
     Locator,
-    "click" | "count" | "fill" | "first" | "inputValue" | "isEnabled" | "isVisible" | "locator" | "nth"
+    "click" | "count" | "fill" | "first" | "inputValue" | "isEnabled" | "isVisible" | "locator" | "nth" | "press"
   > = {
     click: (): Promise<void> => Promise.resolve(),
     count: async (): Promise<number> => 1,
@@ -375,6 +411,7 @@ function formLocator(form: FakeFormState, formIndex: number): Locator {
       const kind = controlKindFromSelector(selector);
       return kind ? controlListLocator(form, formIndex, kind) : emptyLocator();
     },
+    press: (): Promise<void> => Promise.resolve(),
     nth(): Locator {
       return locator as Locator;
     },
@@ -385,13 +422,13 @@ function formLocator(form: FakeFormState, formIndex: number): Locator {
 function formsLocator(): Locator {
   const locator: Pick<
     Locator,
-    "click" | "count" | "fill" | "first" | "inputValue" | "isEnabled" | "isVisible" | "locator" | "nth"
+    "click" | "count" | "fill" | "first" | "inputValue" | "isEnabled" | "isVisible" | "locator" | "nth" | "press"
   > = {
     click: (): Promise<void> => Promise.resolve(),
     count: async (): Promise<number> => state.forms.length,
     fill: (): Promise<void> => Promise.resolve(),
     first(): Locator {
-      return locator as Locator;
+      return state.forms[0] ? formLocator(state.forms[0], 0) : emptyLocator();
     },
     inputValue: async (): Promise<string> => "",
     isEnabled: async (): Promise<boolean> => state.forms.some((form) => form.enabled && form.visible),
@@ -399,6 +436,7 @@ function formsLocator(): Locator {
     locator(): Locator {
       return emptyLocator();
     },
+    press: (): Promise<void> => Promise.resolve(),
     nth(index: number): Locator {
       const form = state.forms[index];
       return form ? formLocator(form, index) : emptyLocator();
@@ -408,8 +446,19 @@ function formsLocator(): Locator {
 }
 
 function makePage(initial: FakePageInit = {}): Page {
+  let forms = initial.forms;
+  if (!forms) {
+    if (initial.view === "login") {
+      forms = defaultLoginForms();
+    } else if (initial.view === "verification") {
+      forms = [createForm({ codeControls: [createControl(true)], submitControls: [] })];
+    } else {
+      forms = [];
+    }
+  }
+
   state = {
-    forms: initial.forms ?? (initial.view === "login" ? defaultLoginForms() : []),
+    forms,
     html: initial.html ?? UNKNOWN_HTML,
     gotoEvents: [],
     live: initial.live ?? false,
@@ -624,6 +673,196 @@ test("ensureHebSession waits through an unknown intermediate page before succeed
   });
 });
 
+test("ensureHebSession routes a post-submit verification-code challenge through structured otp, fills it, submits it, and re-probes live", async () => {
+  await withHebCredentials(async () => {
+    const page = makePage({
+      html: SIGNIN_HTML,
+      live: false,
+      postSubmitOutcomes: [
+        {
+          atMs: 200,
+          html: VERIFICATION_HTML,
+          kind: "verification",
+          url: SIGNIN_URL,
+        },
+        {
+          atMs: 400,
+          html: LIVE_HTML,
+          kind: "live",
+          url: ORDERS_URL,
+        },
+      ],
+      url: SIGNIN_URL,
+      view: "login",
+    });
+    const harness = makeInteractionHarness();
+    const ok = await ensureHebSession({
+      page,
+      postSubmitWaitClock: makePostSubmitWaitClock(page),
+      sendInteraction: harness.sendInteraction,
+    });
+    assert.equal(ok, true);
+    assert.equal(harness.requests.length, 1);
+    assert.equal(harness.requests[0]?.kind, "otp");
+    assert.match(harness.requests[0]?.message ?? "", VERIFICATION_MSG_RE);
+    assert.deepEqual(harness.requests[0]?.schema, {
+      properties: { code: { pattern: "^\\d{6}$", type: "string" } },
+      required: ["code"],
+      type: "object",
+    });
+    assert.equal(state.submitClicks, 2);
+    assert.equal(state.live, true);
+    assert.equal(state.url, ORDERS_URL);
+    assert.equal(state.gotoEvents.length, 2);
+    assert.ok(state.nowMs >= 400);
+  });
+});
+
+test("ensureHebSession emits structured otp for verification-code pages, fills the code, submits it, and re-probes live", async () => {
+  await withHebCredentials(async () => {
+    const page = makePage({
+      html: VERIFICATION_HTML,
+      live: false,
+      postSubmitOutcomes: [
+        {
+          atMs: 200,
+          html: LIVE_HTML,
+          kind: "live",
+          url: ORDERS_URL,
+        },
+      ],
+      url: SIGNIN_URL,
+      view: "verification",
+    });
+    const harness = makeInteractionHarness();
+    const ok = await ensureHebSession({
+      page,
+      postSubmitWaitClock: makePostSubmitWaitClock(page),
+      sendInteraction: harness.sendInteraction,
+    });
+    assert.equal(ok, true);
+    assert.equal(harness.requests.length, 1);
+    assert.equal(harness.requests[0]?.kind, "otp");
+    assert.match(harness.requests[0]?.message ?? "", VERIFICATION_MSG_RE);
+    assert.deepEqual(harness.requests[0]?.schema, {
+      properties: { code: { pattern: "^\\d{6}$", type: "string" } },
+      required: ["code"],
+      type: "object",
+    });
+    assert.equal(state.submitClicks, 1);
+    assert.equal(state.live, true);
+    assert.equal(state.url, ORDERS_URL);
+    assert.equal(state.gotoEvents.length, 2);
+    assert.ok(state.nowMs >= 200);
+  });
+});
+
+test("ensureHebSession rejects cancelled or invalid otp responses on the post-submit verification-code path without submitting the code", async () => {
+  await withHebCredentials(async () => {
+    const cases: Array<{
+      label: string;
+      responseForRequest: (req: InteractionRequest) => InteractionResponse;
+    }> = [
+      {
+        label: "cancelled",
+        responseForRequest: (req: InteractionRequest): InteractionResponse => ({
+          request_id: req.request_id ?? "test_interaction",
+          status: "cancelled",
+          type: "INTERACTION_RESPONSE",
+        }),
+      },
+      {
+        label: "invalid",
+        responseForRequest: (req: InteractionRequest): InteractionResponse => ({
+          request_id: req.request_id ?? "test_interaction",
+          status: "success",
+          type: "INTERACTION_RESPONSE",
+        }),
+      },
+    ];
+
+    for (const { responseForRequest } of cases) {
+      const page = makePage({
+        html: SIGNIN_HTML,
+        live: false,
+        postSubmitOutcomes: [
+          {
+            atMs: 200,
+            html: VERIFICATION_HTML,
+            kind: "verification",
+            url: SIGNIN_URL,
+          },
+        ],
+        url: SIGNIN_URL,
+        view: "login",
+      });
+      const harness = makeInteractionHarness({ responseForRequest });
+      await assert.rejects(
+        ensureHebSession({
+          page,
+          postSubmitWaitClock: makePostSubmitWaitClock(page),
+          sendInteraction: harness.sendInteraction,
+        }),
+        /heb_verification_code_not_provided/
+      );
+      assert.equal(harness.requests.length, 1);
+      assert.equal(harness.requests[0]?.kind, "otp");
+      assert.equal(state.submitClicks, 1);
+      assert.equal(state.live, false);
+      assert.equal(state.gotoEvents.length, 2);
+    }
+  });
+});
+
+test("ensureHebSession rejects cancelled or invalid otp responses without submitting the code", async () => {
+  await withHebCredentials(async () => {
+    const cases: Array<{
+      label: string;
+      responseForRequest: (req: InteractionRequest) => InteractionResponse;
+    }> = [
+      {
+        label: "cancelled",
+        responseForRequest: (req: InteractionRequest): InteractionResponse => ({
+          request_id: req.request_id ?? "test_interaction",
+          status: "cancelled",
+          type: "INTERACTION_RESPONSE",
+        }),
+      },
+      {
+        label: "invalid",
+        responseForRequest: (req: InteractionRequest): InteractionResponse => ({
+          request_id: req.request_id ?? "test_interaction",
+          status: "success",
+          type: "INTERACTION_RESPONSE",
+        }),
+      },
+    ];
+
+    for (const { responseForRequest } of cases) {
+      const page = makePage({
+        html: VERIFICATION_HTML,
+        live: false,
+        url: SIGNIN_URL,
+        view: "verification",
+      });
+      const harness = makeInteractionHarness({ responseForRequest });
+      await assert.rejects(
+        ensureHebSession({
+          page,
+          postSubmitWaitClock: makePostSubmitWaitClock(page),
+          sendInteraction: harness.sendInteraction,
+        }),
+        /heb_verification_code_not_provided/
+      );
+      assert.equal(harness.requests.length, 1);
+      assert.equal(harness.requests[0]?.kind, "otp");
+      assert.equal(state.submitClicks, 0);
+      assert.equal(state.live, false);
+      assert.equal(state.gotoEvents.length, 2);
+    }
+  });
+});
+
 test("ensureHebSession does not treat orders URL login/loading/challenge bodies as live", async () => {
   await withHebCredentials(async () => {
     const cases: Array<{
@@ -693,6 +932,29 @@ test("ensureHebSession does not treat orders URL login/loading/challenge bodies 
   });
 });
 
+test("ensureHebSession hands off passkey, CAPTCHA, Incapsula, and unknown UI to the secure browser", async () => {
+  const cases: [string, PageStateKind, string][] = [
+    [PASSKEY_HTML, "passkey", PASSKEY_MSG_RE.source],
+    [CAPTCHA_HTML, "captcha", CAPTCHA_MSG_RE.source],
+    [INCAPSULA_HTML, "incapsula", INCAPSULA_MSG_RE.source],
+    [UNKNOWN_HTML, "unknown", SECURE_BROWSER_MSG_RE.source],
+  ];
+  for (const [html, view, pattern] of cases) {
+    const page = makePage({ html, live: false, url: SIGNIN_URL, view });
+    const harness = makeInteractionHarness();
+    const ok = await ensureHebSession({
+      page,
+      postSubmitWaitClock: makePostSubmitWaitClock(page),
+      sendInteraction: harness.sendInteraction,
+    });
+    assert.equal(ok, true);
+    assert.equal(harness.requests.length, 1);
+    assert.equal(harness.requests[0]?.kind, "manual_action");
+    assert.match(harness.requests[0]?.message ?? "", new RegExp(pattern, "i"));
+    assert.doesNotMatch(harness.requests[0]?.message ?? "", /owner@example\.com|synthetic-password/);
+  }
+});
+
 test("ensureHebSession hands off when multiple visible login roots are present", async () => {
   await withHebCredentials(async () => {
     const page = makePage({
@@ -744,30 +1006,6 @@ test("ensureHebSession ignores hidden and disabled distractors inside the chosen
     assert.equal(state.live, true);
     assert.equal(state.url, ORDERS_URL);
   });
-});
-
-test("ensureHebSession hands off required passkey / verification-code / CAPTCHA / Incapsula / unknown UI to the secure browser", async () => {
-  const cases: [string, PageStateKind, string][] = [
-    [PASSKEY_HTML, "passkey", PASSKEY_MSG_RE.source],
-    [VERIFICATION_HTML, "verification", VERIFICATION_MSG_RE.source],
-    [CAPTCHA_HTML, "captcha", CAPTCHA_MSG_RE.source],
-    [INCAPSULA_HTML, "incapsula", INCAPSULA_MSG_RE.source],
-    [UNKNOWN_HTML, "unknown", SECURE_BROWSER_MSG_RE.source],
-  ];
-  for (const [html, view, pattern] of cases) {
-    const page = makePage({ html, live: false, url: SIGNIN_URL, view });
-    const harness = makeInteractionHarness();
-    const ok = await ensureHebSession({
-      page,
-      postSubmitWaitClock: makePostSubmitWaitClock(page),
-      sendInteraction: harness.sendInteraction,
-    });
-    assert.equal(ok, true);
-    assert.equal(harness.requests.length, 1);
-    assert.equal(harness.requests[0]?.kind, "manual_action");
-    assert.match(harness.requests[0]?.message ?? "", new RegExp(pattern, "i"));
-    assert.doesNotMatch(harness.requests[0]?.message ?? "", /owner@example\.com|synthetic-password/);
-  }
 });
 
 test("ensureHebSession waits through an unknown intermediate page before handing off on challenge", async () => {
