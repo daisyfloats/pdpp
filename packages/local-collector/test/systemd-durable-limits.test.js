@@ -181,32 +181,40 @@ test('documented systemd [Service] pins the durable outbox off tmpfs', async () 
   );
 });
 
-// Timer durability — OnBootSec=/OnUnitActiveSec= are defined relative to
-// in-memory reference points (boot; the timer's own last activation) that a
-// `--user` systemd manager restart does not preserve. Per systemd.timer(5), a
-// boot/startup-relative timer already in the past when the timer unit
-// activates elapses once immediately and then has no further trigger from
-// that directive — so after a manager restart (session cycling, `systemctl
-// --user restart`, a package upgrade) while the machine stays booted, both
-// timers can go permanently dead (`active` with no `NextElapse`) until the
-// next machine reboot. OnStartupSec= is relative to when the service manager
-// itself was last started, so a manager restart IS its reference point and it
-// reliably reschedules. OnUnitInactiveSec= then carries recurrence from the
-// oneshot service's own completion, which is not subject to the same stale
-// in-memory bookkeeping. This test fails if the documented `[Timer]` example
-// ever regresses back to the manager-restart-fragile OnBootSec=/
-// OnUnitActiveSec= pair.
+// Timer durability — OnBootSec=/OnStartupSec=/OnUnitActiveSec= are all
+// defined relative to in-memory reference points (boot; service-manager
+// start; the timer's own last activation) that a `--user` systemd manager
+// restart does not reliably preserve. Per systemd.timer(5), a monotonic
+// timer already in the past when the timer unit activates elapses once
+// immediately and then has no further trigger from that directive — so
+// after a manager restart (session cycling, `systemctl --user restart`, a
+// package upgrade) while the machine stays booted, these directives can
+// leave the timer permanently dead (`active` with no `NextElapse`) until the
+// next machine reboot.
 //
-// See docs/reference/local-collector.md §systemd, "Why OnBootSec=+
-// OnUnitActiveSec= goes dead after a manager restart".
+// OnStartupSec= was tried first as the fix and looked correct on paper (the
+// manager restart IS its reference point), but live acceptance evidence on
+// peregrine after a `daemon-reload` + timer restart showed the same dead
+// symptom: `active`, `Trigger: n/a`, next elapse in the past/infinity.
+// Replacing it with OnActiveSec=2m — relative to the timer UNIT's own
+// activation, re-armed by enable / reload+restart / manager restart —
+// immediately produced `active`/`waiting` with a concrete NextElapse ~2
+// minutes out under the identical restart procedure. OnUnitInactiveSec=
+// carries recurrence from the oneshot service's own completion, which is
+// not subject to the same stale in-memory bookkeeping. This test fails if
+// the documented `[Timer]` example ever regresses back to any of the three
+// manager-restart-fragile directives.
+//
+// See docs/reference/local-collector.md §systemd, "Why OnBootSec=/
+// OnStartupSec=/OnUnitActiveSec= go dead after a manager restart".
 
-test('documented systemd [Timer] survives a user-manager restart (OnStartupSec + OnUnitInactiveSec, not OnBootSec/OnUnitActiveSec)', async () => {
+test('documented systemd [Timer] survives a user-manager restart (OnActiveSec + OnUnitInactiveSec, not OnBootSec/OnStartupSec/OnUnitActiveSec)', async () => {
   const timerBlock = await loadSystemdTimerBlock();
   const directives = parseSectionDirectives(timerBlock, '[Timer]');
 
   assert.ok(
-    directives.has('OnStartupSec'),
-    'documented [Timer] must use OnStartupSec (manager-start-relative bootstrap) so a user-manager restart reschedules the initial run'
+    directives.has('OnActiveSec'),
+    'documented [Timer] must use OnActiveSec (timer-unit-activation-relative bootstrap) so enable / reload+restart / a user-manager restart all reschedule the initial run'
   );
   assert.ok(
     directives.has('OnUnitInactiveSec'),
@@ -218,6 +226,11 @@ test('documented systemd [Timer] survives a user-manager restart (OnStartupSec +
     'OnBootSec is boot-relative and goes stale-in-the-past after a user-manager restart that does not reboot the machine — do not reintroduce it'
   );
   assert.equal(
+    directives.has('OnStartupSec'),
+    false,
+    'OnStartupSec was tried and failed live acceptance on peregrine (Trigger: n/a after daemon-reload + timer restart) — do not reintroduce it'
+  );
+  assert.equal(
     directives.has('OnUnitActiveSec'),
     false,
     'OnUnitActiveSec depends on in-memory last-activation bookkeeping a restarted manager does not have — do not reintroduce it'
@@ -225,7 +238,7 @@ test('documented systemd [Timer] survives a user-manager restart (OnStartupSec +
 
   // Persistent= is deliberately absent: per systemd.timer(5) it "only has an
   // effect on timers configured with OnCalendar=", and this timer is purely
-  // monotonic (OnStartupSec=/OnUnitInactiveSec=, no OnCalendar=). Asserting a
+  // monotonic (OnActiveSec=/OnUnitInactiveSec=, no OnCalendar=). Asserting a
   // value here would either lock in an inert directive or, worse, imply it
   // provides powered-off catch-up for this timer, which it does not.
   assert.equal(

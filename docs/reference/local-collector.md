@@ -429,13 +429,14 @@ Example timer:
 Description=Run PDPP local collector (%i)
 
 [Timer]
-# OnStartupSec is relative to when the *service manager* (the user manager,
-# for a --user timer) was last started — not machine boot. Use it instead of
-# OnBootSec here: a user manager restarts far more often than the machine
-# reboots (logind idle-exit, `systemctl --user restart`, package upgrades),
-# and OnBootSec's reference point (boot) does not move on a manager restart.
-# See "Why OnBootSec+OnUnitActiveSec goes dead after a manager restart" below.
-OnStartupSec=2m
+# OnActiveSec is relative to when the TIMER UNIT ITSELF is activated —
+# enable, `daemon-reload` + timer restart, or a --user manager restart all
+# re-activate the timer unit, so each one re-arms this directive fresh. Use
+# it for bootstrap instead of OnBootSec= (boot-relative) or OnStartupSec=
+# (service-manager-start-relative): both of those failed live on a --user
+# manager restart. See "Why OnBootSec=/OnStartupSec=/OnUnitActiveSec= go
+# dead after a manager restart" below.
+OnActiveSec=2m
 # OnUnitInactiveSec is relative to when the oneshot SERVICE last deactivated
 # (i.e. finished), not when the timer last fired. That makes recurrence
 # self-healing across a manager restart: a restart cannot leave this timer's
@@ -447,42 +448,60 @@ OnUnitInactiveSec=15m
 WantedBy=timers.target
 ```
 
-**Why `OnBootSec=`+`OnUnitActiveSec=` goes dead after a manager restart.**
-Both directives are defined relative to a reference point the *systemd
-manager* tracks in memory: `OnBootSec=` relative to boot, `OnUnitActiveSec=`
-relative to the timer's own last activation. A `--user` manager restart
-(session logout/login cycling `systemd --user`, an explicit `systemctl --user
-restart`, or a distro package upgrade that restarts the user instance) does
-not reboot the machine, so on the next timer activation `OnBootSec=2m` is
-already far in the past — per `systemd.timer(5)`, a boot/startup-relative
-timer already in the past when the timer unit activates elapses immediately
-once, then has no further trigger from that directive. `OnUnitActiveSec=`
-depends on activation bookkeeping the restarted manager does not have, so it
-can also fail to reschedule. The net effect observed in the field: both
-timers show `active` with `Trigger: n/a` (no `NextElapse`), and the service
-never runs again until the *machine* reboots or an operator manually
+**Why `OnBootSec=`/`OnStartupSec=`/`OnUnitActiveSec=` go dead after a manager
+restart.** All three are defined relative to a reference point the *systemd
+manager* tracks in memory: `OnBootSec=` relative to boot, `OnStartupSec=`
+relative to when the service manager instance was last started, and
+`OnUnitActiveSec=` relative to the timer's own last activation. A `--user`
+manager restart (session logout/login cycling `systemd --user`, an explicit
+`systemctl --user restart`, or a distro package upgrade that restarts the
+user instance) does not reboot the machine, so `OnBootSec=` stays anchored to
+a boot that already happened — already far in the past by the next timer
+activation. Per `systemd.timer(5)`, a monotonic timer already in the past
+when the timer unit activates elapses immediately once, then has no further
+trigger from that directive.
+
+`OnStartupSec=` was tried as the fix here and looked correct on paper — the
+manager restart IS its reference point — but live acceptance evidence on
+peregrine after a `daemon-reload` + timer restart contradicted that: `systemctl
+status` showed the timer `active`, `Trigger: n/a`, and the `OnStartupSec=`
+elapse computed as already in the past (in one observed run, effectively
+`infinity`), not 2 minutes out. In practice the manager-start reference
+point `OnStartupSec=` uses did not move the way the restart procedure
+assumed, so it reproduced the same dead-timer symptom as `OnBootSec=`.
+`OnUnitActiveSec=` independently depends on activation bookkeeping the
+restarted manager does not have, so it fails the same way for a different
+reason. The net effect observed in the field for all three: the timer shows
+`active` with `Trigger: n/a` (no `NextElapse`), and the service never runs
+again until the *machine* reboots or an operator manually
 restarts/re-triggers the timer.
 
-`OnStartupSec=` sidesteps this because its reference point is "when this
-service manager instance was last started" — a user-manager restart *is* that
-reference point, so the timer reliably reschedules 2 minutes after every
-manager (re)start, not just after a machine boot. `OnUnitInactiveSec=` then
-takes over recurrence from the oneshot service's own completion, which is not
-vulnerable to the same "stale in-memory reference from before the restart"
-failure.
+`OnActiveSec=` is the directive that was actually verified live: relative to
+the *timer unit's own activation*, so any event that re-activates the timer
+unit — `systemctl enable --now`, a `daemon-reload` followed by a timer
+restart, or a `--user` manager restart re-activating enabled timers — re-arms
+it. On peregrine, replacing `OnStartupSec=2m` with `OnActiveSec=2m` (leaving
+`OnUnitInactiveSec=15m` unchanged) immediately produced `active`/`waiting`
+with a concrete `NextElapse` (`NEXT` shown as ~2 minutes out) after the same
+`daemon-reload` + timer restart procedure that left `OnStartupSec=` dead.
+This is reported as rationale for the directive choice, not as a
+machine-specific promise — the underlying mechanism (activation-relative
+elapse, re-armed by the operations that reactivate the timer unit) is general
+to `--user` systemd timers, not particular to peregrine.
 
-Note that `OnStartupSec=`/`OnUnitInactiveSec=` provide **manager-restart
+Note that `OnActiveSec=`/`OnUnitInactiveSec=` provide **activation-relative
 bootstrap**, not **calendar-downtime replay**, and the two are not
 interchangeable. This example deliberately omits `Persistent=true`: per
 `systemd.timer(5)`, `Persistent=` "only has an effect on timers configured
 with `OnCalendar=`" — a purely monotonic timer like this one (no
 `OnCalendar=` directive) ignores it entirely, so setting it here would be
 inert and misleading in a copy-paste example. The actual catch-up-after-a-gap
-behavior for this timer comes from `OnStartupSec=`'s own rule: a
-boot/startup-relative elapse point already in the past when the timer
-activates fires immediately once. That covers "the manager restarted after
-sitting inactive a while," which is the scenario this fix targets. It does
-**not** cover "the whole host was powered off and missed a scheduled
+behavior for this timer comes from `OnActiveSec=`'s own rule: an
+activation-relative elapse point already in the past when the timer
+re-activates fires immediately once. That covers "the timer unit was
+reactivated (enable, reload+restart, or manager restart) after sitting
+inactive a while," which is the scenario this fix targets. It does **not**
+cover "the whole host was powered off and missed a scheduled
 `OnUnitInactiveSec=` recurrence" — that class of catch-up requires an
 `OnCalendar=` anchor plus `Persistent=true`, which this timer does not use.
 
