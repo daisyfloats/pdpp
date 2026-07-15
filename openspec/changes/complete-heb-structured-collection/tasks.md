@@ -3,65 +3,18 @@
 - [x] 1.1 Re-read the current H-E-B connector, manifest, fixture/test suite,
   H-E-B research, identity-boundary decision, owner report, and this change
   before implementation; preserve this change's no-crawl/no-inference scope.
-- [x] 1.2 Confirm the existing `CaptureSession`, trace checkpoint, generic
-  browser assistance, H-E-B session probe, and detail-gap interfaces cover
-  the design. Add a runtime interface only if a narrow response-capture
-  metadata seam is demonstrably missing; do not add protocol/core semantics.
-  (Added `connectors/heb/order-item-discovery.ts` as the narrow, connector-
-  local seam the design anticipated — no runtime/protocol change. This task
-  built and unit-tested the standalone module only; it was NOT wired into
-  the real order-detail path at this point — see 1.6.)
-- [x] 1.3 Implement a dedicated, testable, opt-in GraphQL response-discovery
-  mode that is distinct from `PDPP_CAPTURE_FIXTURES=1` (which additionally
-  enables DOM/screenshot/record/trace capture) and restricted to exactly one
-  owner-selected order-detail navigation: attach the observer immediately
-  before that navigation, detach it in a `finally` block once the navigation
-  resolves/fails/times out, filter to the exact H-E-B GraphQL origin/path and
-  POST method, correlate the selected response to the navigation in memory
-  only, never record request headers, cookies, credentials, or request body,
-  and bound both candidate-response count and persisted body size. (As of
-  this task, `discoverOrderItemNetworkResponse`/`runOrderItemNetworkDiscovery`
-  existed and were fully unit-tested via a fake `DiscoveryPage`/`DiscoverySink`
-  harness, but no production H-E-B run imported or called this module —
-  `PDPP_HEB_DISCOVER_ORDER_ITEM_NETWORK=1` had no effect on a real run. See
-  1.6 for the fix.)
-- [x] 1.4 Implement ambiguous-candidate handling: if more than one filtered
-  candidate response is observed for the one selected navigation and the
-  allowlisted metadata cannot disambiguate which corresponds to it, discovery
-  fails closed — nothing is persisted and no parser branch is selected.
-- [x] 1.5 Add deterministic capture tests for: restricted-mode opt-in/off
-  behavior (including that `PDPP_CAPTURE_FIXTURES=1` alone does not enable
-  it), endpoint/method filtering, observer attach-before/detach-after the one
-  navigation (including detach on navigation failure), safe allowlisted
-  metadata only (no headers/cookies/body persisted), candidate-count/body-size
-  bounds, ambiguous-candidate fail-closed with no branch selected, best-effort
-  capture failure not affecting collection, and raw/scrubbed fixture
-  boundaries.
-- [x] 1.6 Wire the module built in 1.2/1.3 into the real H-E-B order-detail
-  path: at the single shared choke point every detail fetch passes through
-  (`resolveOrderDetail`/`fetchOrderDetail`, used by both old-gap recovery and
-  forward scanning), attach the discovery observer immediately before the
-  order-detail navigation and detach in a `finally` block, only when
-  `isOrderItemDiscoveryEnabled()` is true and the run has not already spent
-  its one-shot budget. Added `RunFlags.orderItemDiscoveryUsed`, set
-  unconditionally before the navigation regardless of discovery's outcome, so
-  at most one order-detail navigation is ever observed per run across
-  recovery and forward scan. Discovery uses the existing `CaptureSession`
-  (`deps.capture`) as its sink — no new capture subsystem. Fixed a
-  navigation-error-masking bug found while wiring: discovery's own
-  `navigate()` wrapper swallows a thrown navigation error into a diagnostic
-  `{kind:"error"}` discovery result instead of rethrowing it, which would
-  have silently turned a real navigation failure into a false "hydrated"
-  detail outcome once discovery was live; the real error is now captured out
-  of band and rethrown after discovery settles, so `fetchOrderDetail`'s
-  existing failure classification is unaffected by discovery being active.
-  Added `connectors/heb/order-item-discovery-wiring.test.ts` proving:
-  flag-off zero observer use across any number of detail attempts,
-  flag-on exactly one observed navigation shared across recovery and forward
-  scan (whichever runs first spends the budget), `PDPP_CAPTURE_FIXTURES=1`
-  alone still does not enable it, and a discovery failure (thrown navigation,
-  throwing sink) never changes the real detail-fetch outcome or
-  classification.
+
+DEFERRED: the dedicated, opt-in H-E-B order-item network-discovery mode
+(`PDPP_HEB_DISCOVER_ORDER_ITEM_NETWORK`) originally planned under this
+section — and the downstream GTIN branch-selection work in section 3, which
+depends on it — has been removed from this change's active scope. The
+standalone module (`connectors/heb/order-item-discovery.ts`), its wiring into
+`resolveOrderDetail`/`fetchOrderDetail`, and its dedicated tests were built,
+then wired, then deleted without ever running against a live account; no
+production H-E-B run ever exercised the flag. The idea is preserved via git/
+PR history (see the now-reverted wiring commit) rather than as dead code
+gated by an unused flag. Ordinary H-E-B order/order-item collection
+(sections 2, 4, 5 below) is unaffected and does not depend on this mode.
 
 ## 2. Structured orders with compatible fallback
 
@@ -109,52 +62,11 @@
 
 ## 3. Item-source and product-identity evidence gate
 
-RESIDUAL (live-only, not attempted this pass): 3.1-3.5 require an owner-
-attended authenticated browser session and a live restricted-discovery run
-against the real order-detail GraphQL POST — no such session was available
-in this deterministic implementation pass. The discovery MODE itself (task
-1.3) is fully implemented and tested; only the live capture that would
-select Branch A or B remains outstanding. `docs/research/
-product-identity-enrichment-boundary-2026-07-15.md` (pre-existing) already
-recommends the Branch-B-shaped default (`product_id` only, no `gtin`) as the
-interim contract, consistent with the `04-order-detail.html` `__NEXT_DATA__`
-capture showing zero GTIN/UPC/EAN evidence — but that capture is the
-order-list-shaped `__NEXT_DATA__`, not the authenticated GraphQL response
-this section requires, so it does not satisfy 3.2's evidence requirement on
-its own. No `gtin` field was added to schema/manifest/types in this pass.
-
-- [ ] 3.1 Owner-only prerequisite: ensure the separately owned browser-
-  capacity lane has made an authenticated browser available. Do not change
-  allocation/capacity code in this change.
-- [ ] 3.2 With the dedicated restricted discovery mode opted in (task 1.3),
-  perform one owner-attended order-detail discovery run scoped to that one
-  navigation; retain raw evidence only in the gitignored capture sink, scrub
-  a minimal synthetic response fixture, and record the operation name/
-  response shape and, deterministically, whether a named field directly
-  associated with a purchase line has GTIN/UPC/EAN semantics.
-- [ ] 3.3 Branch A — named GTIN/UPC/EAN field exists: implement its
-  fixture-backed structured item parser; add nullable scalar
-  `gtin: string | null` to schema/manifest/types/emitted records, normalized
-  per the evidenced field's actual code system and digit length (not a
-  blanket 8/12/13/14-digit-equals-UPC assumption), with GS1 check-digit
-  validation and a single connector/manifest-level `heb_order_items_graphql`
-  provenance statement (no per-record provenance tag). Preserve `product_id`
-  and line-item keys unchanged.
-- [ ] 3.4 Branch B — no named GTIN/UPC/EAN field exists: do NOT add `gtin` to
-  schema, manifest, types, or emitted records at all (not a per-record null —
-  the field is absent from the contract). Retain `product_id` as the nullable
-  provider-scoped product handle and update H-E-B manifest/connector
-  documentation with the explicit no-global-ID/no-catalog-crawl limit. If the
-  response also lacks stable item data, document the evidence-backed
-  stable-DOM conclusion rather than guessing a GraphQL client. 3.3 and 3.4 are
-  mutually exclusive — the evidenced contract selects exactly one at
-  implementation time; no code path implements both.
-- [ ] 3.5 Add the selected branch's fixture tests: for Branch A, valid/
-  invalid/absent/per-line-conflicting GTIN values (each normalizing to `null`
-  with diagnostics except the valid case); for Branch B, a test asserting
-  `gtin` is absent from the schema/manifest/emitted-record shape entirely and
-  `product_id` is preserved. No test or code may infer a GTIN, crawl a
-  product page, or call an external matcher.
+DEFERRED: this section (owner-attended live discovery run, GTIN Branch A/B
+selection, and their fixture tests) depended entirely on the order-item
+network-discovery mode removed from section 1, and is deferred along with
+it — see section 1's note. `product_id` remains the only item identifier the
+connector emits; no `gtin` field exists in schema/manifest/types.
 
 ## 4. Coverage and bounded recovery
 
@@ -230,17 +142,16 @@ its own. No `gtin` field was added to schema/manifest/types in this pass.
   honest about what it live-proves versus what deterministic tests already
   prove: (a) live-attended — walk all source-advertised order-list pages
   including honest `maxPage` completion, verify the structured orders lane,
-  verify the restricted order-item discovery result (named-field branch
-  decision), verify one owner-started bounded repair only where it occurs
-  naturally during the walk (never deliberately induce a challenge to trigger
-  it), and run `pnpm stream-health:audit` against the live instance; (b)
+  verify one owner-started bounded repair only where it occurs naturally
+  during the walk (never deliberately induce a challenge to trigger it), and
+  run `pnpm stream-health:audit` against the live instance; (b)
   deterministic-only — empty-page-before-`maxPage` fail-closed, missing/
-  contradictory pagination metadata, discovery-ambiguity fail-closed,
-  unattended-run zero-interaction latch, and owner-started-run repair-failure
-  latch are proven by the tests in sections 1-4, not by live reproduction. Do
-  not call the connector ideal unless all six stop-condition items in
-  `design.md` are evidenced, each attributed to (a) or (b) per stop-condition
-  item 6.
+  contradictory pagination metadata, unattended-run zero-interaction latch,
+  and owner-started-run repair-failure latch are proven by the tests in
+  sections 1-4, not by live reproduction. Do not call the connector ideal
+  unless all applicable stop-condition items in `design.md` are evidenced,
+  each attributed to (a) or (b); the order-item network-discovery/GTIN stop-
+  condition item no longer applies — see section 1 and 3's deferral notes.
 - [x] 5.5 Before closeout, grep all touched files for stale `pageNum > 1`,
   old terminal-inference comments, product-ID-as-GTIN claims, and obsolete
   latch-only (non-trigger-gated) recovery wording; record residuals honestly.

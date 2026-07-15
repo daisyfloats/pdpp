@@ -65,98 +65,30 @@ This is deliberately a data-shaped parser, not a generic Next.js extraction
 framework. The source path is one connector concern; a shared abstraction
 would expose a shallow interface over a single provider's nesting choices.
 
-### 2. Discover the authenticated item contract through a dedicated, restricted capture mode
+### 2. (Historical, deferred) Discover the authenticated item contract through a dedicated, restricted capture mode
 
-`PDPP_CAPTURE_FIXTURES=1` is not response-only: it enables generic DOM,
-screenshot, record, and Playwright trace capture for the whole run, and a
-Playwright trace can include unrelated network material beyond the one
-order-detail response this task needs. Reusing it directly for order-item
-discovery would over-capture. Instead, H-E-B adds a dedicated, narrower
-discovery mode — its own opt-in flag/config, layered on top of the existing
-`CaptureSession`/gitignored raw-sink/scrubber lifecycle rather than replacing
-it — that is restricted to exactly one owner-selected order-detail
-navigation:
+**Status: DEFERRED, not active design.** This decision record exists only as
+a historical trace of an idea that was implemented and then removed; it does
+not describe current or planned behavior and carries no acceptance
+obligation.
 
-- the response observer attaches immediately before that one selected
-  order-detail navigation and detaches in a `finally` block once the
-  navigation resolves, fails, or times out — it is never left attached for
-  the rest of the run;
-- it filters candidates to the exact H-E-B GraphQL origin and path and the
-  `POST` method; it does not observe other requests on the page;
-- it correlates the selected operation/request to the one active navigation
-  in memory only (for example by response timing relative to the navigation
-  and, if recoverable, operation name) — it does not persist request
-  headers, cookies, or request body at any point;
-- it bounds both the number of candidate responses considered and the
-  persisted response body size, so a runaway or unexpected page cannot turn
-  discovery into an unbounded capture;
-- it persists only an allowlisted metadata set (status, path, operation name
-  when recoverable, timestamp) plus the one selected response body to the
-  existing gitignored owner-only raw capture sink;
-- if more than one candidate response matches the filter and the allowlisted
-  metadata cannot disambiguate which one corresponds to the selected
-  navigation, discovery fails closed: it persists nothing and selects no
-  parser branch;
-- capture failure is diagnostic-only and must never fail, delay, or alter
-  collection;
-- generic `PDPP_CAPTURE_FIXTURES=1` capture (DOM/screenshot/record/trace)
-  remains available for other diagnostic purposes but is not, by itself,
-  sufficient or required to enable this discovery mode.
-
-Once a response is captured, a minimal, synthetic commit fixture is scrubbed
-from it before tests use it. The raw capture remains gitignored and must be
-reviewed for owner data before any fixture is committed.
-
-The retained, out-of-repo live capture
-`/home/tnunamak/.tmp/pdpp-heb-connector-0714/heb-live-html/05-07-orders-list.html`
-is the source of truth for the orders `__NEXT_DATA__` shape this design relies
-on (`props.pageProps.orders[]`, and `props.pageProps.pages`/`page` for §3
-pagination). It is unscrubbed and contains real `orderId`, store name/lat-long,
-address nickname, and price, so it must never be committed as-is. It SHALL be
-scrubbed via the fixture-scrubber into a committed synthetic fixture at
-`connectors/heb/__fixtures__/orders-list-nextdata.html` (or `.json`), covering
-the fields enumerated in the Decision 1 table, and task 2.4's
-semantic-equivalence tests SHALL be written against that committed fixture —
-not against the out-of-repo capture. No PII (real order IDs, store
-lat/long, address nicknames, prices) may appear in the committed fixture.
-
-This is network *discovery*, not a direct GraphQL client. The connector does
-not replay a captured operation or call a guessed endpoint until the
-owner-approved evidence supplies its exact contract and a later task proves
-the behavior against a fixture.
-
-The live result determines one of two explicit, mutually exclusive branches,
-decided deterministically by whether the evidenced response contains a named
-field directly associated with a purchase line whose documented semantics are
-GTIN, UPC, or EAN. The branch is a fact about the captured contract, not a
-per-record runtime choice:
-
-- **Named GTIN/UPC/EAN field exists:** Parse it only from that named direct
-  line-item field. Normalize it according to that field's evidenced code
-  system and digit length (do not assume every 8/12/13/14-digit "UPC"-labeled
-  value is the same representation; convert only using the conversion the
-  evidenced code system actually supports, e.g. UPC-A to GTIN-14 zero-padding
-  is valid, but an 8-digit EAN is not silently reinterpreted as a truncated
-  UPC-A). Validate the normalized value's GS1 check digit. Add nullable
-  scalar `gtin: string | null` to `order_items` with its single source
-  provenance documented once at the connector/manifest contract level as
-  `heb_order_items_graphql` — no additional per-record provenance tag. An
-  absent, invalid, ambiguous, or per-line-conflicting value normalizes to
-  `null` with diagnostics; the order-scoped item key and `product_id` remain
-  untouched.
-- **No named GTIN/UPC/EAN field exists:** `gtin` is not added to the schema,
-  manifest, types, or emitted records at all — this is not a per-record null,
-  it is the absence of the field from the contract. Preserve nullable
-  `product_id` exactly as the H-E-B provider/catalog identifier observed on
-  the purchase line. Update manifest and connector prose to state plainly
-  that no global product identity is available from the collected order
-  surface and is excluded without a catalog crawl. The item source is either
-  the evidenced structured response or, if no stable structured item data
-  exists, the live-proven stable DOM parser with its limitation explicitly
-  recorded.
-
-There is no third path: numeric provider IDs are not inferred to be GTINs,
-and a checksum is never treated as evidence of ownership by the line item.
+- **Date deferred:** 2026-07-15.
+- **Purpose (historical):** determine, via a one-shot restricted network
+  observer scoped to a single owner-selected order-detail navigation,
+  whether H-E-B's authenticated order-item GraphQL response carries a named
+  GTIN/UPC/EAN field — and, if so, add a nullable `gtin` field sourced from
+  it.
+- **Not live-exercised:** the discovery mode was built and unit-tested but
+  never wired to run against a real account; no live capture was ever taken,
+  so the GTIN branch decision (named field exists vs. does not) was never
+  made either way.
+- **Provenance:** built in `ae8942b1d`, wired into the real order-detail path
+  in `465b74dd4`, then removed in full (module, wiring, and tests) by the
+  commit that deferred this work — see `tasks.md` sections 1 and 3 for the
+  removal record.
+- **Current state:** the connector has no order-item network-discovery code,
+  no response observer, and no `gtin` field anywhere in schema, manifest,
+  types, or emitted records. `product_id` remains the sole item identifier.
 
 ### 3. Make maxPage completion the proof of pagination honesty
 
@@ -267,21 +199,18 @@ All changes are additive or fall back to current behavior:
 | Existing order and item fields | Keep names, types, null behavior, primary keys, relationships, cursor, and records unchanged. |
 | Added order fields | Nullable and additive; older stored rows/readers remain valid. |
 | `product_id` | Never rename, reinterpret, normalize, or replace in this change. |
-| Potential `gtin` | Added only if the evidenced response has a named GTIN/UPC/EAN field; nullable additive scalar with single connector-level provenance; never participates in the primary key. |
 | Collection runtime | Retain existing RECORD/STATE/SKIP_RESULT/DETAIL_GAP/DETAIL_COVERAGE and generic assistance contracts. |
 | Capture | Off by default; diagnostics cannot change run success or provider requests. |
 
 Fixture/unit tests must prove parser precedence and fallback, malformed
 structured data, semantic-equivalence of each mapped order field against its
-existing DOM-derived value, direct-GTIN validation/nulling (if the named-field
-branch is selected) or field absence (if not selected), `maxPage` completion
-proof, empty-page-before-`maxPage` fail-closed, missing/contradictory
-pagination-metadata fail-closed, discovery-ambiguity fail-closed,
-unattended-run zero-interaction latch, owner-started-run one-repair success,
-owner-started-run one-repair failure/latch, coverage accounting, manifest
-schema/affordance honesty, and legacy record validation. A real owner account
-then supplies the final acceptance evidence. Browser capacity is verified by
-its owning lane, not this change.
+existing DOM-derived value, `maxPage` completion proof, empty-page-before-
+`maxPage` fail-closed, missing/contradictory pagination-metadata fail-
+closed, unattended-run zero-interaction latch, owner-started-run one-repair
+success, owner-started-run one-repair failure/latch, coverage accounting,
+manifest schema/affordance honesty, and legacy record validation. A real
+owner account then supplies the final acceptance evidence. Browser capacity
+is verified by its owning lane, not this change.
 
 ## Rejected Alternatives
 
@@ -321,8 +250,15 @@ its owning lane, not this change.
 
 ## Ideal Stop Condition
 
+DEFERRED (2026-07-15): the former item 2 (product-identity/GTIN, which
+depended on Decision 2's discovery mode) has been removed from this list, not
+merely marked inapplicable — that mode was removed from the connector
+entirely; see Decision 2 above and `tasks.md` sections 1 and 3. The list
+below is renumbered and is now the complete, current stop condition; it
+carries no residual product-identity/GTIN obligation.
+
 G1 alone is insufficient. The connector may be called **ideal only when all
-six** of the following hold; this list is the exact stop condition for this
+five** of the following hold; this list is the exact stop condition for this
 change:
 
 1. **Structured source of truth for BOTH streams.** Orders read from
@@ -331,21 +267,7 @@ change:
    that DOM scraping is the only available item source and is stable. No
    stream depends on brittle free-text regex where a structured contract
    exists in the same fetch.
-2. **Product-identity question resolved with evidence, either way, at
-   contract-level provenance.** A live, restricted-discovery GraphQL capture
-   has determined whether the order-items response carries a named
-   GTIN/UPC/EAN field. Then one of: (a) it does → add a nullable `gtin`
-   **attribute** with its single source provenance documented once at the
-   connector/manifest contract level as `heb_order_items_graphql` (§3),
-   keyed separately from the order-scoped line-item pk — no additional
-   unspecified per-record provenance tag; or (b) it does not → `gtin` is not
-   added to the contract at all, the report/manifest states plainly that no
-   global product identity is available without an out-of-scope catalog
-   crawl, and `product_id` (provider-native) is documented as the sole
-   product handle. "Ideal" is compatible with (b) — an ideal connector is
-   honest about a real source limit; it is not compatible with the question
-   being *unanswered*.
-3. **Pagination completion honesty (G4a).** `classifyEmptyListPage` no
+2. **Pagination completion honesty (G4a).** `classifyEmptyListPage` no
    longer trusts `pageNum > 1` alone; normal completion is proven by
    successfully parsing every list page from page 1 through the
    source-advertised `maxPage`, and every empty page at or before `maxPage`
@@ -356,7 +278,7 @@ change:
    empty-terminal-page fixture — the source's own advertised bound, honestly
    exhausted, is the proof. This is a coverage-honesty gate, not a nicety —
    without it the connector can under-report and look healthy.
-4. **Mid-run recovery meets the design contract for the applicable trigger
+3. **Mid-run recovery meets the design contract for the applicable trigger
    kind, or the gap is a ratified accepted-limit.** On an owner-started
    manual run, the mid-run Incapsula/session-repair path does one shared
    re-probe/retry per the design instead of latch-and-defer-all-remaining. On
@@ -367,7 +289,7 @@ change:
    is explicitly accepted and documented as a known limitation with owner
    sign-off (not left as an unflagged TODO). Ideal ≠ every capability; ideal
    = no *unacknowledged* gap.
-5. **Order-status handling is honest about what one account can prove.**
+4. **Order-status handling is honest about what one account can prove.**
    `status` keeps its current human-readable meaning; a `status_code` field
    (if the structured source evidences one) is an honest bounded or open
    string reflecting the values actually observed — not a closed enum
@@ -376,15 +298,15 @@ change:
    proves the domain is closed. `group_by[status]` does not require a closed
    enum to be trustworthy; it requires the values it groups to be honestly
    sourced, which #1 and this item establish.
-6. **Live end-to-end acceptance on a real account, with gates attributed to
+5. **Live end-to-end acceptance on a real account, with gates attributed to
    how they were proven.** The connector distinguishes which of the above are
    live-proven (require a real account: all advertised order pages honestly
-   walked, item structured-source verified, identity determination made) from
-   which are deterministic-test-proven (fail-closed branches: empty-page-
-   before-`maxPage`, missing/contradictory pagination metadata, discovery
-   ambiguity, unattended-run zero-interaction, owner-started-run repair
-   failure/latch). A live challenge or session failure is never deliberately
-   induced merely to call the connector ideal — those branches are proven by
-   deterministic tests instead. The full honesty/coverage suite plus `pnpm
-   stream-health:audit` passes against the live instance for the live-proven
-   gates — the connector's own standard for "proven."
+   walked, item structured-source verified) from which are
+   deterministic-test-proven (fail-closed branches: empty-page-before-
+   `maxPage`, missing/contradictory pagination metadata, unattended-run
+   zero-interaction, owner-started-run repair failure/latch). A live
+   challenge or session failure is never deliberately induced merely to call
+   the connector ideal — those branches are proven by deterministic tests
+   instead. The full honesty/coverage suite plus `pnpm stream-health:audit`
+   passes against the live instance for the live-proven gates — the
+   connector's own standard for "proven."

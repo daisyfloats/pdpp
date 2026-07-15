@@ -3,16 +3,17 @@
 H-E-B is correct and honest for the data it currently collects, but it is not
 yet SLVP-ideal. The order list already carries a structured Next.js source
 (`__NEXT_DATA__.props.pageProps.orders`) while the connector still derives
-order values from rendered-card text. The item lane, authenticated GraphQL
-shape, terminal-page proof, and a single bounded mid-run repair path remain
-unproven or incomplete.
+order values from rendered-card text. The terminal-page proof and a single
+bounded mid-run repair path remain unproven or incomplete.
 
 The owner report establishes that G1 alone is insufficient: making the orders
-lane structured does not resolve the item-source/identity question, terminal
-coverage honesty, session recovery, complete status evidence, or live
-acceptance. This change makes the whole connector-level ideal bar executable
-without inventing a protocol primitive or silently expanding collection into
-catalog enrichment.
+lane structured does not resolve terminal coverage honesty, session recovery,
+complete status evidence, or live acceptance. This change makes the whole
+connector-level ideal bar executable without inventing a protocol primitive
+or silently expanding collection into catalog enrichment. (The item-source/
+product-identity question this change originally also scoped in — an opt-in
+authenticated order-item network-discovery mode and a resulting GTIN field —
+has been deferred; see `tasks.md` sections 1 and 3.)
 
 ## What Changes
 
@@ -22,16 +23,6 @@ catalog enrichment.
   against existing field names/meanings is decided in `design.md` and proven
   by semantic-equivalence tests; preserve all existing field names, meanings,
   and record identities.
-- Add a dedicated, restricted, opt-in network-discovery mode — distinct from
-  the runtime's general `PDPP_CAPTURE_FIXTURES=1` capture, which additionally
-  enables DOM/screenshot/record/trace capture — scoped to exactly one
-  owner-selected order-detail navigation, for the authenticated order-item
-  GraphQL response. It filters to the exact H-E-B origin/path and POST
-  method, never persists request headers/cookies/body, bounds candidate
-  count and body size, and fails closed without selecting a parser branch if
-  correlation is ambiguous. A live owner task decides, deterministically,
-  whether a named GTIN/UPC/EAN field exists in the evidenced response; it
-  does not start a product crawl.
 - Replace the `pageNum > 1` terminal inference with `maxPage`-bounded
   completion: successful parsing through the source-advertised `maxPage` is
   normal completion, and any empty page at or before that bound, or missing
@@ -56,15 +47,9 @@ catalog enrichment.
 ## Impact
 
 - `packages/polyfill-connectors/connectors/heb/`: structured source parsing
-  with exact field-compatibility mappings, deterministic GTIN-field branch
-  and connector-level provenance, `maxPage` completion proof, manual-run-only
-  bounded mid-run repair with unattended latch-only behavior, and focused
-  tests/fixtures.
-- `packages/polyfill-connectors/src/fixture-capture.ts` only if the dedicated
-  restricted order-item discovery mode needs a narrow response-capture
-  metadata seam beyond the existing `CaptureSession`/raw-sink/scrubber
-  lifecycle; the restricted mode is a distinct opt-in from
-  `PDPP_CAPTURE_FIXTURES=1` and is off by default.
+  with exact field-compatibility mappings, `maxPage` completion proof,
+  manual-run-only bounded mid-run repair with unattended latch-only behavior,
+  and focused tests/fixtures.
 - `packages/polyfill-connectors/manifests/heb.json`: additive field
   declarations only after semantic-equivalence or named-field evidence, and
   identity-boundary wording after live evidence.
