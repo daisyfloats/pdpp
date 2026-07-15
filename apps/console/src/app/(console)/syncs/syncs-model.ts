@@ -78,6 +78,8 @@ export interface SyncRow {
 
 /** One connection's group of sync rows. */
 export interface SyncGroup {
+  /** Exact active run id from the durable schedule summary, when one exists. */
+  activeRunId: string | null;
   /** Durable connection identity (`connection_id`). */
   connectionId: string;
   /** Connector key, for the browse link. */
@@ -650,6 +652,7 @@ export function buildSyncsViewModel(input: {
       summary,
       work,
       group: {
+        activeRunId: connector.schedule?.active_run_id ?? null,
         name: connector.display_name,
         connectionId: connector.connection_id,
         connectorId: connector.connector_id,

@@ -33,6 +33,12 @@ const DERIVES_PRIMARY_ACTION = /const primaryAction = derivePrimaryRowAction\(\{
 const PRIMARY_ACTION_KEYS_RAW_HEALTH = /derivePrimaryRowAction\(\{[\s\S]{0,220}health:/;
 const SYNC_ACTION_LABEL_FROM_LAST_RUN = /const syncIdleLabel = syncActionIdleLabel\(overview\.lastRun\?\.status\)/;
 const SYNC_BUTTON_RECEIVES_IDLE_LABEL = /idleLabel=\{syncIdleLabel\}/;
+const ACTIVE_RUN_ID_FROM_SCHEDULE = /activeRunId:\s*schedule\?\.active_run_id \?\? null/;
+const ACTIVE_RUN_HREF_FROM_ID =
+  /const activeRunHref = activeRunId \? `\/syncs\/\$\{encodeURIComponent\(activeRunId\)\}` : null;/;
+const ACTIVE_RUN_LINK_NO_PREFETCH = /href=\{activeRunHref\}\s+prefetch=\{false\}/;
+const ACTIVE_SYNC_LINK = /Active sync →/;
+const ALL_SYNCS_LINK = /All syncs →/;
 const ACTIONABILITY_PROJECTION = /const actionability = projectSourceActionability\(summary\)/;
 const RENDERED_VERDICT_ACTION_FROM_PROJECTION = /connectionPrimaryAction: actionability\.primaryAction/;
 const RENDERED_VERDICT_HEADER_ACTION = /function RenderedVerdictHeaderAction/;
@@ -103,6 +109,15 @@ test("detail page labels failed owner syncs as retryable", async () => {
   const src = await readFile(PAGE_FILE, "utf8");
   assert.match(src, SYNC_ACTION_LABEL_FROM_LAST_RUN);
   assert.match(src, SYNC_BUTTON_RECEIVES_IDLE_LABEL);
+});
+
+test("detail page uses the durable schedule active-run id for exact active-sync navigation", async () => {
+  const src = await readFile(PAGE_FILE, "utf8");
+  assert.match(src, ACTIVE_RUN_ID_FROM_SCHEDULE);
+  assert.match(src, ACTIVE_RUN_HREF_FROM_ID);
+  assert.match(src, ACTIVE_RUN_LINK_NO_PREFETCH);
+  assert.match(src, ACTIVE_SYNC_LINK);
+  assert.match(src, ALL_SYNCS_LINK);
 });
 
 test("rendered verdict owner action owns the header before generic sync fallback", async () => {

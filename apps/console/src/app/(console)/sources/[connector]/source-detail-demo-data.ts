@@ -248,6 +248,7 @@ export function buildRecoveryDemoModel(): ConnectorPageModel {
   return {
     collectionFactsByStream,
     collectionOwnerActionByStream: { messages: true, sessions: true },
+    activeRunId: null,
     connectionHealth,
     connectionId,
     connectionLabelSeed: "Claude Code workstation",

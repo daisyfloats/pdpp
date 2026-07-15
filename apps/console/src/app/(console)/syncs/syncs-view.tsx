@@ -316,6 +316,7 @@ function SyncGroupLastRun({
 
 function SyncGroupBlock({ group }: { group: SyncGroup }) {
   const healthy = group.health === "ok";
+  const activeRunHref = group.activeRunId ? `/syncs/${encodeURIComponent(group.activeRunId)}` : null;
   // Reserve an accurate placeholder height for content-visibility so off-screen
   // groups do not shift the page when scrolled into view. ~52px per stream row
   // plus the group header/last-run block.
@@ -338,6 +339,11 @@ function SyncGroupBlock({ group }: { group: SyncGroup }) {
           lastRunAt={group.lastRunAt}
           rhythm={group.lastRunRhythm}
         />
+        {activeRunHref ? (
+          <Link className="rr-link rr-sync-group__active" href={activeRunHref} prefetch={false}>
+            Active sync →
+          </Link>
+        ) : null}
       </div>
       <Table cols={SYNC_COLS}>
         <TableHeaderRow>

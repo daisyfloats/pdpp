@@ -28,6 +28,13 @@ Owner-console surfaces that expose owner-triggered run controls SHALL render the
 - **AND** the owner-facing action SHALL route directly to `/syncs/<run_id>`
 - **AND** it SHALL NOT fall back to the generic `/syncs` index
 
+#### Scenario: Live schedule projection exposes the exact active sync
+
+- **WHEN** a connection summary exposes `schedule.active_run_id` for a live run
+- **THEN** the source-detail active status/action affordance SHALL link directly to `/syncs/<run_id>`
+- **AND** the Syncs overview SHALL surface the same exact link without inferring the run from last-run history
+- **AND** both surfaces SHALL preserve the full active run id exactly as provided by the schedule projection
+
 #### Scenario: Structured attention can still be secret
 
 - **WHEN** structured attention is marked secret and carries a causative run id

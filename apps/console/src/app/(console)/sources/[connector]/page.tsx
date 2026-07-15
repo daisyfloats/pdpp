@@ -112,6 +112,7 @@ function manualUploadHrefForConnection(
 }
 
 export interface ConnectorPageModel {
+  activeRunId: string | null;
   /**
    * Per-stream collection facts derived from the connection summary's
    * `collection_report`, keyed by stream name. Empty when the reference did not
@@ -349,6 +350,7 @@ async function loadConnectorPageModel(routeId: string): Promise<ConnectorPageMod
     // copy-paste command), never throws and breaks the page.
     getReferencePublicOrigin().catch(() => null),
   ]);
+  const { schedule } = diagnostics;
   const overview = toConnectorOverview(summary, streams);
   const recentRuns = connectionRecentRuns(summary);
   const totalRecords = summary.total_records;
@@ -391,6 +393,7 @@ async function loadConnectorPageModel(routeId: string): Promise<ConnectorPageMod
   return {
     collectionFactsByStream,
     collectionOwnerActionByStream,
+    activeRunId: schedule?.active_run_id ?? null,
     connectionHealth: summary.connection_health ?? null,
     connectionId,
     connectionPrimaryAction: actionability.primaryAction,
@@ -449,6 +452,18 @@ async function loadConnectorDiagnostics(
   return { schedule, scheduleError, sourceInstances, sourceInstancesError };
 }
 
+function resolveActiveRunNavigation(input: { overview: ConnectorOverview; scheduleActiveRunId: string | null }): {
+  activeRunHref: string | null;
+  running: boolean;
+} {
+  const activeRunId =
+    input.scheduleActiveRunId ?? (input.overview.isRunning ? (input.overview.lastRun?.run_id ?? null) : null);
+  return {
+    activeRunHref: activeRunId ? `/syncs/${encodeURIComponent(activeRunId)}` : null,
+    running: activeRunId !== null || input.overview.isRunning,
+  };
+}
+
 function ConnectorPageView({
   model,
   dangerMessage,
@@ -462,6 +477,7 @@ function ConnectorPageView({
   now: string;
 }) {
   const {
+    activeRunId: scheduleActiveRunId,
     collectionFactsByStream,
     collectionOwnerActionByStream,
     connectionHealth,
@@ -486,7 +502,10 @@ function ConnectorPageView({
     sourceInstancesError,
     streams,
   } = model;
-  const running = overview.isRunning;
+  const { activeRunHref, running } = resolveActiveRunNavigation({
+    overview,
+    scheduleActiveRunId,
+  });
   const revoked = isRevokedConnection(overview);
   // Stable rename selector: prefer the explicit instance id, fall back to the
   // connection id. Both address the same connection on the backend route.
@@ -540,6 +559,7 @@ function ConnectorPageView({
       <PageHeader
         actions={
           <ConnectorHeaderActions
+            activeRunHref={activeRunHref}
             browserSessionRepairHref={browserSessionRepairHref}
             connectionId={connectorInstanceId}
             connectionLabelSeed={connectionLabelSeed}
@@ -550,7 +570,6 @@ function ConnectorPageView({
               storedCredentialUpdateHref !== null && !sessionBound && primaryActionSurface !== "stored_credential"
             }
             manualUploadHref={manualUploadHref}
-            overview={overview}
             primaryAction={primaryAction}
             renameSelector={renameSelector}
             renderedAction={connectionPrimaryAction}
@@ -656,6 +675,7 @@ function ConnectorPageView({
 }
 
 function ConnectorHeaderActions({
+  activeRunHref,
   browserSessionRepairHref,
   connectionId,
   connectionLabelSeed,
@@ -664,7 +684,6 @@ function ConnectorHeaderActions({
   displayName,
   hasStaticSecretCredentialUpdate,
   manualUploadHref,
-  overview,
   primaryAction,
   renameSelector,
   renderedAction,
@@ -673,6 +692,7 @@ function ConnectorHeaderActions({
   storedCredentialUpdateHref,
   syncIdleLabel,
 }: {
+  activeRunHref: string | null;
   browserSessionRepairHref: string | null;
   connectionId: string | null;
   connectionLabelSeed: string;
@@ -681,7 +701,6 @@ function ConnectorHeaderActions({
   displayName: string;
   hasStaticSecretCredentialUpdate: boolean;
   manualUploadHref: string | null;
-  overview: ConnectorOverview;
   primaryAction: PrimaryRowAction;
   renameSelector: string;
   renderedAction: RefRequiredAction | null;
@@ -692,16 +711,13 @@ function ConnectorHeaderActions({
 }) {
   return (
     <>
-      {running && overview.lastRun ? (
-        <Link
-          className={buttonVariants({ variant: "ghost", size: "sm" })}
-          href={`/syncs/${encodeURIComponent(overview.lastRun.run_id)}`}
-        >
-          Active run →
+      {activeRunHref ? (
+        <Link className={buttonVariants({ variant: "ghost", size: "sm" })} href={activeRunHref} prefetch={false}>
+          Active sync →
         </Link>
       ) : null}
       <Link className={buttonVariants({ variant: "ghost", size: "sm" })} href="/syncs">
-        All runs →
+        All syncs →
       </Link>
       {/* Update credential: visible on static-secret connections so the owner can
           rotate credentials without breaking the connection. Browser-session

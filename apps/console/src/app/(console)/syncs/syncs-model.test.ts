@@ -305,6 +305,44 @@ test("connector-wide runs are not attributed to every same-type connection", () 
   );
 });
 
+test("schedule.active_run_id threads the exact active sync target without rewriting terminal history", () => {
+  const model = buildSyncsViewModel({
+    connectors: [
+      connector({
+        connection_id: "cin_heb_a",
+        connector_id: "heb",
+        display_name: "HEB — Central",
+        last_run: connectorRun({ event_count: 12, run_id: "run_1784089918637", status: "succeeded" }),
+        schedule: schedule({ active_run_id: "run_1784089918638" }),
+        streams: ["orders"],
+      }),
+      connector({
+        connection_id: "cin_heb_b",
+        connector_id: "heb",
+        display_name: "HEB — North",
+        schedule: schedule({ active_run_id: null }),
+        streams: ["orders"],
+      }),
+    ],
+    runs: [
+      run({
+        connection_id: "cin_heb_a",
+        event_count: 12,
+        first_at: "2026-06-13T04:00:00Z",
+        last_at: "2026-06-13T04:00:06Z",
+        run_id: "run_1784089918637",
+        status: "succeeded",
+      }),
+    ],
+  });
+
+  const byConnection = new Map(model.groups.map((group) => [group.connectionId, group]));
+  assert.equal(byConnection.get("cin_heb_a")?.activeRunId, "run_1784089918638");
+  assert.equal(byConnection.get("cin_heb_a")?.lastRunDelta, "+12 records");
+  assert.equal(byConnection.get("cin_heb_b")?.activeRunId, null);
+  assert.equal(byConnection.get("cin_heb_b")?.lastRunDelta, null);
+});
+
 test("browser surface profile keys attribute a run only to the matching connection", () => {
   const model = buildSyncsViewModel({
     connectors: [

@@ -19,6 +19,8 @@ const CONNECTOR_PREFETCH_FALSE_RE = /href=\{dashboardRoutes\.connector\(card\.co
 const RUNS_FILTER_PREFETCH_FALSE_RE =
   /href=\{`\$\{dashboardRoutes\.section\.runs\}\?connector_id=\$\{encodeURIComponent\(card\.connectorId\)\}`\}\s+prefetch=\{false\}/;
 const BROWSE_PREFETCH_FALSE_RE = /href=\{row\.browseHref\}\s+prefetch=\{false\}/;
+const ACTIVE_SYNC_LINK_RE = /Active sync →/;
+const ACTIVE_SYNC_PREFETCH_FALSE_RE = /href=\{activeRunHref\}\s+prefetch=\{false\}/;
 const USE_CLIENT_RE = /^["']use client["'];?/m;
 const NATIVE_DISCLOSURE_RE = /<details className="rr-sync-row-shell">/;
 const USE_STATE_RE = /useState\(/;
@@ -59,6 +61,8 @@ test("syncs dense dynamic links opt out of automatic route prefetch", async () =
     "failure-card run filter links must not prefetch dynamic runs routes"
   );
   assert.match(src, BROWSE_PREFETCH_FALSE_RE, "stream browse links must not prefetch dynamic explore routes");
+  assert.match(src, ACTIVE_SYNC_LINK_RE, "active sync affordance must use exact sync wording");
+  assert.match(src, ACTIVE_SYNC_PREFETCH_FALSE_RE, "active sync link must not prefetch dynamic run routes");
 });
 
 test("syncs view stays server-rendered by default", async () => {

@@ -104,6 +104,7 @@ export const DEMO_SYNCS_MODEL: SyncsViewModel = {
     {
       name: "Northstar HR",
       connectionId: "cin_nh_e3391c",
+      activeRunId: null,
       connectorId: "northstar_hr",
       health: "ok",
       lastRunDelta: "+2 records",
@@ -135,6 +136,7 @@ export const DEMO_SYNCS_MODEL: SyncsViewModel = {
     {
       name: "ChatGPT — personal",
       connectionId: "cin_cg_91a0fe",
+      activeRunId: null,
       connectorId: "chatgpt",
       health: "failing",
       lastRunDelta: "+34 records",
@@ -157,6 +159,7 @@ export const DEMO_SYNCS_MODEL: SyncsViewModel = {
     {
       name: "First Meridian — checking",
       connectionId: "cin_fm_206b11",
+      activeRunId: null,
       connectorId: "first_meridian",
       health: "failing",
       lastRunDelta: "sync failed",
@@ -184,6 +187,7 @@ export const DEMO_SYNCS_MODEL: SyncsViewModel = {
     {
       name: "Gmail — personal",
       connectionId: "cin_gm_410c2b",
+      activeRunId: null,
       connectorId: "gmail",
       health: "ok",
       lastRunDelta: "+38 records",
