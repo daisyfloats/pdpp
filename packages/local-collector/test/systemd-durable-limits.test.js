@@ -39,15 +39,20 @@ async function loadSystemdServiceBlock() {
 
 /** Parse `Key=Value` lines from the `[Service]` section into a map. */
 function parseServiceDirectives(serviceBlock) {
+  return parseSectionDirectives(serviceBlock, '[Service]');
+}
+
+/** Parse `Key=Value` lines from a named INI section into a map. */
+function parseSectionDirectives(block, sectionName) {
   const directives = new Map();
-  let inService = false;
-  for (const rawLine of serviceBlock.split('\n')) {
+  let inSection = false;
+  for (const rawLine of block.split('\n')) {
     const line = rawLine.trim();
     if (line.startsWith('[') && line.endsWith(']')) {
-      inService = line === '[Service]';
+      inSection = line === sectionName;
       continue;
     }
-    if (!inService || !line || line.startsWith('#')) {
+    if (!inSection || !line || line.startsWith('#')) {
       continue;
     }
     const eq = line.indexOf('=');
@@ -57,6 +62,23 @@ function parseServiceDirectives(serviceBlock) {
     directives.set(line.slice(0, eq).trim(), line.slice(eq + 1).trim());
   }
   return directives;
+}
+
+/**
+ * Extract the first fenced ```ini block in the doc that declares a `[Timer]`
+ * section — the documented timer example operators copy alongside the
+ * `[Service]` unit above.
+ */
+async function loadSystemdTimerBlock() {
+  const doc = await readFile(DOC_URL, 'utf8');
+  const iniBlocks = [...doc.matchAll(/```ini\n([\s\S]*?)```/g)].map((m) => m[1]);
+  const timerBlock = iniBlocks.find((block) => block.includes('[Timer]'));
+  if (!timerBlock) {
+    throw new Error(
+      'docs/reference/local-collector.md no longer contains an ```ini``` block with a [Timer] section'
+    );
+  }
+  return timerBlock;
 }
 
 test('documented systemd [Service] sets a hard memory cap', async () => {
@@ -156,5 +178,59 @@ test('documented systemd [Service] pins the durable outbox off tmpfs', async () 
   assert.ok(
     !queueEnv[1].includes('/tmp/'),
     `PDPP_COLLECTOR_QUEUE must not live under /tmp (tmpfs on many Linux hosts): ${queueEnv[1]}`
+  );
+});
+
+// Timer durability — OnBootSec=/OnUnitActiveSec= are defined relative to
+// in-memory reference points (boot; the timer's own last activation) that a
+// `--user` systemd manager restart does not preserve. Per systemd.timer(5), a
+// boot/startup-relative timer already in the past when the timer unit
+// activates elapses once immediately and then has no further trigger from
+// that directive — so after a manager restart (session cycling, `systemctl
+// --user restart`, a package upgrade) while the machine stays booted, both
+// timers can go permanently dead (`active` with no `NextElapse`) until the
+// next machine reboot. OnStartupSec= is relative to when the service manager
+// itself was last started, so a manager restart IS its reference point and it
+// reliably reschedules. OnUnitInactiveSec= then carries recurrence from the
+// oneshot service's own completion, which is not subject to the same stale
+// in-memory bookkeeping. This test fails if the documented `[Timer]` example
+// ever regresses back to the manager-restart-fragile OnBootSec=/
+// OnUnitActiveSec= pair.
+//
+// See docs/reference/local-collector.md §systemd, "Why OnBootSec=+
+// OnUnitActiveSec= goes dead after a manager restart".
+
+test('documented systemd [Timer] survives a user-manager restart (OnStartupSec + OnUnitInactiveSec, not OnBootSec/OnUnitActiveSec)', async () => {
+  const timerBlock = await loadSystemdTimerBlock();
+  const directives = parseSectionDirectives(timerBlock, '[Timer]');
+
+  assert.ok(
+    directives.has('OnStartupSec'),
+    'documented [Timer] must use OnStartupSec (manager-start-relative bootstrap) so a user-manager restart reschedules the initial run'
+  );
+  assert.ok(
+    directives.has('OnUnitInactiveSec'),
+    'documented [Timer] must use OnUnitInactiveSec (service-completion-relative recurrence) so recurring runs are not tied to stale in-memory activation bookkeeping'
+  );
+  assert.equal(
+    directives.has('OnBootSec'),
+    false,
+    'OnBootSec is boot-relative and goes stale-in-the-past after a user-manager restart that does not reboot the machine — do not reintroduce it'
+  );
+  assert.equal(
+    directives.has('OnUnitActiveSec'),
+    false,
+    'OnUnitActiveSec depends on in-memory last-activation bookkeeping a restarted manager does not have — do not reintroduce it'
+  );
+
+  // Persistent= is deliberately absent: per systemd.timer(5) it "only has an
+  // effect on timers configured with OnCalendar=", and this timer is purely
+  // monotonic (OnStartupSec=/OnUnitInactiveSec=, no OnCalendar=). Asserting a
+  // value here would either lock in an inert directive or, worse, imply it
+  // provides powered-off catch-up for this timer, which it does not.
+  assert.equal(
+    directives.has('OnCalendar'),
+    false,
+    'this timer is documented as purely monotonic — if OnCalendar= is ever added, Persistent=true becomes meaningful and should be reconsidered together with it'
   );
 });
