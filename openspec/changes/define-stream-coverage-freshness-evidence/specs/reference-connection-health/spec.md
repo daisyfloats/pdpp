@@ -270,17 +270,28 @@ count.
 ### Requirement: A reproducible machine audit SHALL distinguish settled failures from active or unreliable evidence
 
 The reference implementation SHALL provide a reproducible machine audit that
-inspects every non-revoked connection together with its per-stream collection
-report. On a settled connection, the audit SHALL fail when any required stream
-rests at unknown/unmeasured coverage or carries an accepted-absence condition.
-When active bounded work is currently expected to resolve the missing evidence,
-the audit SHALL be explicitly inconclusive rather than passing. When declared
-stream counts are unavailable because retained-size evidence is dirty,
-unavailable, or otherwise unreliable, the audit SHALL be inconclusive rather
-than fabricating zero; when the retained-size projection is clean, an absent
-declared stream count SHALL fail. The audit SHALL run against seeded fixtures
-in developer gates and SHALL support running against a live owner instance.
-Generated connector inventory SHALL record every declared stream's coverage and
+inspects every settled connection together with its per-stream collection
+report. A connection is settled when it is neither revoked nor in a
+`draft`/`setup_in_progress` lifecycle state: a draft connection has not
+completed its first enrollment/credential-capture step, so it is intentionally
+owner-discoverable (per the pending-connection-discovery contract) before it
+carries any coverage evidence, and the audit SHALL NOT judge it against the
+settled-failure bar. On a settled connection, the audit SHALL fail when any
+required stream rests at unknown/unmeasured coverage or carries an
+accepted-absence condition. When active bounded work is currently expected to
+resolve the missing evidence, the audit SHALL be explicitly inconclusive
+rather than passing. When declared stream counts are unavailable because
+retained-size evidence is dirty, unavailable, or otherwise unreliable, the
+audit SHALL be inconclusive rather than fabricating zero; when the
+retained-size projection is clean, an absent declared stream count SHALL fail.
+The audit SHALL report at most one finding per distinct (connection, stream,
+evidence class) combination — internal checks that independently detect the
+same masked or unsettled evidence for a stream SHALL collapse into a single
+reported finding, but distinct evidence classes for the same or different
+streams SHALL both surface; the audit SHALL NOT let deduplication hide a real,
+distinct failure. The audit SHALL run against seeded fixtures in developer
+gates and SHALL support running against a live owner instance. Generated
+connector inventory SHALL record every declared stream's coverage and
 freshness posture so newly added debt fails developer validation.
 
 #### Scenario: audit fails on a settled masked unmeasured stream
@@ -290,10 +301,21 @@ contains a required stream at unknown coverage with an unmeasured disposition
 **THEN** the audit SHALL exit non-zero
 **AND** the failure SHALL name the connection and the unmeasured streams.
 
+#### Scenario: audit does not judge a draft connection as a settled failure
+
+**WHEN** the machine audit reads a connection whose lifecycle status is
+`draft` (or whose projected owner state resolver is `setup_in_progress`)
+**AND** that connection has required streams resting at unknown/unmeasured
+coverage
+**THEN** the audit SHALL NOT report the connection as failing or inconclusive
+on account of that draft's stream evidence
+**AND** an otherwise-honest instance consisting only of such draft connections
+SHALL exit zero.
+
 #### Scenario: audit is inconclusive while active bounded work is expected
 
 **WHEN** the machine audit reads a connection with active bounded work evidence
-**AND** the connection is not revoked
+**AND** the connection is settled
 **THEN** the audit SHALL exit non-zero
 **AND** the result SHALL be explicitly inconclusive rather than a pass.
 
@@ -306,9 +328,25 @@ absent from the retained-count projection
 **AND** the result SHALL be explicitly inconclusive rather than fabricating
 zero.
 
+#### Scenario: a stream masked by more than one internal check reports once
+
+**WHEN** the machine audit reads a settled connection whose collection report
+contains a required stream that both rests at unknown/unmeasured coverage and
+has no retained-size record
+**THEN** the audit SHALL report exactly one failure finding for that stream
+**AND** SHALL NOT report the same connection/stream/evidence-class combination
+twice.
+
+#### Scenario: deduplication does not hide a distinct failure on another stream
+
+**WHEN** the machine audit reads a settled connection with two different
+required streams that each carry a different masked evidence class
+**THEN** the audit SHALL report a distinct failure finding for each stream
+**AND** neither finding SHALL be dropped on account of the other.
+
 #### Scenario: audit passes an honest instance
 
-**WHEN** every non-revoked connection's required streams carry resolved
+**WHEN** every settled connection's required streams carry resolved
 coverage postures
 **AND** every declared stream count is either present or cleanly synthesized
 as zero

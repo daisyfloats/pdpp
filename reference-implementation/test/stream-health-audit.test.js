@@ -6,6 +6,13 @@
  * fixtures:
  *   - required unknown/unmeasured and required+accepted-absence fail on
  *     settled connections regardless of pill label;
+ *   - a `draft`/`setup_in_progress` connection is excluded from settled
+ *     judgment entirely — it is intentionally owner-discoverable before it
+ *     has any coverage evidence (fix-pending-connection-discovery);
+ *   - a masked stream is reported once per (stream, evidence class) even
+ *     when more than one check inside the audit independently detects it,
+ *     while genuinely distinct evidence classes for the same or different
+ *     streams still both surface;
  *   - active bounded work is reported as inconclusive, but it does not
  *     suppress masked failures;
  *   - declared-stream count absence fails only when the retained-size
@@ -284,6 +291,128 @@ test("settled mode: required collection_report entries outside declared streams 
     { stream: "legacy_stream", class: "runtime_evidence_missing" },
   ]);
   assert.deepEqual(result.inconclusive, []);
+});
+
+test("draft connection: status draft is excluded from settled judgment even with an unmeasured required stream", () => {
+  const result = auditStreamHealth([
+    settledConnection({
+      connection_id: "conn_draft",
+      status: "draft",
+      rendered_verdict: healthyVerdict("Setup in progress", "grey"),
+      owner_state: { resolver: "setup_in_progress" },
+      streams: ["orders"],
+      stream_records: [],
+      collection_report: [],
+    }),
+  ]);
+
+  assert.equal(result.status, "pass");
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.failures, []);
+  assert.deepEqual(result.inconclusive, []);
+});
+
+test("draft connection: owner_state.resolver setup_in_progress alone is excluded even if status is stale/absent", () => {
+  const result = auditStreamHealth([
+    settledConnection({
+      connection_id: "conn_draft_stale_status",
+      status: "active",
+      owner_state: { resolver: "setup_in_progress" },
+      streams: ["orders"],
+      stream_records: [],
+      collection_report: [],
+    }),
+  ]);
+
+  assert.equal(result.status, "pass");
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.failures, []);
+});
+
+test("draft connection: active (non-draft) HEB-shaped connection with real missing evidence still fails", () => {
+  const result = auditStreamHealth([
+    settledConnection({
+      connection_id: "conn_heb_active",
+      connector_id: "heb",
+      status: "active",
+      owner_state: { resolver: "healthy" },
+      streams: ["orders"],
+      stream_records: [],
+      collection_report: [
+        coverageEntry({
+          stream: "orders",
+          coverage_condition: "unknown",
+          forward_disposition: "unmeasured",
+          checkpoint: "unknown",
+          considered: "unknown",
+          covered: "unknown",
+        }),
+      ],
+    }),
+  ]);
+
+  assert.equal(result.status, "fail");
+  assert.equal(result.failures.length, 1);
+  assert.deepEqual(result.failures[0].streams, [{ stream: "orders", class: "runtime_evidence_missing" }]);
+});
+
+test("duplicate collapse: a stream that is both coverage-unmeasured and retained-record-absent reports once, not twice", () => {
+  const result = auditStreamHealth([
+    settledConnection({
+      streams: ["orders"],
+      stream_records: [],
+      collection_report: [
+        coverageEntry({
+          stream: "orders",
+          coverage_condition: "unknown",
+          forward_disposition: "unmeasured",
+          checkpoint: "unknown",
+          considered: "unknown",
+          covered: "unknown",
+        }),
+      ],
+    }),
+  ]);
+
+  assert.equal(result.status, "fail");
+  assert.equal(result.failures.length, 1);
+  assert.deepEqual(result.failures[0].streams, [{ stream: "orders", class: "runtime_evidence_missing" }]);
+});
+
+test("duplicate collapse does not mask distinct real failures across streams", () => {
+  const result = auditStreamHealth([
+    settledConnection({
+      streams: ["messages", "attachments", "receipts"],
+      stream_records: [retainedStream("messages", 4), retainedStream("attachments", 0), retainedStream("receipts", 0)],
+      collection_report: [
+        coverageEntry(),
+        coverageEntry({
+          stream: "attachments",
+          coverage_strategy: null,
+          coverage_condition: "unknown",
+          forward_disposition: "unmeasured",
+          checkpoint: "unknown",
+          considered: "unknown",
+          covered: "unknown",
+        }),
+        coverageEntry({
+          stream: "receipts",
+          coverage_condition: "deferred",
+          forward_disposition: "complete",
+          required: true,
+        }),
+      ],
+    }),
+  ]);
+
+  assert.equal(result.status, "fail");
+  assert.equal(result.failures.length, 1);
+  const streamsByName = Object.fromEntries(result.failures[0].streams.map((s) => [s.stream, s.class]));
+  assert.deepEqual(streamsByName, {
+    attachments: "strategy_declaration_missing",
+    receipts: "accepted_absence_on_required",
+  });
+  assert.equal(result.failures[0].streams.length, 2);
 });
 
 test("live audit: bearer auth is rejected before HTTP", async () => {

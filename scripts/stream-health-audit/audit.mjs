@@ -1,7 +1,11 @@
 // Pure machine audit: a required stream without a resolved coverage posture
 // SHALL never hide beneath a Healthy connection verdict, and settled/live
-// acceptance SHALL inspect every non-revoked connection rather than only
-// Healthy pills.
+// acceptance SHALL inspect every settled connection rather than only Healthy
+// pills. "Settled" excludes both revoked connections and `draft`/
+// `setup_in_progress` connections — a draft has not completed its first
+// enrollment/credential-capture step, so it carries no coverage evidence to
+// judge yet (fix-pending-connection-discovery made drafts owner-discoverable
+// before that step completes; this audit must not punish that honesty).
 //
 // Implements openspec/changes/define-stream-coverage-freshness-evidence
 // specs/reference-connection-health/spec.md requirement "A reproducible
@@ -71,9 +75,26 @@ function restsUnmeasured(entry) {
   return coverage === "unknown" || disposition === "unmeasured";
 }
 
+// A connection is "settled" only once its first enrollment/credential-capture
+// step has completed. A `draft` connection (owner-state resolver
+// `setup_in_progress`, per fix-pending-connection-discovery) is intentionally
+// discoverable on owner-facing surfaces before it has any coverage evidence
+// at all — that is the product contract, not a defect. Judging it against
+// the settled-failure bar would fail every fresh connection on the very
+// first read after creation. Both signals are checked because either can be
+// the more current one depending on which layer served the entry.
 function isSettledConnection(connection) {
   const status = connection?.status;
-  return status !== "revoked" && connection?.revoked_at == null;
+  if (status === "revoked" || connection?.revoked_at != null) {
+    return false;
+  }
+  if (status === "draft") {
+    return false;
+  }
+  if (connection?.owner_state?.resolver === "setup_in_progress") {
+    return false;
+  }
+  return true;
 }
 
 function hasActiveBoundedWork(connection) {
@@ -217,7 +238,28 @@ export function auditStreamHealth(connections) {
 
     const report = Array.isArray(connection?.collection_report) ? connection.collection_report : [];
     const maskedStreams = [];
+    const maskedStreamClasses = new Set();
     const unsettledStreams = [];
+    const unsettledStreamClasses = new Set();
+
+    function pushMasked(stream, streamClass) {
+      const key = `${stream}\n${streamClass}`;
+      if (maskedStreamClasses.has(key)) {
+        return;
+      }
+      maskedStreamClasses.add(key);
+      maskedStreams.push({ stream, class: streamClass });
+    }
+
+    function pushUnsettled(stream, streamClass) {
+      const key = `${stream}\n${streamClass}`;
+      if (unsettledStreamClasses.has(key)) {
+        return;
+      }
+      unsettledStreamClasses.add(key);
+      unsettledStreams.push({ stream, class: streamClass });
+    }
+
     const activeBoundedWork = hasActiveBoundedWork(connection);
     const projectionReliable = projectionIsReliable(connection);
     const declaredStreams = declaredStreamNames(connection);
@@ -230,15 +272,9 @@ export function auditStreamHealth(connections) {
       const reportEntry = report.find((entry) => entry?.stream === stream);
       if (!reportEntry) {
         if (!projectionReliable) {
-          unsettledStreams.push({
-            stream,
-            class: "declared_stream_count_unavailable",
-          });
+          pushUnsettled(stream, "declared_stream_count_unavailable");
         } else {
-          maskedStreams.push({
-            stream,
-            class: "runtime_evidence_missing",
-          });
+          pushMasked(stream, "runtime_evidence_missing");
         }
         continue;
       }
@@ -246,10 +282,7 @@ export function auditStreamHealth(connections) {
       if (isRequiredEntry(reportEntry)) {
         const streamClass = streamCoverageClass(reportEntry);
         if (streamClass) {
-          maskedStreams.push({
-            stream,
-            class: streamClass,
-          });
+          pushMasked(stream, streamClass);
         }
       }
 
@@ -258,16 +291,10 @@ export function auditStreamHealth(connections) {
         continue;
       }
       if (!projectionReliable) {
-        unsettledStreams.push({
-          stream,
-          class: "declared_stream_count_unavailable",
-        });
+        pushUnsettled(stream, "declared_stream_count_unavailable");
         continue;
       }
-      maskedStreams.push({
-        stream,
-        class: "runtime_evidence_missing",
-      });
+      pushMasked(stream, "runtime_evidence_missing");
     }
 
     if (activeBoundedWork) {
