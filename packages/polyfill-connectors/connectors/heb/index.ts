@@ -11,15 +11,15 @@
  * "Live-verification checklist" lists what must be re-proven in Phase 2
  * before this connector is claimed proven end-to-end.
  *
- * H-E-B is fronted by Imperva Incapsula (confirmed). No auto-fill login flow
- * is implemented or known to exist for H-E-B accounts — sign-in is always a
- * headed manual handoff, matching the site-knowledge doc's documented
- * approach ("opens headed and has the user sign in manually").
+ * H-E-B is fronted by Imperva Incapsula (confirmed). The session lifecycle
+ * probes live first, uses saved sign-in details when the verified login form
+ * is present, and otherwise hands the browser to the owner for manual sign-in
+ * or challenge completion.
  */
 
 import pRetry from "p-retry";
 import type { Page } from "playwright";
-import { manualAction } from "../../src/browser-handoff.ts";
+import { ensureHebSession } from "../../src/auto-login/heb.ts";
 import {
   type BrowserCollectContext,
   buildDetailGap,
@@ -65,26 +65,6 @@ const MS_PER_DAY = 86_400_000;
 async function hydrationWait(): Promise<void> {
   const jitter = HYDRATION_WAIT_MIN_MS + Math.random() * (HYDRATION_WAIT_MAX_MS - HYDRATION_WAIT_MIN_MS);
   await politeDelay(jitter);
-}
-
-// ─── Session probes ───────────────────────────────────────────────────────
-// design-notes/heb-connector-manifest-design-2026-07-14.md "Collector plan" §1:
-// keep the cheap cookie probe; add a deep probe navigating to your-orders and
-// checking landed URL + a visible password form (URL alone is not trusted).
-
-async function deepSessionCheck(page: Page): Promise<boolean> {
-  await page
-    .goto("https://www.heb.com/my-account/your-orders", {
-      waitUntil: "domcontentloaded",
-      timeout: NAV_TIMEOUT_MS,
-    })
-    .catch((): undefined => undefined);
-  await hydrationWait();
-  const html = await page.content().catch((): string => "");
-  if (!html) {
-    return false;
-  }
-  return !looksLoggedOut(page.url(), html);
 }
 
 type DetailFailureKind =
@@ -821,27 +801,8 @@ if (isMainModule(import.meta.url)) {
       return true;
     },
     async ensureSession({ page, sendInteraction, capture, checkpoint }): Promise<void> {
-      await checkpoint("heb-deep-session-check");
-      const deepOk = await deepSessionCheck(page);
-      if (deepOk) {
-        return;
-      }
-      // No auto-fill login flow exists for H-E-B (site-knowledge doc: the
-      // reference connector "never fills credentials"). Always a headed
-      // manual handoff, then re-probe ground truth rather than trusting the
-      // interaction response.
-      await manualAction(
-        {
-          page,
-          message: "Sign in to your H-E-B account, then continue.",
-          reason: "login",
-          ...(capture ? { capture } : {}),
-        },
-        sendInteraction
-      );
-      await checkpoint("heb-post-manual-action-recheck");
-      const recheckOk = await deepSessionCheck(page);
-      if (!recheckOk) {
+      const ok = await ensureHebSession({ capture, checkpoint, page, sendInteraction });
+      if (!ok) {
         throw new Error("heb_session_required");
       }
     },

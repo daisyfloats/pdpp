@@ -120,6 +120,7 @@ function freezeStaticSecretDescriptor(descriptor: StaticSecretConnectorDescripto
  *   - reddit/index.ts auth.required: REDDIT_USERNAME / REDDIT_PASSWORD
  *   - chatgpt/auto-login/chatgpt.ts: CHATGPT_USERNAME / CHATGPT_PASSWORD
  *   - amazon/auto-login/amazon.ts: AMAZON_USERNAME / AMAZON_PASSWORD
+ *   - heb/auto-login/heb.ts: HEB_USERNAME / HEB_PASSWORD
  *   - chase/auto-login/chase.ts: CHASE_USERNAME / CHASE_PASSWORD
  *   - usaa/auto-login/usaa.ts: USAA_USERNAME / USAA_PASSWORD
  *
@@ -133,6 +134,13 @@ export const STATIC_SECRET_CONNECTOR_REGISTRY: Readonly<Record<string, StaticSec
       secretFieldEnvVars: {
         password: ["AMAZON_PASSWORD"],
         username: ["AMAZON_USERNAME"],
+      },
+    }),
+    heb: freezeStaticSecretDescriptor({
+      credentialKind: "username_password",
+      secretFieldEnvVars: {
+        password: ["HEB_PASSWORD"],
+        username: ["HEB_USERNAME"],
       },
     }),
     chatgpt: freezeStaticSecretDescriptor({

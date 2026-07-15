@@ -23,6 +23,7 @@ test("static-secret registry knows static-secret connectors and rejects non-stat
   assert.equal(isStaticSecretConnector("amazon"), true);
   assert.equal(isStaticSecretConnector("chase"), true);
   assert.equal(isStaticSecretConnector("chatgpt"), true);
+  assert.equal(isStaticSecretConnector("heb"), true);
   assert.equal(isStaticSecretConnector("gmail"), true);
   assert.equal(isStaticSecretConnector("github"), true);
   assert.equal(isStaticSecretConnector("ynab"), true);
@@ -41,6 +42,10 @@ test("browser username/password connectors inject their stored credential bundle
     {
       connectorId: "chase",
       expected: { CHASE_PASSWORD: "synthetic-password", CHASE_USERNAME: "owner@example.com" },
+    },
+    {
+      connectorId: "heb",
+      expected: { HEB_PASSWORD: "synthetic-password", HEB_USERNAME: "owner@example.com" },
     },
     {
       connectorId: "usaa",

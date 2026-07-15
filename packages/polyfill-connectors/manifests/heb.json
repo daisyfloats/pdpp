@@ -14,6 +14,39 @@
       }
     }
   },
+  "setup": {
+    "modality": "static_secret",
+    "credential_capture": {
+      "kind": "username_password",
+      "label": "H-E-B sign-in details",
+      "description": "Save the H-E-B sign-in details for this source so the session can be repaired automatically later. If you do not want to save them, use the secure browser login path instead.",
+      "submit_label": "Save sign-in details and start first sync",
+      "fields": [
+        {
+          "name": "username",
+          "label": "H-E-B email or phone",
+          "type": "text",
+          "required": true,
+          "secret": true,
+          "autocomplete": "username",
+          "env": [
+            "HEB_USERNAME"
+          ]
+        },
+        {
+          "name": "password",
+          "label": "H-E-B password",
+          "type": "password",
+          "required": true,
+          "secret": true,
+          "autocomplete": "current-password",
+          "env": [
+            "HEB_PASSWORD"
+          ]
+        }
+      ]
+    }
+  },
   "capabilities": {
     "human_interaction": [
       "manual_action"
@@ -26,7 +59,7 @@
       "bot_detection_sensitivity": "high",
       "background_safe": true,
       "assisted_after_owner_auth": true,
-      "rationale": "H-E-B is fronted by Imperva Incapsula; manual by default because sign-in and bot challenges are common. Parsers are verified against real logged-in heb.com DOM (order list + order detail). background_safe:true makes background scheduling available once the owner opts in after authenticating; recommended_mode stays manual so it never auto-runs unattended."
+      "rationale": "H-E-B is fronted by Imperva Incapsula and supports passkeys plus verification codes; manual by default because sign-in and bot challenges are common. Parsers are verified against real logged-in heb.com DOM (order list + order detail). background_safe:true makes background scheduling available once the owner opts in after authenticating; recommended_mode stays manual so it never auto-runs unattended."
     },
     "public_listing": {
       "listed": true,

@@ -26,9 +26,17 @@ import {
   staticSecretConnectEntries,
   unsupportedNetworkEntries,
 } from "./connection-catalog.ts";
+import {
+  sourceSetupAction,
+  sourceSetupGuidance,
+  sourceSetupSecondaryAction,
+  sourceSetupStatus,
+} from "./source-setup-presentation.ts";
 
 const FIRST_PARTY_REGISTRY_PREFIX = "https://registry.pdpp.org/connectors/";
 const TRAILING_SLASH_RE = /\/$/;
+const SECURE_BROWSER_SESSION_RE = /secure browser session/i;
+const SAVE_SIGN_IN_DETAILS_RE = /save sign-in details/i;
 
 function canonicalKeyFromManifestId(connectorId: string): string {
   if (connectorId.startsWith(FIRST_PARTY_REGISTRY_PREFIX)) {
@@ -112,18 +120,76 @@ test("only proven-creatable dispositions carry an enrollment deep-link key", asy
   }
 });
 
-test("heb is cataloged as a browser_collector_manual source with a deep-link key", async () => {
+test("heb is cataloged as a browser-bound static-secret-capable source with both setup choices", async () => {
   const catalog = buildConnectorCatalog(await loadCommittedManifests());
   const heb = catalog.find((entry) => entry.connectorKey === "heb");
-  assert.ok(heb, "heb must be present in the catalog");
-  assert.equal(heb?.disposition, "browser_collector_manual");
-  assert.equal(heb?.enrollmentKey, "heb");
-  assert.deepEqual(
-    browserCollectorEntries(catalog)
-      .map((entry) => entry.connectorKey)
-      .sort(),
-    ["heb"]
-  );
+  if (!heb) {
+    assert.fail("heb must be present in the catalog");
+  }
+  assert.equal(heb.modality, "browser_bound");
+  assert.equal(heb.setupModality, "static_secret");
+  assert.equal(heb.disposition, "static_secret_connect");
+  assert.equal(heb.enrollmentKey, undefined);
+  assert.equal(sourceSetupStatus(heb).label, "Connect account");
+  assert.equal(sourceSetupAction(heb)?.href, "/connect/browser-session/heb");
+  assert.equal(sourceSetupAction(heb)?.label, "Connect account");
+  assert.equal(sourceSetupSecondaryAction(heb)?.href, "/connect/static-secret/heb");
+  assert.equal(sourceSetupSecondaryAction(heb)?.label, "Save sign-in details");
+  assert.match(sourceSetupGuidance(heb), SECURE_BROWSER_SESSION_RE);
+  assert.match(sourceSetupGuidance(heb), SAVE_SIGN_IN_DETAILS_RE);
+  assert.deepEqual(browserCollectorEntries(catalog), []);
+});
+
+test("browser-bound static-secret-capable connectors get the same dual choice generically", () => {
+  const catalog = buildConnectorCatalog([
+    {
+      connector_id: "https://registry.pdpp.org/connectors/browser-sample",
+      display_name: "Browser Sample",
+      runtime_requirements: { bindings: { browser: { required: true } } },
+      setup: {
+        modality: "static_secret",
+        credential_capture: {
+          kind: "username_password",
+          label: "Browser sign-in",
+          fields: [{ name: "secret", label: "Provider secret", required: true, secret: true }],
+        },
+      },
+    } as CatalogManifestLike,
+  ]);
+  const [entry] = catalog;
+  assert.ok(entry, "synthetic browser-bound static-secret connector should produce a catalog entry");
+  assert.equal(entry.modality, "browser_bound");
+  assert.equal(entry.setupModality, "static_secret");
+  assert.equal(entry.disposition, "static_secret_connect");
+  assert.equal(sourceSetupAction(entry)?.href, "/connect/browser-session/browser-sample");
+  assert.equal(sourceSetupSecondaryAction(entry)?.href, "/connect/static-secret/browser-sample");
+  assert.equal(sourceSetupStatus(entry).label, "Connect account");
+});
+
+test("non-browser static-secret connectors keep the existing single capture path", () => {
+  const catalog = buildConnectorCatalog([
+    {
+      connector_id: "https://registry.pdpp.org/connectors/gmail",
+      display_name: "Gmail",
+      runtime_requirements: { bindings: { network: { required: true } } },
+      setup: {
+        modality: "static_secret",
+        credential_capture: {
+          kind: "app_password",
+          label: "Gmail app password",
+          fields: [{ name: "secret", label: "Provider secret", required: true, secret: true }],
+        },
+      },
+    } as CatalogManifestLike,
+  ]);
+  const [entry] = catalog;
+  assert.ok(entry, "synthetic static-secret connector should produce a catalog entry");
+  assert.equal(entry.modality, "api_network");
+  assert.equal(entry.setupModality, "static_secret");
+  assert.equal(entry.disposition, "static_secret_connect");
+  assert.equal(sourceSetupAction(entry)?.href, "/connect/static-secret/gmail");
+  assert.equal(sourceSetupSecondaryAction(entry), null);
+  assert.equal(sourceSetupStatus(entry).label, "Add account");
 });
 
 test("no browser-bound or API/network connector is one-click-creatable", async () => {
@@ -394,7 +460,7 @@ test("the grouping helpers partition the catalog without overlap or loss", async
   assert.equal(total, catalog.length, "every entry must land in exactly one render group");
   // At least one of each supported path class that still has committed entries.
   assert.ok(localCollectorEntries(catalog).length >= 2, "claude_code + codex");
-  assert.equal(browserCollectorEntries(catalog).length, 1, "heb is the explicit browser-collector path");
+  assert.equal(browserCollectorEntries(catalog).length, 0, "heb now routes through browser-bound static-secret setup");
   assert.ok(browserBoundRunbookEntries(catalog).length >= 1);
   assert.equal(
     staticSecretConnectEntries(catalog).length,

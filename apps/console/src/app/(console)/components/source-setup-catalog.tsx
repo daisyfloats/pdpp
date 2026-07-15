@@ -7,6 +7,7 @@ import {
   sourceSetupAvailability,
   sourceSetupGuidance,
   sourceSetupRank,
+  sourceSetupSecondaryAction,
   sourceSetupStatus,
 } from "../lib/source-setup-presentation.ts";
 
@@ -104,6 +105,9 @@ function SourceAcquisitionPaths({ paths }: { paths: readonly ConnectorAcquisitio
 }
 
 function sourceMethodLine(entry: ConnectorCatalogEntry, existingSourceCount: number): string {
+  if (entry.modality === "browser_bound" && entry.setupModality === "static_secret") {
+    return "Start with a secure browser session, or save sign-in details for automatic repair.";
+  }
   switch (entry.disposition) {
     case "local_collector_enroll":
       return "Local collector on the machine that has this data.";
@@ -223,6 +227,7 @@ function SourceSetupCard({
 }) {
   const status = sourceSetupStatus(entry);
   const action = sourceSetupAction(entry);
+  const secondaryAction = sourceSetupSecondaryAction(entry);
   return (
     <li
       className="grid gap-3 rounded-sm border border-border/80 bg-card px-4 py-3 md:grid-cols-[minmax(0,1fr)_auto]"
@@ -250,6 +255,11 @@ function SourceSetupCard({
             <Link className={buttonVariants({ variant: "default", size: "sm" })} href={action.href}>
               {action.label}
             </Link>
+            {secondaryAction ? (
+              <Link className={buttonVariants({ variant: "ghost", size: "sm" })} href={secondaryAction.href}>
+                {secondaryAction.label}
+              </Link>
+            ) : null}
           </>
         ) : (
           <span

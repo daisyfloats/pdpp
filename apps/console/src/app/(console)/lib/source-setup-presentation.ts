@@ -34,6 +34,10 @@ export interface SourceSetupAction {
   label: string;
 }
 
+function browserBoundWithStoredCredentials(entry: ConnectorCatalogEntry): boolean {
+  return entry.modality === "browser_bound" && entry.setupModality === "static_secret";
+}
+
 /**
  * Whether adding a new account for this disposition is self-service today.
  *
@@ -86,6 +90,12 @@ export function sourceSetupRank(entry: ConnectorCatalogEntry): number {
 
 /** The owner-facing status label + tone for first-account setup. */
 export function sourceSetupStatus(entry: ConnectorCatalogEntry): SourceSetupStatus {
+  if (browserBoundWithStoredCredentials(entry)) {
+    return {
+      label: "Connect account",
+      tone: "border-[color:var(--success)]/30 bg-status-success-bg text-status-success-fg",
+    };
+  }
   switch (entry.disposition) {
     case "local_collector_enroll":
       return { label: "Add now", tone: "border-[color:var(--success)]/30 bg-status-success-bg text-status-success-fg" };
@@ -133,6 +143,9 @@ export function sourceSetupStatus(entry: ConnectorCatalogEntry): SourceSetupStat
 
 /** One short owner-facing guidance line for first-account setup. */
 export function sourceSetupGuidance(entry: ConnectorCatalogEntry): string {
+  if (browserBoundWithStoredCredentials(entry)) {
+    return "Use a secure browser session if you do not want to save sign-in details. Save sign-in details so this source can repair the session automatically later.";
+  }
   switch (entry.disposition) {
     case "local_collector_enroll":
       return "Set up the local collector on the machine that has this data. Repeat setup to add another device or account.";
@@ -165,6 +178,15 @@ export function sourceSetupGuidance(entry: ConnectorCatalogEntry): string {
 
 /** The primary next action for first-account setup, or null when none exists. */
 export function sourceSetupAction(entry: ConnectorCatalogEntry): SourceSetupAction | null {
+  // Browser-bound connectors that also declare credential capture still start
+  // from the browser-session path; the saved-sign-in-details path is rendered
+  // as an alternate action below.
+  if (browserBoundWithStoredCredentials(entry)) {
+    return {
+      href: `/connect/browser-session/${encodeURIComponent(entry.connectorKey)}`,
+      label: "Connect account",
+    };
+  }
   switch (entry.disposition) {
     case "local_collector_enroll":
       return {
@@ -191,6 +213,16 @@ export function sourceSetupAction(entry: ConnectorCatalogEntry): SourceSetupActi
     default:
       return null;
   }
+}
+
+export function sourceSetupSecondaryAction(entry: ConnectorCatalogEntry): SourceSetupAction | null {
+  if (!browserBoundWithStoredCredentials(entry)) {
+    return null;
+  }
+  return {
+    href: `/connect/static-secret/${encodeURIComponent(entry.connectorKey)}`,
+    label: "Save sign-in details",
+  };
 }
 
 export function sourceSetupAvailability(entry: ConnectorCatalogEntry): SourceSetupAvailability {
