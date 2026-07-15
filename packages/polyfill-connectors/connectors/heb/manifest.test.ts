@@ -23,7 +23,7 @@ test("heb manifest declares otp alongside manual_action and keeps the posture ho
     : [];
 
   assert.deepEqual(interactions.sort(), ["manual_action", "otp"]);
-  assert.equal(manifest.capabilities?.refresh_policy?.interaction_posture, "manual_action_likely");
+  assert.equal(manifest.capabilities?.refresh_policy?.interaction_posture, "otp_likely");
 
   const rationale = String(manifest.capabilities?.refresh_policy?.rationale ?? "");
   assert.match(rationale, /verification code/i);

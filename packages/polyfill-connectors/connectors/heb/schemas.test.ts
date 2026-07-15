@@ -16,9 +16,14 @@ const ORDER_RECORD = {
   fulfillment_method: "curbside",
   fulfillment_location: "H-E-B plus! Austin Mueller",
   status: "Delivered",
+  status_code: "PAYMENT_RECEIPTED",
+  store_name: "H-E-B plus! Austin Mueller",
+  timeslot_start: "2026-07-14T16:00:00Z",
+  timeslot_end: "2026-07-14T17:00:00Z",
   total: "$87.45",
   total_cents: 8745,
   item_count: 12,
+  unfulfilled_count: 0,
   fetched_at: "2026-07-14T12:00:00.000Z",
 };
 
@@ -47,10 +52,44 @@ test("orders schema accepts an in-flight order (nulls for not-yet-known fields)"
     ...ORDER_RECORD,
     fulfillment_location: null,
     status: null,
+    status_code: null,
+    store_name: null,
+    timeslot_start: null,
+    timeslot_end: null,
     total: null,
     total_cents: null,
     item_count: null,
+    unfulfilled_count: null,
   });
+  assert.ok(result.success, JSON.stringify(result.error?.issues));
+});
+
+test("orders schema accepts a DOM-sourced record (structured-only fields null)", () => {
+  const result = ordersSchema.safeParse({
+    ...ORDER_RECORD,
+    status_code: null,
+    store_name: null,
+    timeslot_start: null,
+    timeslot_end: null,
+    unfulfilled_count: null,
+  });
+  assert.ok(result.success, JSON.stringify(result.error?.issues));
+});
+
+test("orders schema rejects a non-ISO timeslot_start (raw structured text leaked in)", () => {
+  assert.equal(ordersSchema.safeParse({ ...ORDER_RECORD, timeslot_start: "not-a-timestamp" }).success, false);
+});
+
+test("orders schema rejects a non-ISO timeslot_end", () => {
+  assert.equal(ordersSchema.safeParse({ ...ORDER_RECORD, timeslot_end: "not-a-timestamp" }).success, false);
+});
+
+test("orders schema rejects a negative unfulfilled_count", () => {
+  assert.equal(ordersSchema.safeParse({ ...ORDER_RECORD, unfulfilled_count: -1 }).success, false);
+});
+
+test("orders schema accepts an open (non-enum) status_code string, honoring Stop Condition #5", () => {
+  const result = ordersSchema.safeParse({ ...ORDER_RECORD, status_code: "SOME_FUTURE_STATUS_NOT_YET_OBSERVED" });
   assert.ok(result.success, JSON.stringify(result.error?.issues));
 });
 

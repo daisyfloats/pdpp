@@ -1541,8 +1541,17 @@ async function listConnectorInstanceRowsForDashboard(): Promise<readonly Connect
   // stays demand-driven at ingest/resolution time (`resolveNamespace` with
   // `allowDefaultAccount: true`); see
   // `openspec/changes/separate-connector-catalog-from-connections/`.
+  //
+  // `draft` instances ARE included here (unlike every other `listByOwner`
+  // caller): this is the read that backs the owner-facing dashboard, Sources,
+  // Syncs, and source-detail surfaces, and a freshly created connection must
+  // be discoverable there as an explicit "setup in progress" state rather
+  // than invisible until its first successful ingest. See
+  // fix-pending-connection-discovery design. Callers project `instance.status`
+  // through `owner_state.resolver` (`setup_in_progress`), so a draft never
+  // reads as healthy/configured.
   const store = getConnectorInstanceStore();
-  const instances = await store.listByOwner(REFERENCE_OWNER_SUBJECT_ID);
+  const instances = await store.listByOwnerIncludingDrafts(REFERENCE_OWNER_SUBJECT_ID);
   // Filter out system-internal connector_instances (backfill jobs, runtime
   // stubs, etc.) that are never owner-created and must not appear on the
   // owner-facing source list. Same pattern list as isPublicReferenceConnector.

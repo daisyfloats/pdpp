@@ -156,6 +156,12 @@ async function maybeActivateDraftAfterIngest(
   const resolvedInstanceId = storageNamespace?.connectorInstanceId;
   if (resolvedStatus === "draft" && typeof resolvedInstanceId === "string") {
     await ctx.activateDraftConnection(resolvedInstanceId);
+    // The connection just flipped draft -> active — the owner-facing
+    // dashboard/Sources/Syncs summary feed must reflect this immediately
+    // (setup_in_progress -> a real health resolver), not up to
+    // LIST_CONNECTOR_SUMMARIES_CACHE_TTL_MS later. Same invalidation every
+    // other connection-mutating route already performs.
+    ctx.invalidateConnectorSummariesCache?.();
   }
 }
 
@@ -344,6 +350,14 @@ export interface MountRsMutationContext {
   // Capability: error handler for untyped errors
   readonly handleError: (res: RouteResponse, err: unknown) => void;
   readonly ingestRecord: (target: StorageTargetLike, record: unknown) => Promise<unknown>;
+  // Every other owner-connection mutation route (revoke, reactivate,
+  // schedule, run, rename, delete — see routes/owner-connection-*.ts,
+  // ref-connectors.ts) invalidates the dashboard/Sources/Syncs summary cache
+  // after mutating so the owner-facing feed reflects the change immediately
+  // rather than racing its TTL (ref-control.ts). `activateDraftConnection`
+  // above is the same kind of mutation (draft -> active) and must invalidate
+  // too — see `maybeActivateDraftAfterIngest`.
+  readonly invalidateConnectorSummariesCache?: () => void;
   readonly markAcquisitionBatchCommitted?: (
     connectorInstanceId: string,
     counts: { acceptedCount?: number; failedCount?: number; updatedAt?: string }

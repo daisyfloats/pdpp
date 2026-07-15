@@ -84,6 +84,7 @@ const RESOLVERS = [
   'owner_paused',
   'refresh_due',
   'retired',
+  'setup_in_progress',
   'system_degraded',
 ];
 const POSTURES = ['frozen-since-last-run', 'observed'];
@@ -284,6 +285,25 @@ test('gate: no lifecycle evidence never resolves retired, even for a terminal co
   assert.notEqual(state.resolver, 'retired');
 });
 
+test('gate: draft lifecycle (pending connection discovery) resolves to setup_in_progress, owner-owned, observed, regardless of health shape', () => {
+  // A freshly created draft connection has no run/schedule/coverage evidence
+  // yet — modeled here with a deliberately unhealthy snapshot shape (never-run
+  // idle, no prior success, no active progress) to prove the lifecycle check
+  // outranks every other resolver, exactly like `retired` above.
+  const snap = snapshot({ state: 'idle', last_success_at: null });
+  const { state } = ownerStateFor(snap, [], { lifecycle: { status: 'draft' }, schedule: null, source: 'none' });
+  assert.equal(state.resolver, 'setup_in_progress');
+  assert.equal(state.owner_of_state, 'owner');
+  assert.equal(state.posture, 'observed');
+  assert.equal(state.evidence_as_of, null);
+});
+
+test('gate: no lifecycle evidence never resolves setup_in_progress, even for a never-run connection', () => {
+  const snap = snapshot({ state: 'idle', last_success_at: null });
+  const { state } = ownerStateFor(snap, [], { lifecycle: null, schedule: null, source: 'none' });
+  assert.notEqual(state.resolver, 'setup_in_progress');
+});
+
 test('gate: never-run (idle, no prior success) resolves to healthy, system-owned, observed', () => {
   const snap = snapshot({ state: 'idle', last_success_at: null });
   const { state } = ownerStateFor(snap, [], { schedule: scheduleRow(), source: 'last_successful_freshness' });
@@ -399,7 +419,7 @@ const STATES = ['healthy', 'idle', 'cooling_off', 'needs_attention', 'degraded',
 const COVERAGES = ['complete', 'partial', 'gaps', 'retryable_gap', 'terminal_gap', 'unsupported', 'unavailable', 'unknown'];
 const SCHEDULE_MODES = [scheduleRow({ enabled: true }), scheduleRow({ enabled: false }), null];
 const LAST_SUCCESS = [null, '2026-06-01T00:00:00.000Z'];
-const LIFECYCLES = [null, { status: 'active' }, { status: 'revoked' }];
+const LIFECYCLES = [null, { status: 'active' }, { status: 'draft' }, { status: 'revoked' }];
 const PROGRESS_ACTIVE = [false, true];
 
 function crossProductCase(state, coverage, schedule, lastSuccessAt, lifecycle, active) {
@@ -450,6 +470,17 @@ test('exhaustive cross-product: every (state, coverage, schedule, last_success, 
               // Design gate #2: retired is reachable ONLY from explicit revoked lifecycle.
               if (state1.resolver === 'retired') {
                 assert.equal(lifecycle?.status, 'revoked', 'retired resolved without revoked lifecycle evidence');
+              }
+              // setup_in_progress's sibling gate: reachable ONLY from explicit
+              // draft lifecycle, and always owner-owned/observed (never a
+              // frozen defect or a system-owned state).
+              if (state1.resolver === 'setup_in_progress') {
+                assert.equal(lifecycle?.status, 'draft', 'setup_in_progress resolved without draft lifecycle evidence');
+                assert.equal(state1.owner_of_state, 'owner');
+                assert.equal(state1.posture, 'observed');
+              }
+              if (lifecycle?.status === 'draft') {
+                assert.equal(state1.resolver, 'setup_in_progress', 'draft lifecycle must always resolve setup_in_progress');
               }
               // Design gate #3: owner_paused/refresh-schedule requires a real
               // schedule row that is disabled — never an absent (manual) schedule.

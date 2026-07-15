@@ -49,6 +49,14 @@ const currencyStringSchema = z.string().regex(CURRENCY_STRING_RE, "not a $N.NN f
 /**
  * orders stream (manifest required: id, order_date). One record per H-E-B
  * curbside/delivery order.
+ *
+ * status_code, timeslot_start, timeslot_end, store_name, unfulfilled_count
+ * are nullable additive fields populated only from the structured
+ * `__NEXT_DATA__` source when it is trustworthy for a given row (design.md
+ * Decision 1); a DOM-sourced row emits them as null. status_code is an
+ * honest open string reflecting the values actually observed in structured
+ * source evidence (design.md Stop Condition #5) — not a closed enum asserted
+ * from one account's history.
  */
 export const ordersSchema = z.object({
   id: z.string().regex(HEB_ORDER_ID_RE, 'id must start with "HEB"'),
@@ -59,9 +67,14 @@ export const ordersSchema = z.object({
     .refine((s) => !LOCATION_CRUFT_RE.test(s), { message: "contains cruft (status/price leaked into location)" })
     .nullable(),
   status: z.string().min(1).max(200).nullable(),
+  status_code: z.string().min(1).max(200).nullable(),
+  store_name: pdppSafeText.max(200).nullable(),
+  timeslot_start: z.string().regex(ISO_DATETIME_RE, "timeslot_start must be an ISO-8601 datetime").nullable(),
+  timeslot_end: z.string().regex(ISO_DATETIME_RE, "timeslot_end must be an ISO-8601 datetime").nullable(),
   total: currencyStringSchema,
   total_cents: centsSchema,
   item_count: z.number().int().min(0).nullable(),
+  unfulfilled_count: z.number().int().min(0).nullable(),
   fetched_at: z.string(),
 });
 
@@ -98,8 +111,13 @@ export const listPageOrderShape = z.object({
   fulfillmentMethod: z.enum(["curbside", "delivery", "unknown"]),
   fulfillmentLocation: z.string().max(500).nullable(),
   status: z.string().max(200).nullable(),
+  statusCode: z.string().max(200).nullable(),
+  storeName: z.string().max(200).nullable(),
+  timeslotStart: z.string().max(60).nullable(),
+  timeslotEnd: z.string().max(60).nullable(),
   total: z.string().regex(CURRENCY_STRING_RE, "total must be $N.NN when present").nullable(),
   itemCount: z.number().int().min(0).nullable(),
+  unfulfilledCount: z.number().int().min(0).nullable(),
 });
 
 /** Sanity-check that fetched_at is a well-formed ISO-8601 datetime, used only

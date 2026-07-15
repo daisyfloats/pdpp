@@ -14,6 +14,7 @@ import type {
   FulfillmentMethod,
   ListPageDiagnostics,
   ListPageOrder,
+  MaxPageResolution,
   OrderDetail,
   OrderItemRecord,
   OrdersRecord,
@@ -93,8 +94,14 @@ function parseOrderCardText(orderId: string, cardText: string): ListPageOrder {
     total: totalCountMatch?.[1] ? `$${totalCountMatch[1]}` : null,
     itemCount: totalCountMatch?.[2] ? Number(totalCountMatch[2]) : null,
     status: statusMatch?.[1] ? statusMatch[1].trim() : null,
+    statusCode: null,
     fulfillmentMethod: fulfillmentMethodFromPrefix(fulfillmentMatch?.[1]),
     fulfillmentLocation: fulfillmentMatch?.[2] ? fulfillmentMatch[2].trim() : null,
+    source: "dom",
+    storeName: null,
+    timeslotStart: null,
+    timeslotEnd: null,
+    unfulfilledCount: null,
   };
 }
 
@@ -134,7 +141,200 @@ export function parseOrdersListDom(html: string): ListPageOrder[] {
   return results;
 }
 
-/** Parse "July 14, 2026" → "2026-07-14". Returns null on unparseable input. */
+// ─── Structured order-list source (__NEXT_DATA__) ────────────────────────
+// design.md Decision 1, evidenced against the retained live captures at
+// /home/tnunamak/.tmp/pdpp-heb-connector-0714/heb-live-html/{02,03,05,06,07}-orders-list.html
+// (see tmp/workstreams/heb-ideal-spec-final-gate-0715.md "Live-capture
+// verification"). `props.pageProps.orders[]` shape observed:
+//   orderId, status ("PAYMENT_RECEIPTED" — machine code),
+//   orderStatusMessageShort ("Delivered" — human-readable message, the
+//     existing `status` field's meaning), orderChangesOverview.unfulfilledCount,
+//   fulfillmentType ("CURBSIDE_DELIVERY" — the ONLY value observed across all
+//     30 orders in the retained captures; it did not vary with the DOM's
+//     "Curbside at"/"Delivery to" text split observed on the same pages, so
+//     there is no evidenced value-to-value mapping into the existing
+//     curbside/delivery enum — fulfillment_method stays DOM-authoritative),
+//   store.name, orderTimeslot.{startDateTime,endDateTime} (ISO-8601 UTC),
+//   productCount, totalPrice.formattedAmount.
+//
+// order_date and item_count are NOT populated from structured data: no
+// available capture pairs a structured row against its own DOM-rendered
+// order_date/item_count for the same order (the retained captures are
+// list-only re-fetches of the same 10 most-recent orders, not a paired
+// DOM+structured snapshot), so truncation-equivalence (order_date) and
+// meaning-equivalence (item_count) required by Decision 1 are unproven.
+// fulfillment_location is likewise NOT populated from `store.name`/
+// `address.nickname` — no evidenced 1:1 correspondence to the DOM's
+// "Curbside at <X>"/"Delivery to <X>" text was established (see above).
+
+interface StructuredOrderRow {
+  fulfillmentType?: unknown;
+  orderChangesOverview?: { unfulfilledCount?: unknown } | null;
+  orderId?: unknown;
+  orderStatusMessageShort?: unknown;
+  orderTimeslot?: { endDateTime?: unknown; startDateTime?: unknown } | null;
+  status?: unknown;
+  store?: { name?: unknown } | null;
+}
+
+interface StructuredPageProps {
+  orders?: unknown;
+  page?: unknown;
+  pages?: unknown;
+}
+
+function asString(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function asInt(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) ? value : null;
+}
+
+/** Extract and JSON.parse the `__NEXT_DATA__` script payload's
+ *  `props.pageProps`. Returns null if the script is absent or its content
+ *  does not parse as JSON — the caller falls back to DOM extraction, per
+ *  Decision 1's "absent or malformed" fallback trigger. */
+function readNextDataPageProps(html: string): StructuredPageProps | null {
+  const { document } = parseHTML(html);
+  const script = document.querySelector("script#__NEXT_DATA__");
+  const raw = script?.textContent;
+  if (!raw) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null) {
+    return null;
+  }
+  const props = (parsed as { props?: unknown }).props;
+  if (typeof props !== "object" || props === null) {
+    return null;
+  }
+  const pageProps = (props as { pageProps?: unknown }).pageProps;
+  if (typeof pageProps !== "object" || pageProps === null) {
+    return null;
+  }
+  return pageProps as StructuredPageProps;
+}
+
+/**
+ * Parse one structured order row into a trustworthy `ListPageOrder`, or null
+ * if the row cannot meet the parser's trustworthy shape (missing/malformed
+ * `orderId`) — Decision 1: "an individual structured row cannot meet the
+ * parser's trustworthy shape" falls back to DOM extraction for that row.
+ */
+function parseStructuredOrderRow(row: unknown): ListPageOrder | null {
+  if (typeof row !== "object" || row === null) {
+    return null;
+  }
+  const r = row as StructuredOrderRow;
+  const orderId = asString(r.orderId);
+  if (!orderId) {
+    return null;
+  }
+  const timeslot = r.orderTimeslot && typeof r.orderTimeslot === "object" ? r.orderTimeslot : null;
+  const store = r.store && typeof r.store === "object" ? r.store : null;
+  const changes = r.orderChangesOverview && typeof r.orderChangesOverview === "object" ? r.orderChangesOverview : null;
+  return {
+    orderId,
+    orderDateRaw: asString(timeslot?.startDateTime),
+    total: null,
+    itemCount: null,
+    status: asString(r.orderStatusMessageShort),
+    statusCode: asString(r.status),
+    fulfillmentMethod: "unknown",
+    fulfillmentLocation: null,
+    source: "structured",
+    storeName: asString(store?.name),
+    timeslotStart: asString(timeslot?.startDateTime),
+    timeslotEnd: asString(timeslot?.endDateTime),
+    unfulfilledCount: asInt(changes?.unfulfilledCount),
+  };
+}
+
+/**
+ * Parse every trustworthy row out of the structured `__NEXT_DATA__.props.
+ * pageProps.orders[]` array. Returns null if the payload is absent, malformed,
+ * or does not contain a usable order array — Decision 1's page-level fallback
+ * trigger. Returns an array (possibly with fewer entries than the source
+ * array, when individual rows fail the per-row trustworthy-shape check) when
+ * the array itself is usable — those untrustworthy rows are the caller's
+ * per-row DOM-fallback responsibility, not a page-level failure.
+ */
+export function parseOrdersListStructured(html: string): ListPageOrder[] | null {
+  const pageProps = readNextDataPageProps(html);
+  if (!(pageProps && Array.isArray(pageProps.orders))) {
+    return null;
+  }
+  const results: ListPageOrder[] = [];
+  for (const row of pageProps.orders) {
+    const parsed = parseStructuredOrderRow(row);
+    if (parsed) {
+      results.push(parsed);
+    }
+  }
+  return results;
+}
+
+/**
+ * Merge a page's structured and DOM extractions: prefer the structured row
+ * for an order id when present and trustworthy, fall back to the DOM row
+ * otherwise. Preserves DOM extraction's `total`/`itemCount`/
+ * `fulfillmentMethod`/`fulfillmentLocation` for a structured-preferred row
+ * (those fields are not evidenced in the structured source — see the module
+ * doc comment above) by carrying them over from the DOM row of the same
+ * order id, when a DOM row for that id exists on this page. Order follows
+ * the DOM extraction's order (list-page visual order); a structured-only row
+ * with no DOM counterpart (should not normally occur — the DOM link list and
+ * structured array describe the same page) is appended after.
+ */
+export function mergeOrdersListPage(structured: ListPageOrder[] | null, dom: ListPageOrder[]): ListPageOrder[] {
+  if (!structured) {
+    return dom;
+  }
+  const structuredById = new Map(structured.map((o) => [o.orderId, o]));
+  const domById = new Map(dom.map((o) => [o.orderId, o]));
+  const merged: ListPageOrder[] = [];
+  const usedStructuredIds = new Set<string>();
+  for (const domOrder of dom) {
+    const structuredOrder = structuredById.get(domOrder.orderId);
+    if (!structuredOrder) {
+      merged.push(domOrder);
+      continue;
+    }
+    usedStructuredIds.add(domOrder.orderId);
+    merged.push({
+      ...structuredOrder,
+      // Carry over DOM-only-evidenced fields onto the preferred structured row.
+      // orderDateRaw stays DOM-authoritative (see parseOrderDate doc):
+      // truncation-equivalence between the structured UTC timeslot and the
+      // DOM-rendered local date is unproven, so a merged row must not silently
+      // adopt the structured timestamp for order_date.
+      orderDateRaw: domOrder.orderDateRaw,
+      total: domOrder.total,
+      itemCount: domOrder.itemCount,
+      fulfillmentMethod: domOrder.fulfillmentMethod,
+      fulfillmentLocation: domOrder.fulfillmentLocation,
+    });
+  }
+  for (const structuredOrder of structured) {
+    if (!(usedStructuredIds.has(structuredOrder.orderId) || domById.has(structuredOrder.orderId))) {
+      merged.push(structuredOrder);
+    }
+  }
+  return merged;
+}
+
+/** Parse "July 14, 2026" or an ISO-8601 timestamp → "2026-07-14". Returns
+ *  null on unparseable input. Used for both the DOM free-text date and the
+ *  structured `orderTimeslot.startDateTime` fallback-fill of `orderDateRaw`
+ *  (see mergeOrdersListPage doc: order_date itself stays DOM-authoritative
+ *  when a DOM row exists; this only feeds a structured-only row's date). */
 export function parseOrderDate(raw: string | null | undefined): string | null {
   if (!raw) {
     return null;
@@ -159,24 +359,102 @@ export function parseCurrencyCents(raw: string | null | undefined): number | nul
   return Math.round(Number(m[1]) * CURRENCY_CENTS_MULTIPLIER);
 }
 
+// ─── maxPage resolution (structured-primary, DOM-fallback) ───────────────
+// design.md Decision 3: `props.pageProps.pages` (a list of page links, e.g.
+// [{to:"?page=1"},...,{to:"?page=4"}]) is the primary source when present and
+// parseable; `page` is the source's reported current page. The DOM nav scrape
+// is used only when structured pagination is absent/unparseable. Both layers
+// must distinguish "absent" (no trustworthy metadata) from "contradictory"
+// (metadata present but internally inconsistent) from a resolved numeric
+// value — never silently coerced to 1.
+
+const PAGES_TO_PAGE_RE = /^\?page=(\d+)$/;
+
+/** Resolve `maxPage` from structured `pages[]`/`page`. `pages[]` entries are
+ *  `{to: "?page=N"}` links; the resolved value is the max parsed N. A
+ *  `pages[]` entry present but not matching the expected `?page=N` shape is
+ *  ignored for the max computation but marks the array as seen (so an empty
+ *  usable result is still "resolved" only if at least one entry parsed). */
+export function resolveStructuredMaxPage(
+  pageProps: {
+    page?: unknown;
+    pages?: unknown;
+  } | null
+): MaxPageResolution {
+  if (!(pageProps && Array.isArray(pageProps.pages))) {
+    return { kind: "absent" };
+  }
+  const parsedPages: number[] = [];
+  for (const entry of pageProps.pages) {
+    if (typeof entry !== "object" || entry === null) {
+      continue;
+    }
+    const to = (entry as { to?: unknown }).to;
+    if (typeof to !== "string") {
+      continue;
+    }
+    const m = PAGES_TO_PAGE_RE.exec(to);
+    if (m?.[1]) {
+      parsedPages.push(Number(m[1]));
+    }
+  }
+  if (parsedPages.length === 0) {
+    return { kind: "absent" };
+  }
+  const maxPage = Math.max(...parsedPages);
+  const currentPage = asInt(pageProps.page);
+  if (currentPage !== null && currentPage > maxPage) {
+    return { kind: "contradictory", reason: "structured current page exceeds structured pages[] max" };
+  }
+  return { kind: "resolved", source: "structured", value: maxPage };
+}
+
 /**
- * Extract the max page number from the list page's pagination nav.
- * docs/research/heb-site-knowledge-2026-07-14.md "Order list": pagination is
- * `nav[aria-label*="Pagination"] a[href*="page="]`, max page from `page=(\d+)`.
- * Returns 1 when no pagination nav is present (a single-page result set).
+ * Resolve `maxPage` from the DOM pagination nav. Distinguishes "no
+ * pagination nav present at all" (absent) from "a nav is present and
+ * affirmatively asserts exactly one page" (resolved, value 1) from "a nav is
+ * present but its links do not yield a coherent max" (contradictory) — the
+ * prior `parseMaxPage` conflated the first two cases by always returning 1.
  */
-export function parseMaxPage(html: string): number {
+export function resolveDomMaxPage(html: string): MaxPageResolution {
   const { document } = parseHTML(html);
-  const links = [...document.querySelectorAll<HTMLAnchorElement>('nav[aria-label*="Pagination" i] a[href*="page="]')];
-  let max = 1;
+  const nav = document.querySelector('nav[aria-label*="Pagination" i]');
+  if (!nav) {
+    return { kind: "absent" };
+  }
+  const links = [...nav.querySelectorAll<HTMLAnchorElement>('a[href*="page="]')];
+  if (links.length === 0) {
+    return { kind: "absent" };
+  }
+  const pageNumbers: number[] = [];
   for (const link of links) {
     const href = link.getAttribute("href") ?? "";
     const m = PAGINATION_PAGE_RE.exec(href);
     if (m?.[1]) {
-      max = Math.max(max, Number(m[1]));
+      pageNumbers.push(Number(m[1]));
     }
   }
-  return max;
+  if (pageNumbers.length === 0) {
+    return { kind: "contradictory", reason: "pagination nav present but no page= link parsed" };
+  }
+  return { kind: "resolved", source: "dom", value: Math.max(...pageNumbers) };
+}
+
+/**
+ * The overall maxPage resolution contract: structured `pages[]`/`page` is
+ * primary; the DOM nav scrape is used only when structured pagination is
+ * absent. A structured "contradictory" result is NOT masked by falling back
+ * to DOM — internally-inconsistent structured metadata is itself the
+ * contradictory signal (falling back would silently hide the source
+ * asserting two different things about its own pagination state).
+ */
+export function resolveMaxPage(html: string): MaxPageResolution {
+  const pageProps = readNextDataPageProps(html);
+  const structuredResult = resolveStructuredMaxPage(pageProps);
+  if (structuredResult.kind !== "absent") {
+    return structuredResult;
+  }
+  return resolveDomMaxPage(html);
 }
 
 // ─── Order-detail page ────────────────────────────────────────────────────
@@ -433,6 +711,11 @@ export function buildOrderRecord(listOrder: ListPageOrder, orderDate: string, em
     fulfillment_method: listOrder.fulfillmentMethod,
     fulfillment_location: listOrder.fulfillmentLocation,
     status: listOrder.status,
+    status_code: listOrder.statusCode,
+    store_name: listOrder.storeName,
+    timeslot_start: listOrder.timeslotStart,
+    timeslot_end: listOrder.timeslotEnd,
+    unfulfilled_count: listOrder.unfulfilledCount,
     total: listOrder.total,
     total_cents: parseCurrencyCents(listOrder.total),
     item_count: listOrder.itemCount,

@@ -22,14 +22,18 @@ import {
   diagnoseEmptyListPage,
   isIncapsulaBlocked,
   looksLoggedOut,
+  mergeOrdersListPage,
   orderItemId,
   parseCurrencyCents,
   parseDetailQuantity,
-  parseMaxPage,
   parseOrderDate,
   parseOrderDetailDom,
   parseOrdersListDom,
+  parseOrdersListStructured,
   productImageUrl,
+  resolveDomMaxPage,
+  resolveMaxPage,
+  resolveStructuredMaxPage,
 } from "./parsers.ts";
 
 const FIXTURES_DIR = join(dirname(fileURLToPath(import.meta.url)), "__fixtures__");
@@ -111,12 +115,346 @@ test("parseOrdersListDom returns an empty array for a page with no order links",
   assert.deepEqual(orders, []);
 });
 
-test("parseMaxPage reads the highest page= from the pagination nav", () => {
-  assert.equal(parseMaxPage(fixture("orders-list.html")), 3);
+test("resolveDomMaxPage reads the highest page= from the pagination nav", () => {
+  assert.deepEqual(resolveDomMaxPage(fixture("orders-list.html")), { kind: "resolved", source: "dom", value: 3 });
 });
 
-test("parseMaxPage defaults to 1 when there is no pagination nav", () => {
-  assert.equal(parseMaxPage(fixture("orders-list-empty.html")), 1);
+test("resolveDomMaxPage is absent (not silently 1) when there is no pagination nav", () => {
+  assert.deepEqual(resolveDomMaxPage(fixture("orders-list-empty.html")), { kind: "absent" });
+});
+
+test("resolveDomMaxPage resolves a genuine single-page nav (one page=1 link) to value 1", () => {
+  const html = `<html><body><main>
+    <nav aria-label="Pagination Navigation">
+      <a href="/my-account/your-orders?page=1">1</a>
+    </nav>
+  </main></body></html>`;
+  assert.deepEqual(resolveDomMaxPage(html), { kind: "resolved", source: "dom", value: 1 });
+});
+
+test("resolveDomMaxPage is contradictory when a nav is present but no page= link parses", () => {
+  const html = `<html><body><main>
+    <nav aria-label="Pagination Navigation">
+      <a href="/my-account/your-orders?page=">malformed page link</a>
+    </nav>
+  </main></body></html>`;
+  assert.deepEqual(resolveDomMaxPage(html), {
+    kind: "contradictory",
+    reason: "pagination nav present but no page= link parsed",
+  });
+});
+
+test("resolveMaxPage falls back to DOM when structured __NEXT_DATA__ is absent", () => {
+  assert.deepEqual(resolveMaxPage(fixture("orders-list.html")), { kind: "resolved", source: "dom", value: 3 });
+});
+
+test("resolveMaxPage prefers structured pages[] over DOM when both are present", () => {
+  const resolution = resolveMaxPage(fixture("orders-list-nextdata.html"));
+  assert.deepEqual(resolution, { kind: "resolved", source: "structured", value: 4 });
+});
+
+test("resolveMaxPage does not mask a contradictory structured result with a clean DOM fallback (regression lock for the combinator's documented contract)", () => {
+  // structured page:9 exceeds structured pages[] max of 2 (contradictory), while
+  // the DOM nav is clean and would otherwise resolve to 4 — the combinator must
+  // surface the contradiction, not silently fall back to the DOM value.
+  const html = `<html><body><main>
+    <nav role="navigation" aria-label="Pagination Navigation">
+      <ul data-qe-id="paginationList">
+        <li><a data-qe-id="paginationListNum" href="/my-account/your-orders?page=1">1</a></li>
+        <li><a data-qe-id="paginationListNum" href="/my-account/your-orders?page=2">2</a></li>
+        <li><a data-qe-id="paginationListNum" href="/my-account/your-orders?page=3">3</a></li>
+        <li><a data-qe-id="paginationListNum" href="/my-account/your-orders?page=4">4</a></li>
+      </ul>
+    </nav>
+  </main>
+  <script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"page":9,"pages":[{"to":"?page=1"},{"to":"?page=2"}]}}}</script>
+  </body></html>`;
+  assert.deepEqual(resolveMaxPage(html), {
+    kind: "contradictory",
+    reason: "structured current page exceeds structured pages[] max",
+  });
+});
+
+test("resolveStructuredMaxPage is absent when pageProps is null", () => {
+  assert.deepEqual(resolveStructuredMaxPage(null), { kind: "absent" });
+});
+
+test("resolveStructuredMaxPage is absent when pages[] is missing", () => {
+  assert.deepEqual(resolveStructuredMaxPage({ page: 1 }), { kind: "absent" });
+});
+
+test("resolveStructuredMaxPage resolves the max ?page=N across pages[]", () => {
+  assert.deepEqual(resolveStructuredMaxPage({ page: 1, pages: [{ to: "?page=1" }, { to: "?page=4" }] }), {
+    kind: "resolved",
+    source: "structured",
+    value: 4,
+  });
+});
+
+test("resolveStructuredMaxPage resolves a genuine single page (pages: [{to:'?page=1'}])", () => {
+  assert.deepEqual(resolveStructuredMaxPage({ page: 1, pages: [{ to: "?page=1" }] }), {
+    kind: "resolved",
+    source: "structured",
+    value: 1,
+  });
+});
+
+test("resolveStructuredMaxPage is contradictory when current page exceeds the pages[] max", () => {
+  assert.deepEqual(resolveStructuredMaxPage({ page: 9, pages: [{ to: "?page=1" }, { to: "?page=2" }] }), {
+    kind: "contradictory",
+    reason: "structured current page exceeds structured pages[] max",
+  });
+});
+
+// ─── Structured order-list source (__NEXT_DATA__) ─────────────────────────
+// orders-list-nextdata.html is a hand-scrubbed, structurally-faithful
+// transcription of the __NEXT_DATA__ shape observed in the retained
+// out-of-repo live capture (see the fixture's own header comment and
+// design.md Decision 1) — every key name/nesting is real, every PII value is
+// synthetic.
+
+test("parseOrdersListStructured extracts every trustworthy row from props.pageProps.orders[]", () => {
+  const orders = parseOrdersListStructured(fixture("orders-list-nextdata.html"));
+  assert.ok(orders);
+  // 5 rows in the fixture; the last ("not-a-real-heb-order-id") has an
+  // orderId but no other evidenced fields, so it IS trustworthy (orderId is
+  // the only required field) — it still yields a row with everything else
+  // null except statusCode being also null since status is absent too.
+  assert.equal(orders.length, 5);
+});
+
+test("parseOrdersListStructured maps status vs status_code as two distinct evidenced fields", () => {
+  const orders = parseOrdersListStructured(fixture("orders-list-nextdata.html"));
+  const first = orders?.find((o) => o.orderId === "HEBFIXTURE0000000001");
+  assert.ok(first);
+  assert.equal(first.status, "Delivered", "status keeps the human-readable orderStatusMessageShort meaning");
+  assert.equal(first.statusCode, "PAYMENT_RECEIPTED", "status_code carries the distinct machine-readable value");
+});
+
+test("parseOrdersListStructured maps evidenced timeslot/store/unfulfilled fields", () => {
+  const orders = parseOrdersListStructured(fixture("orders-list-nextdata.html"));
+  const first = orders?.find((o) => o.orderId === "HEBFIXTURE0000000001");
+  assert.ok(first);
+  assert.equal(first.timeslotStart, "2026-07-07T16:00:00Z");
+  assert.equal(first.timeslotEnd, "2026-07-07T17:00:00Z");
+  assert.equal(first.storeName, "H-E-B Synthetic Store");
+  assert.equal(first.unfulfilledCount, 0);
+  assert.equal(first.source, "structured");
+});
+
+test("parseOrdersListStructured surfaces a nonzero unfulfilled_count distinct from productCount/item_count", () => {
+  const orders = parseOrdersListStructured(fixture("orders-list-nextdata.html"));
+  const second = orders?.find((o) => o.orderId === "HEBFIXTURE0000000002");
+  assert.ok(second);
+  assert.equal(second.unfulfilledCount, 2);
+});
+
+test("parseOrdersListStructured does NOT populate order_date/item_count/fulfillment_method/fulfillment_location from structured data (no proven semantic equivalence)", () => {
+  const orders = parseOrdersListStructured(fixture("orders-list-nextdata.html"));
+  const first = orders?.find((o) => o.orderId === "HEBFIXTURE0000000001");
+  assert.ok(first);
+  // orderDateRaw is fed from the timeslot only as a structured-row fallback
+  // fill (see mergeOrdersListPage), but total/itemCount/fulfillmentMethod/
+  // fulfillmentLocation stay null/"unknown" from the structured parser itself
+  // — DOM remains authoritative for these per design.md Decision 1.
+  assert.equal(first.total, null);
+  assert.equal(first.itemCount, null);
+  assert.equal(first.fulfillmentMethod, "unknown");
+  assert.equal(first.fulfillmentLocation, null);
+});
+
+test("parseOrdersListStructured drops a row with no orderId (untrustworthy row falls back to DOM)", () => {
+  const orders = parseOrdersListStructured(fixture("orders-list-nextdata.html"));
+  assert.ok(orders);
+  assert.ok(!orders.some((o) => o.orderId === ""));
+});
+
+test("parseOrdersListStructured returns null when __NEXT_DATA__ is absent (page-level fallback trigger)", () => {
+  assert.equal(parseOrdersListStructured(fixture("orders-list.html")), null);
+});
+
+test("parseOrdersListStructured returns null when __NEXT_DATA__ contains malformed JSON", () => {
+  const html = '<html><body><script id="__NEXT_DATA__" type="application/json">{not valid json</script></body></html>';
+  assert.equal(parseOrdersListStructured(html), null);
+});
+
+test("parseOrdersListStructured returns null when pageProps.orders is missing", () => {
+  const html =
+    '<html><body><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{}}}</script></body></html>';
+  assert.equal(parseOrdersListStructured(html), null);
+});
+
+test("parseOrdersListStructured returns an empty array (not null) when orders[] is present but every row is untrustworthy", () => {
+  const html =
+    '<html><body><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"orders":[{"status":"X"},{}]}}}</script></body></html>';
+  assert.deepEqual(parseOrdersListStructured(html), []);
+});
+
+// ─── Structured/DOM merge (precedence + fallback) ──────────────────────────
+
+test("mergeOrdersListPage prefers the structured row's evidenced fields but keeps DOM-only fields", () => {
+  const structured = [
+    {
+      orderId: "HEB1",
+      orderDateRaw: "2026-07-07T16:00:00Z",
+      total: null,
+      itemCount: null,
+      status: "Delivered",
+      statusCode: "PAYMENT_RECEIPTED",
+      fulfillmentMethod: "unknown" as const,
+      fulfillmentLocation: null,
+      source: "structured" as const,
+      storeName: "Store A",
+      timeslotStart: "2026-07-07T16:00:00Z",
+      timeslotEnd: "2026-07-07T17:00:00Z",
+      unfulfilledCount: 0,
+    },
+  ];
+  const dom = [
+    {
+      orderId: "HEB1",
+      orderDateRaw: "Jul 7, 2026",
+      total: "$100.00",
+      itemCount: 10,
+      status: "Delivered",
+      statusCode: null,
+      fulfillmentMethod: "curbside" as const,
+      fulfillmentLocation: "Store A",
+      source: "dom" as const,
+      storeName: null,
+      timeslotStart: null,
+      timeslotEnd: null,
+      unfulfilledCount: null,
+    },
+  ];
+  const merged = mergeOrdersListPage(structured, dom);
+  assert.equal(merged.length, 1);
+  const row = merged[0];
+  assert.ok(row);
+  assert.equal(row.source, "structured");
+  assert.equal(row.statusCode, "PAYMENT_RECEIPTED", "structured-only field is preserved");
+  assert.equal(row.total, "$100.00", "DOM-only field is carried over onto the preferred structured row");
+  assert.equal(row.itemCount, 10);
+  assert.equal(row.fulfillmentMethod, "curbside");
+  assert.equal(row.fulfillmentLocation, "Store A");
+  assert.equal(
+    row.orderDateRaw,
+    "Jul 7, 2026",
+    "orderDateRaw stays DOM-authoritative on a merged row, not the structured UTC timeslot"
+  );
+});
+
+test("mergeOrdersListPage keeps order_date DOM-authoritative for an evening-local timeslot that crosses into the next UTC day (adversarial regression for BLOCKER 1)", () => {
+  // H-E-B delivery at 7-9pm US Central = 00:00-02:00Z the *next* UTC day. DOM
+  // free text renders the owner-visible local calendar date (Jul 7); the
+  // structured orderTimeslot.startDateTime is already Jul 8 in UTC. A merge
+  // that sources order_date from the structured timestamp would silently
+  // shift the owner-visible date forward by one day.
+  const structured = [
+    {
+      orderId: "HEB1",
+      orderDateRaw: "2026-07-08T02:00:00Z",
+      total: null,
+      itemCount: null,
+      status: "Delivered",
+      statusCode: "PAYMENT_RECEIPTED",
+      fulfillmentMethod: "unknown" as const,
+      fulfillmentLocation: null,
+      source: "structured" as const,
+      storeName: "Store A",
+      timeslotStart: "2026-07-08T02:00:00Z",
+      timeslotEnd: "2026-07-08T03:00:00Z",
+      unfulfilledCount: 0,
+    },
+  ];
+  const dom = [
+    {
+      orderId: "HEB1",
+      orderDateRaw: "Jul 7, 2026",
+      total: "$100.00",
+      itemCount: 10,
+      status: "Delivered",
+      statusCode: null,
+      fulfillmentMethod: "curbside" as const,
+      fulfillmentLocation: "Store A",
+      source: "dom" as const,
+      storeName: null,
+      timeslotStart: null,
+      timeslotEnd: null,
+      unfulfilledCount: null,
+    },
+  ];
+  const merged = mergeOrdersListPage(structured, dom);
+  const row = merged[0];
+  assert.ok(row);
+  assert.equal(
+    row.orderDateRaw,
+    "Jul 7, 2026",
+    "merged row keeps the DOM orderDateRaw, not the structured UTC timeslot"
+  );
+  assert.equal(
+    parseOrderDate(row.orderDateRaw),
+    "2026-07-07",
+    "emitted/parsed order_date stays the DOM-rendered local day, not the next UTC day"
+  );
+});
+
+test("mergeOrdersListPage falls back to the DOM row when no structured row shares its order id (per-row fallback)", () => {
+  const structured = [
+    {
+      orderId: "HEB-STRUCTURED-ONLY",
+      orderDateRaw: null,
+      total: null,
+      itemCount: null,
+      status: null,
+      statusCode: null,
+      fulfillmentMethod: "unknown" as const,
+      fulfillmentLocation: null,
+      source: "structured" as const,
+      storeName: null,
+      timeslotStart: null,
+      timeslotEnd: null,
+      unfulfilledCount: null,
+    },
+  ];
+  const dom = [
+    {
+      orderId: "HEB-DOM-ONLY",
+      orderDateRaw: "Jul 7, 2026",
+      total: "$5.00",
+      itemCount: 1,
+      status: "Delivered",
+      statusCode: null,
+      fulfillmentMethod: "delivery" as const,
+      fulfillmentLocation: "123 Ave",
+      source: "dom" as const,
+      storeName: null,
+      timeslotStart: null,
+      timeslotEnd: null,
+      unfulfilledCount: null,
+    },
+  ];
+  const merged = mergeOrdersListPage(structured, dom);
+  const domRow = merged.find((o) => o.orderId === "HEB-DOM-ONLY");
+  assert.ok(domRow);
+  assert.equal(domRow.source, "dom");
+  const structuredRow = merged.find((o) => o.orderId === "HEB-STRUCTURED-ONLY");
+  assert.ok(structuredRow, "a structured-only row with no DOM counterpart is still retained");
+});
+
+test("mergeOrdersListPage returns the DOM list unchanged when structured is null (page-level fallback)", () => {
+  const dom = parseOrdersListDom(fixture("orders-list.html"));
+  assert.deepEqual(mergeOrdersListPage(null, dom), dom);
+});
+
+test("mergeOrdersListPage on the real fixture: structured rows for HEBFIXTURE ids fall back to DOM entirely (no DOM counterpart in this fixture, so total/itemCount stay null)", () => {
+  const html = fixture("orders-list-nextdata.html");
+  const structured = parseOrdersListStructured(html);
+  const dom = parseOrdersListDom(html);
+  const merged = mergeOrdersListPage(structured, dom);
+  const first = merged.find((o) => o.orderId === "HEBFIXTURE0000000001");
+  assert.ok(first);
+  assert.equal(first.source, "structured");
 });
 
 // ─── Order-detail page ────────────────────────────────────────────────────

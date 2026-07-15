@@ -7,7 +7,7 @@ import {
   isFallbackConnectionLabel,
 } from "@pdpp/operator-ui/lib/connector-display";
 import Link from "next/link";
-import { notFound } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
 import {
   canonicalConnectorKey,
   manualUploadSetupFromManifest,
@@ -57,6 +57,7 @@ import {
   type StreamSummary,
 } from "../../lib/rs-client.ts";
 import {
+  isSetupInProgressConnector,
   projectSourceActionability,
   type SourceStreamOwnerActionAvailability,
 } from "../../lib/source-actionability.ts";
@@ -324,6 +325,19 @@ async function loadConnectorPageModel(routeId: string): Promise<ConnectorPageMod
   const [summary, manifests] = await Promise.all([resolveConnectionForRecordsRoute(routeId), listConnectorManifests()]);
   if (!summary) {
     notFound();
+  }
+  // A draft connection has no health/coverage/schedule evidence to render on
+  // this detail page yet — its one durable status surface is
+  // `/connect/status/:id`, which already resolves `draft` for both
+  // static-secret and browser-enrollment-shell setup. Redirect here rather
+  // than rendering a half-populated page, so direct/bookmarked navigation to
+  // a fresh connection's `/sources/:id` lands the owner on the correct
+  // "Continue setup" surface instead of a misleading empty detail view. Use
+  // the resolved `connection_id`, not the raw route segment: `routeId` may be
+  // a connector-key fallback (e.g. `/sources/gmail`), which setup-status does
+  // not accept. See fix-pending-connection-discovery design.
+  if (isSetupInProgressConnector(summary)) {
+    redirect(`/connect/status/${encodeURIComponent(summary.connection_id)}`);
   }
 
   const connectorId = summary.connector_id;

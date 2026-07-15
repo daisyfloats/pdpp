@@ -9,9 +9,11 @@ import type {
 } from "./ref-client.ts";
 import {
   hasPrimaryOwnerLocalDeviceRemediation,
+  isSetupInProgressConnector,
   primaryOwnerActionRemediation,
   primaryRequiredAction,
   projectSourceActionability,
+  SETUP_IN_PROGRESS_CTA_LABEL,
   SOURCE_WORK_GROUP_COPY,
   sourceAttentionHeadline,
   sourceWorkFromConnectors,
@@ -86,6 +88,22 @@ function connector(overrides: Partial<RefConnectorSummary> = {}): RefConnectorSu
     total_records: 0,
     ...overrides,
   } as RefConnectorSummary;
+}
+
+/** A draft connection: `owner_state.resolver === "setup_in_progress"`, no verdict evidence yet. */
+function draftConnector(overrides: Partial<RefConnectorSummary> = {}): RefConnectorSummary {
+  return connector({
+    connection_id: "cin_draft",
+    owner_state: {
+      evidence_as_of: null,
+      owner_of_state: "owner",
+      posture: "observed",
+      resolver: "setup_in_progress",
+    },
+    rendered_verdict: null,
+    status: "draft",
+    ...overrides,
+  });
 }
 
 test("source actionability treats device-local owner recovery as owner-required navigation work", () => {
@@ -372,6 +390,82 @@ test("source actionability resolves per-stream owner action availability from ac
   assert.equal(actionability.ownerActionByStream.messages, true);
   assert.equal(actionability.ownerActionByStream.threads, false);
   assert.equal(actionability.ownerActionByStream.profiles, false);
+});
+
+// ─── setup_in_progress (draft connection) projection ───────────────────────
+
+test("isSetupInProgressConnector reads the server owner_state.resolver, not raw status, when both are present", () => {
+  // owner_state is the closed source of truth (owner-state.ts); a reference
+  // build that sends a stale/absent owner_state falls back to raw status.
+  assert.equal(isSetupInProgressConnector(draftConnector()), true);
+  assert.equal(
+    isSetupInProgressConnector(draftConnector({ owner_state: null, status: "draft" })),
+    true,
+    "falls back to raw status when owner_state is absent (older reference build)"
+  );
+  assert.equal(
+    isSetupInProgressConnector(
+      connector({
+        owner_state: { evidence_as_of: null, owner_of_state: "owner", posture: "observed", resolver: "healthy" },
+        status: "active",
+      })
+    ),
+    false
+  );
+});
+
+test("source actionability projects a draft connection as needs-you setup_in_progress, not the (absent) verdict", () => {
+  const actionability = projectSourceActionability(draftConnector());
+
+  assert.equal(actionability.revoked, false);
+  assert.equal(actionability.renderedStatus.kind, "pending");
+  assert.equal(actionability.renderedStatus.label, "Setup in progress");
+  assert.equal(actionability.renderedStatus.tone, "muted");
+  assert.equal(actionability.nextAction?.label, SETUP_IN_PROGRESS_CTA_LABEL);
+  assert.equal(actionability.primaryAction, null);
+  assert.equal(actionability.primaryVerdictAction?.cta, SETUP_IN_PROGRESS_CTA_LABEL);
+  assert.equal(actionability.primaryVerdictAction?.ownerRunnable, true);
+  assert.equal(actionability.ownerActionCue?.label, SETUP_IN_PROGRESS_CTA_LABEL);
+  assert.equal(actionability.ownerActionByStream.messages, undefined);
+  assert.equal(actionability.failureSummary, null);
+  assert.equal(actionability.work?.group, "needsOwner");
+  assert.equal(actionability.work?.actionLabel, SETUP_IN_PROGRESS_CTA_LABEL);
+  assert.equal(actionability.work?.statusLabel, "needs you");
+});
+
+test("source actionability: revoked outranks draft — a revoked connection never reads as setup_in_progress", () => {
+  const actionability = projectSourceActionability(
+    draftConnector({ status: "revoked", revoked_at: "2026-07-10T00:00:00Z" })
+  );
+
+  assert.equal(actionability.revoked, true);
+  assert.equal(actionability.renderedStatus.kind, "revoked");
+  assert.notEqual(actionability.renderedStatus.kind, "pending");
+  assert.equal(actionability.work, null);
+});
+
+test("source actionability: a non-draft connection with real verdict evidence is never treated as setup_in_progress", () => {
+  const actionability = projectSourceActionability(connector());
+
+  assert.equal(isSetupInProgressConnector(connector()), false);
+  assert.notEqual(actionability.renderedStatus.kind, "pending");
+  assert.notEqual(actionability.nextAction?.label, SETUP_IN_PROGRESS_CTA_LABEL);
+});
+
+test("sourceWorkFromConnectors puts a draft in needsOwner and counts it in the needs-you headline", () => {
+  const groups = sourceWorkFromConnectors([
+    draftConnector(),
+    connector({
+      connection_id: "cin_healthy",
+      rendered_verdict: verdict({ channel: "calm", pill: { label: "Healthy", tone: "green" }, required_actions: [] }),
+    }),
+  ]);
+
+  assert.deepEqual(
+    groups.needsOwner.map((item) => item.routeId),
+    ["cin_draft"]
+  );
+  assert.equal(sourceAttentionHeadline(groups).needsYou, 1);
 });
 
 test("source actionability skips revoked connections by status or timestamp", () => {

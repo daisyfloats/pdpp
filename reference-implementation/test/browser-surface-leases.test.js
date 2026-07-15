@@ -61,6 +61,56 @@ function manager(options = {}) {
   };
 }
 
+// Ported from @opendatalabs/remote-surface's own
+// `src/leases/surface-lease-manager.test.ts` (commit closing the
+// account-isolation gap — see the package's dynamic-mode capacity-pressure
+// reclaim and account-isolation regressions). Kept minimal: only the pieces
+// `FakeBrowserSurfaceAllocator` needs for the three ported scenarios below.
+class FakeBrowserSurfaceAllocator {
+  #surfaces = new Map();
+
+  async ensureSurface(request) {
+    const surface = this.#surfaces.get(request.surfaceId) ?? {
+      surface_id: request.surfaceId,
+      backend: "neko",
+      profile_key: request.profileKey,
+      connector_id: request.connectorId,
+      cdp_url: "",
+      stream_base_url: "",
+      health: "starting",
+      created_at: "2026-05-12T12:00:00.000Z",
+      last_used_at: "2026-05-12T12:00:00.000Z",
+      ...(request.accountKey ? { account_key: request.accountKey } : {}),
+      container_id: `container_${request.surfaceId}`,
+    };
+    this.#surfaces.set(request.surfaceId, surface);
+    return surface;
+  }
+
+  async getSurfaceStatus(surfaceId) {
+    return this.#surfaces.get(surfaceId) ?? null;
+  }
+
+  async stopSurface() {
+    return null;
+  }
+
+  async listSurfaces() {
+    return [...this.#surfaces.values()];
+  }
+
+  setReady(surfaceId) {
+    const surface = this.#surfaces.get(surfaceId);
+    assert.ok(surface);
+    this.#surfaces.set(surfaceId, {
+      ...surface,
+      cdp_url: `http://${surfaceId}:9222`,
+      stream_base_url: `http://${surfaceId}:8080`,
+      health: "ready",
+    });
+  }
+}
+
 test("compatible idle surface is leased and projected for connector launch", () => {
   const initialSurfaces = [
     {
@@ -207,51 +257,159 @@ test("concurrent final-slot acquisition cannot exceed cap", async () => {
   assert.equal(leases.listSurfaces().length, 1);
 });
 
-test("priority then FIFO determines release pump ordering", () => {
-  const ctx = manager();
+// The three tests below replace a single 0.3.0-era "priority then FIFO
+// determines release pump ordering" test that asserted release-time
+// promotion across three *different* `accountKey`s on one static surface.
+// Under 0.3.1's account-isolation contract that scenario is not just
+// outdated, it is impossible to express honestly through the public API:
+// `#findPendingDuplicate` collapses same-(connector,profile,account,subject)
+// pending acquires into one lease (proven below), and a released surface's
+// `account_key` now gates which queued lease can reuse it (also proven
+// below), so a single static surface released by an account-less lease can
+// never promote a queued lease for a *different* account — there is nowhere
+// left for that lease to go but to keep waiting. Contorting the input
+// (fabricating distinct connector ids to dodge the dedupe, or omitting
+// accountKey to dodge isolation) would just re-encode the pre-isolation
+// behavior under a different name.
+//
+// Ported from @opendatalabs/remote-surface's own
+// `src/leases/surface-lease-manager.test.ts` (the commit that closed the
+// account-isolation gap replaced its own now-obsolete FIFO test the same
+// way — priority/FIFO is proven in dynamic mode via the capacity-pressure
+// reclaim path, and two new tests pin account isolation directly). Verified
+// against the installed `@opendatalabs/remote-surface@0.3.1` package before
+// porting.
+test("capacity-full request queues and reclaim-driven pump promotes by priority then FIFO", async () => {
+  // surfaceCap 1, dynamic mode: `first` occupies the only slot. Releasing it
+  // leaves the surface idle but still counted against the cap (see
+  // #surfaceConsumesCapacity — only "unhealthy"/"stopping" surfaces are
+  // excluded), so freeing the slot for a *different* profile goes through
+  // the capacity-pressure reclaim path, which is exactly the mechanism this
+  // exercises.
+  const ctx = manager({ config: { surfaceMode: "dynamic", staticProfileKey: undefined, surfaceCap: 1 } });
   const { manager: leases } = ctx;
 
   const first = leases.acquire({ connectorId: "chatgpt", runId: "run_1", profileKey: "chatgpt" });
-  const lowA = leases.acquire({
-    connectorId: "chatgpt",
-    runId: "run_low_a",
-    profileKey: "chatgpt",
-    accountKey: "account_a",
-    priorityClass: "scheduled_refresh",
-  });
+  const allocator = new FakeBrowserSurfaceAllocator();
+  await leases.ensureStartingSurfaceReady({ leaseId: first.lease.lease_id, allocator });
+  assert.ok(first.lease.surface_id);
+  allocator.setReady(first.lease.surface_id);
+  const readyFirst = await leases.ensureStartingSurfaceReady({ leaseId: first.lease.lease_id, allocator });
+  const released = leases.release({ leaseId: readyFirst.lease.lease_id, fencingToken: readyFirst.lease.fencing_token });
+  assert.equal(released.released, true);
+  assert.equal(leases.getSurface(first.lease.surface_id ?? "")?.health, "ready");
+
+  // Distinct profile_key (not distinct account_key) keeps `low`/`high` from
+  // being coalesced as pending duplicates of each other, without relying on
+  // cross-account surface sharing (accounts are isolated — see the tests
+  // below). Neither is compatible with the idle `first` surface (different
+  // profile_key), so both queue on capacity_full.
+  const low = leases.acquire({ connectorId: "chatgpt", runId: "run_low", profileKey: "profile_low" });
   ctx.advance(1);
   const high = leases.acquire({
     connectorId: "chatgpt",
     runId: "run_high",
-    profileKey: "chatgpt",
-    accountKey: "account_b",
+    profileKey: "profile_high",
     priorityClass: "owner_interactive",
   });
-  ctx.advance(1);
-  const lowB = leases.acquire({
-    connectorId: "chatgpt",
-    runId: "run_low_b",
-    profileKey: "chatgpt",
-    accountKey: "account_c",
-    priorityClass: "scheduled_refresh",
-  });
-
-  const releasedFirst = leases.release({ leaseId: first.lease.lease_id, fencingToken: first.lease.fencing_token });
-  const releasedHigh = leases.release({
-    leaseId: releasedFirst.promoted.lease_id,
-    fencingToken: releasedFirst.promoted.fencing_token,
-  });
-  const releasedLowA = leases.release({
-    leaseId: releasedHigh.promoted.lease_id,
-    fencingToken: releasedHigh.promoted.fencing_token,
-  });
-
-  assert.equal(lowA.lease.status, "waiting_for_browser_surface");
+  assert.equal(low.lease.status, "waiting_for_browser_surface");
   assert.equal(high.lease.status, "waiting_for_browser_surface");
-  assert.equal(lowB.lease.status, "waiting_for_browser_surface");
-  assert.equal(releasedFirst.promoted?.run_id, "run_high");
-  assert.equal(releasedHigh.promoted?.run_id, "run_low_a");
-  assert.equal(releasedLowA.promoted?.run_id, "run_low_b");
+
+  // `high` (owner_interactive) outranks `low` (scheduled_refresh), so the
+  // reclaim planner must pick `high`'s lease as the one to serve, and
+  // completing that reclaim must promote `high`, not `low`, even though
+  // `low` queued first.
+  const planned = leases.planCapacityPressureReclaim(high.lease.lease_id);
+  assert.equal(planned?.surface_id, first.lease.surface_id);
+  const reclaimed = leases.completeCapacityPressureReclaim(planned?.surface_id ?? "");
+
+  assert.equal(reclaimed.promoted?.run_id, "run_high");
+  assert.equal(reclaimed.promoted?.status, "starting_surface");
+  assert.notEqual(reclaimed.promoted?.surface_id, first.lease.surface_id);
+  assert.equal(leases.getLease(low.lease.lease_id)?.status, "waiting_for_browser_surface");
+});
+
+test("account isolation: same profile and subject with distinct non-null account_key does not dedupe at acquire", () => {
+  const { manager: leases } = manager({ config: { surfaceMode: "dynamic", staticProfileKey: undefined, surfaceCap: 2 } });
+
+  const accountA = leases.acquire({
+    connectorId: "chatgpt",
+    runId: "run_a",
+    profileKey: "chatgpt",
+    surfaceSubjectId: "owner_1",
+    accountKey: "account_a",
+  });
+  const accountB = leases.acquire({
+    connectorId: "chatgpt",
+    runId: "run_b",
+    profileKey: "chatgpt",
+    surfaceSubjectId: "owner_1",
+    accountKey: "account_b",
+  });
+
+  // Same profile_key and same surface_subject_id, only account_key differs.
+  // These must be treated as two distinct pending requests, not collapsed
+  // into a single duplicate lease.
+  assert.notEqual(accountA.lease.lease_id, accountB.lease.lease_id);
+  assert.equal(accountB.duplicateOf, undefined);
+  assert.equal(accountA.lease.status, "starting_surface");
+  assert.equal(accountB.lease.status, "starting_surface");
+  assert.notEqual(accountA.lease.surface_id, accountB.lease.surface_id);
+});
+
+test("account isolation: idle surface from one account is never reused by a same-profile-and-subject lease from another account", async () => {
+  const ctx = manager({ config: { surfaceMode: "dynamic", staticProfileKey: undefined } });
+  const { manager: leases } = ctx;
+
+  const first = leases.acquire({
+    connectorId: "chatgpt",
+    runId: "run_1",
+    profileKey: "chatgpt",
+    surfaceSubjectId: "owner_1",
+    accountKey: "account_a",
+  });
+  const allocator = new FakeBrowserSurfaceAllocator();
+  await leases.ensureStartingSurfaceReady({ leaseId: first.lease.lease_id, allocator });
+  assert.ok(first.lease.surface_id);
+  allocator.setReady(first.lease.surface_id);
+  const readyFirst = await leases.ensureStartingSurfaceReady({ leaseId: first.lease.lease_id, allocator });
+  assert.equal(readyFirst.surface?.account_key, "account_a");
+
+  const otherAccount = leases.acquire({
+    connectorId: "chatgpt",
+    runId: "run_2",
+    profileKey: "chatgpt",
+    surfaceSubjectId: "owner_1",
+    accountKey: "account_b",
+  });
+  // Same profile_key and surface_subject_id as `first`, only account_key
+  // differs — must queue as its own lease (not dedupe against `first`) and
+  // must observe capacity as full rather than being held as compatible.
+  assert.notEqual(otherAccount.lease.lease_id, first.lease.lease_id);
+  assert.equal(otherAccount.duplicateOf, undefined);
+  assert.equal(otherAccount.lease.status, "waiting_for_browser_surface");
+  assert.equal(otherAccount.lease.wait_reason, "capacity_full");
+
+  const released = leases.release({ leaseId: readyFirst.lease.lease_id, fencingToken: readyFirst.lease.fencing_token });
+
+  // Capacity is now idle, but the idle surface belongs to account_a. It must
+  // never be handed to a queued lease for account_b even though profile_key
+  // and surface_subject_id both match — this is the account-isolation
+  // guarantee itself: a released surface never promotes a queued lease for
+  // a different account.
+  assert.equal(released.promoted, undefined);
+  assert.equal(leases.getLease(otherAccount.lease.lease_id)?.status, "waiting_for_browser_surface");
+  assert.equal(leases.listSurfaces()[0]?.active_lease_id, undefined);
+
+  const sameAccountReacquire = leases.acquire({
+    connectorId: "chatgpt",
+    runId: "run_3",
+    profileKey: "chatgpt",
+    surfaceSubjectId: "owner_1",
+    accountKey: "account_a",
+  });
+  assert.equal(sameAccountReacquire.lease.status, "leased");
+  assert.equal(sameAccountReacquire.lease.surface_id, first.lease.surface_id);
 });
 
 test("restart reconciliation keeps active leased run intact", () => {

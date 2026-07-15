@@ -25,6 +25,7 @@ import {
   exploreHrefFor,
   formatSchedule,
   manualUploadHrefForSource,
+  sourceDetailHrefFor,
   toSourceInstanceView,
   toSourcesView,
 } from "./sources-view-model.ts";
@@ -705,6 +706,62 @@ test("toSourceInstanceView keeps connector type when the source title does not i
 test("toSourceInstanceView links the detail page, never a raw action target", () => {
   const view = toSourceInstanceView(summary({ connection_id: "conn x/y" }));
   assert.equal(view.detailHref, "/sources/conn%20x%2Fy");
+});
+
+// ─── draft (setup_in_progress) connection routing ──────────────────────────
+
+function draftSummary(partial: Partial<RefConnectorSummary> = {}): RefConnectorSummary {
+  return summary({
+    owner_state: {
+      evidence_as_of: null,
+      owner_of_state: "owner",
+      posture: "observed",
+      resolver: "setup_in_progress",
+    },
+    rendered_verdict: null,
+    status: "draft",
+    ...partial,
+  });
+}
+
+test("sourceDetailHrefFor routes a draft connection to /connect/status/:id, not /sources/:id", () => {
+  assert.equal(sourceDetailHrefFor("conn_1", draftSummary()), "/connect/status/conn_1");
+  assert.equal(sourceDetailHrefFor("conn_1", summary()), "/sources/conn_1");
+});
+
+test("toSourceInstanceView projects a draft connection as pending, links /connect/status/:id, and offers Continue setup", () => {
+  const view = toSourceInstanceView(draftSummary());
+  assert.equal(view.detailHref, "/connect/status/conn_1");
+  assert.equal(view.status.kind, "pending");
+  assert.equal(view.status.label, "Setup in progress");
+  assert.equal(view.revoked, false);
+  // `nextAction` is null for an owner-runnable primaryVerdictAction by design
+  // (`toSourceInstanceView`'s nextAction/primaryVerdictAction split, mirrored
+  // from `toSourceInstanceView` above) — the passport foot renders
+  // `primaryVerdictAction` for this case, not `nextAction`.
+  assert.equal(view.nextAction, null);
+  assert.equal(view.ownerActionCue?.label, "Continue setup");
+  assert.equal(view.primaryVerdictAction?.cta, "Continue setup");
+  assert.equal(view.primaryVerdictAction?.ownerRunnable, true);
+});
+
+test("toSourceInstanceView: a revoked-and-draft row (should not arise in practice) still resolves one consistent status, never a fabricated healthy read", () => {
+  // owner-state.ts guarantees `retired` (revoked) outranks `setup_in_progress`
+  // server-side, and `updateStatus` sets `status='revoked'` + `revoked_at`
+  // together, so a real `status:'draft'` + `revoked_at` row cannot arise
+  // (independent-report Adversarial check, "Revoked/draft state precedence").
+  // This fixture forces the inconsistent combination anyway to pin the
+  // client's actual behavior rather than assume it: `isRevokedConnector`
+  // reads `status`/`revoked_at` directly and wins the `view.revoked` +
+  // `view.status.kind` fields, but `sourceDetailHrefFor` keys only off
+  // `owner_state.resolver` (this fixture's forced "setup_in_progress"), so
+  // the href does NOT independently re-check revoked. On real data these two
+  // signals never disagree; if that guarantee ever breaks, this test is the
+  // one that will start failing instead of silently drifting.
+  const view = toSourceInstanceView(draftSummary({ status: "revoked", revoked_at: "2026-07-10T00:00:00Z" }));
+  assert.equal(view.revoked, true);
+  assert.equal(view.status.kind, "revoked");
+  assert.equal(view.detailHref, "/connect/status/conn_1");
 });
 
 test("toSourcesView disambiguates duplicate unnamed connections without exposing ids", () => {

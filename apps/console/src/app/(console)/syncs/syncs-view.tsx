@@ -29,6 +29,7 @@ import { SOURCE_WORK_GROUP_COPY } from "../lib/source-actionability.ts";
 import type {
   DuplicateSyncGroup,
   FailureCard,
+  PendingSetupCard,
   SyncGroup,
   SyncRhythmTick,
   SyncRow,
@@ -133,6 +134,31 @@ function FailureCardPanel({ card }: { card: FailureCard }) {
         {summary.cta === "wait" ? (
           <Caption className="rr-fix__waiting">{summary.actionLabel ?? "No action needed"}</Caption>
         ) : null}
+      </div>
+    </section>
+  );
+}
+
+/**
+ * Card for a draft connection awaiting its first credential capture / ingest.
+ * Rendered above the failure-card sections (same "needs you" tier, but a
+ * distinct shape — no `FailureSummary`, since the connection has never had a
+ * run to derive one from) so a freshly created connection is discoverable on
+ * Syncs immediately, not only after it starts failing or succeeding.
+ */
+function PendingSetupCardPanel({ card }: { card: PendingSetupCard }) {
+  return (
+    <section className="rr-fix" data-source-work="needsOwner" data-testid="syncs-pending-setup-card">
+      <div className="rr-fix__body">
+        <h3 className="rr-fix__title">{card.name} — setup in progress</h3>
+        <p className="rr-fix__expl">Finish connecting this source to start its first sync.</p>
+      </div>
+      <div className="rr-fix__act">
+        <Link href={card.continueHref} prefetch={false}>
+          <IcButton size="sm" variant="human">
+            Continue setup
+          </IcButton>
+        </Link>
       </div>
     </section>
   );
@@ -373,6 +399,20 @@ export function SyncsView({ model, seeded = false }: { model: SyncsViewModel; se
       </header>
 
       <HealthBandStrip band={model.band} />
+
+      {model.pendingSetupCards.length > 0 ? (
+        <section className="rr-sync__fix-section" data-source-work="needsOwner">
+          <div className="rr-sync__fix-section-head">
+            <h2 className="rr-sync__fix-section-title">{SOURCE_WORK_GROUP_COPY.needsOwner.label}</h2>
+            <Caption>{SOURCE_WORK_GROUP_COPY.needsOwner.note}</Caption>
+          </div>
+          <div className="rr-sync__fix-section-cards">
+            {model.pendingSetupCards.map((card) => (
+              <PendingSetupCardPanel card={card} key={card.connectionId} />
+            ))}
+          </div>
+        </section>
+      ) : null}
 
       {model.failureCards.length > 0 ? (
         <div className="rr-sync__fixes">

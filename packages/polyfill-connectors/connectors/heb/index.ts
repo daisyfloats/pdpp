@@ -19,7 +19,8 @@
 
 import pRetry from "p-retry";
 import type { Page } from "playwright";
-import { ensureHebSession } from "../../src/auto-login/heb.ts";
+import { ensureHebSession, probeHebSession } from "../../src/auto-login/heb.ts";
+import { manualAction } from "../../src/browser-handoff.ts";
 import {
   type BrowserCollectContext,
   buildDetailGap,
@@ -36,13 +37,15 @@ import {
   diagnoseEmptyListPage,
   isIncapsulaBlocked,
   looksLoggedOut,
-  parseMaxPage,
+  mergeOrdersListPage,
   parseOrderDate,
   parseOrderDetailDom,
   parseOrdersListDom,
+  parseOrdersListStructured,
+  resolveMaxPage,
 } from "./parsers.ts";
 import { listPageOrderShape, validateRecord } from "./schemas.ts";
-import type { ListPageDiagnostics, ListPageOrder, OrderDetail } from "./types.ts";
+import type { ListPageDiagnostics, ListPageOrder, MaxPageResolution, OrderDetail } from "./types.ts";
 
 const SESSION_COOKIE_RE = /session|hebuser|heb-session/;
 const NAV_TIMEOUT_MS = 30_000;
@@ -61,10 +64,35 @@ const MAX_DETAIL_ATTEMPTS_PER_RUN = 100;
 // (design doc "Collector plan" §4).
 const CHECKPOINT_OVERLAP_DAYS = 60;
 const MS_PER_DAY = 86_400_000;
+// Bounded polite delay after a successful mid-run repair re-probe, before
+// retrying the one affected detail (design.md Decision 4). Reuses the same
+// jitter shape as hydrationWait rather than inventing a second constant pair.
+const REPAIR_RETRY_DELAY_MIN_MS = 1500;
+const REPAIR_RETRY_DELAY_MAX_MS = 2500;
 
 async function hydrationWait(): Promise<void> {
   const jitter = HYDRATION_WAIT_MIN_MS + Math.random() * (HYDRATION_WAIT_MAX_MS - HYDRATION_WAIT_MIN_MS);
   await politeDelay(jitter);
+}
+
+/**
+ * Read the run's trigger-kind/automation-mode metadata (the same
+ * `PDPP_RUN_TRIGGER_KIND` primitive the ChatGPT connector reads via
+ * `chatGptAllowsInteractiveAuthRepair`, src/auto-login/chatgpt.ts:221) to
+ * decide whether this run may spend the one shared owner-started manual
+ * repair attempt (design.md Decision 4 / spec.md "manual-run-only for
+ * owner-started assistance and latch-only for unattended runs"). Absent
+ * trigger-kind metadata defaults to allowing repair — mirrors ChatGPT's same
+ * default, treating "no metadata" as a manually-invoked/local/test run
+ * rather than silently assuming the more restrictive unattended posture,
+ * which would make local development impossible to test against.
+ */
+export function hebAllowsInteractiveAuthRepair(env: NodeJS.ProcessEnv = process.env): boolean {
+  const triggerKind = env.PDPP_RUN_TRIGGER_KIND?.trim();
+  if (!triggerKind) {
+    return true;
+  }
+  return triggerKind === "manual";
 }
 
 type DetailFailureKind =
@@ -214,23 +242,34 @@ export async function fetchOrderDetail(page: Page, orderId: string): Promise<Det
 
 // ─── List-page extraction with shape-check ────────────────────────────────
 
+/**
+ * Extract this page's orders, preferring the structured `__NEXT_DATA__`
+ * source per row and falling back to DOM extraction for any row absent or
+ * untrustworthy in the structured payload (design.md Decision 1). Every
+ * merged row — structured or DOM-sourced — is still shape-checked before
+ * emission; a structured row that fails shape-check falls through as a
+ * SKIP_RESULT, it is never silently substituted with a possibly-stale DOM
+ * row without going through the same check.
+ */
 async function extractAndShapeCheckOrders(html: string, emit: BrowserCollectContext["emit"]): Promise<ListPageOrder[]> {
   if (!html) {
     return [];
   }
-  const rawOrders = parseOrdersListDom(html);
+  const domOrders = parseOrdersListDom(html);
+  const structuredOrders = parseOrdersListStructured(html);
+  const rawOrders = mergeOrdersListPage(structuredOrders, domOrders);
   const orders: ListPageOrder[] = [];
   for (const r of rawOrders) {
     const parsed = listPageOrderShape.safeParse(r);
     if (parsed.success) {
-      orders.push(parsed.data as ListPageOrder);
+      orders.push({ ...(parsed.data as ListPageOrder), source: r.source });
     } else {
       await emit({
         type: "SKIP_RESULT",
         stream: "orders",
         reason: "list_page_shape_check_failed",
         message: `list card ${r.orderId}: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`,
-        diagnostics: { card: r, issues: parsed.error.issues },
+        diagnostics: { card: r, issues: parsed.error.issues, source: r.source },
       });
     }
   }
@@ -245,28 +284,42 @@ interface EmptyListPageClassification {
 
 /**
  * Classify a zero-order list page: distinguish a genuine end-of-list from
- * selector drift or an Incapsula block. Pure so the branch is unit-testable
- * without driving the browser.
+ * selector drift, an auth/challenge block, or missing/contradictory
+ * pagination metadata. Pure so the branch is unit-testable without driving
+ * the browser.
  *
- * PHASE-2 / LIVE-VERIFICATION (review report S3): `pageNum > 1` alone is
- * treated as proof of a legitimate terminal page. This cannot distinguish a
- * real last page from a selector-class rename that leaves normal page chrome
- * (so `order_cards === 0` and `any_card === 0` even though real order rows are
- * present). Needs a live-captured positive "no more orders" terminal marker
- * (mirroring Amazon's AMAZON_NO_ORDERS_TEXT_PATTERN) before page-number alone
- * can be trusted as source exhaustion.
+ * design.md Decision 3 / Stop Condition #3: `pageNum > 1` alone is no longer
+ * terminal proof. Normal completion is proven by successfully parsing every
+ * list page from page 1 through the source-advertised `maxPage`
+ * (`resolveMaxPage`) — the caller (`loadListPage`) only reaches this
+ * zero-order classification for a page numbered <= maxPage in the first
+ * place (a page beyond maxPage is never requested), so ANY zero-order page
+ * that reaches here is, by construction, at-or-before maxPage and therefore
+ * an error, never a possible terminal signal. A resolved maxPage with a
+ * value strictly less than the page actually being loaded (a source-side
+ * inconsistency) is also treated as non-terminal via `maxPageResolution`.
  */
-export function classifyEmptyListPage(diag: ListPageDiagnostics, pageNum: number): EmptyListPageClassification {
+export function classifyEmptyListPage(
+  diag: ListPageDiagnostics,
+  pageNum: number,
+  maxPageResolution: MaxPageResolution
+): EmptyListPageClassification {
   if (diag.incapsula_block || diag.password_form) {
     return { action: "abort", reason: "source_auth_or_challenge" };
   }
   if (diag.order_cards === 0 && diag.any_card > 0) {
     return { action: "abort", reason: "selector_drift" };
   }
-  if (pageNum > 1) {
-    return { action: "terminal", reason: "pagination_exhausted" };
+  if (maxPageResolution.kind === "absent") {
+    return { action: "abort", reason: "pagination_metadata_absent" };
   }
-  return { action: "abort", reason: "empty_first_page_without_terminal_signal" };
+  if (maxPageResolution.kind === "contradictory") {
+    return { action: "abort", reason: "pagination_metadata_contradictory" };
+  }
+  if (pageNum <= maxPageResolution.value) {
+    return { action: "abort", reason: "empty_page_before_max_page" };
+  }
+  return { action: "terminal", reason: "pagination_exhausted" };
 }
 
 async function reportEmptyPageDiagnostics(
@@ -276,7 +329,8 @@ async function reportEmptyPageDiagnostics(
 ): Promise<EmptyListPageClassification> {
   const html = await page.content().catch((): string => "");
   const diag = diagnoseEmptyListPage(html, page.url());
-  const classification = classifyEmptyListPage(diag, pageNum);
+  const maxPageResolution = resolveMaxPage(html);
+  const classification = classifyEmptyListPage(diag, pageNum, maxPageResolution);
   if (classification.action === "terminal") {
     return classification;
   }
@@ -285,7 +339,7 @@ async function reportEmptyPageDiagnostics(
     stream: "orders",
     reason: classification.reason,
     message: `H-E-B list page ${pageNum}: empty page is not a proven terminal page (${classification.reason}).`,
-    diagnostics: diag,
+    diagnostics: { ...diag, max_page_resolution: maxPageResolution },
   });
   return classification;
 }
@@ -344,38 +398,127 @@ function buildHebDetailGap(
   });
 }
 
+/**
+ * design.md Decision 4 / spec.md "manual-run-only for owner-started
+ * assistance and latch-only for unattended runs": `manualRepairAttempted`
+ * tracks whether this run has already spent its ONE shared run-scoped
+ * repair attempt — shared across pending-gap recovery and forward scanning
+ * so the two paths cannot each spend an independent attempt. `isManualRun`
+ * is resolved once at run start from the trigger-kind/automation-mode
+ * metadata (`hebAllowsInteractiveAuthRepair`) so every later failure site
+ * branches on the same decision.
+ */
 export interface RunFlags {
   detailAttempts: number;
+  isManualRun: boolean;
+  manualRepairAttempted: boolean;
   sessionRepairRequired: boolean;
 }
 
 export interface EmitDeps {
+  capture?: BrowserCollectContext["capture"];
   emit: BrowserCollectContext["emit"];
   emitRecord: BrowserCollectContext["emitRecord"];
   emittedAt: string;
   orderItemsCoverage: OrderItemsCoverage | undefined;
   ordersFingerprintCursor: FingerprintCursor | undefined;
   progress: BrowserCollectContext["progress"];
+  sendInteraction: BrowserCollectContext["sendInteraction"];
   wantsItems: boolean;
   wantsOrders: boolean;
 }
 
+/** Dependencies for the owner-started manual repair attempt — kept separate
+ *  from EmitDeps because repair is browser/session-scoped, not
+ *  emit/record-scoped, and tests exercising `resolveOrderDetail` without a
+ *  repair scenario should not need to stub these. */
+export interface RepairDeps {
+  capture?: BrowserCollectContext["capture"];
+  sendInteraction: BrowserCollectContext["sendInteraction"];
+}
+
 /**
- * PHASE-2 / LIVE-VERIFICATION (review report P1 "Incapsula mid-run headed
- * handoff"): once `sessionRepairRequired` latches (Incapsula block, sign-in
- * redirect, or a password-form response mid-run), every remaining detail
- * attempt this run defers as `owner_repair_required` without touching the
- * browser again — a blast-radius stop, not a within-run recovery. The design
- * doc's fuller contract (one headed manual handoff + re-probe + jittered
- * retry of the affected order, THEN fall back to blast-radius deferral only
- * if repair fails) is NOT implemented here. This deferral-only posture is an
- * ACCEPTABLE Phase-1 behavior (it avoids hammering a dead/blocked session
- * once per remaining order) but is a strictly smaller recovery surface than
- * the design intends; implementing the headed mid-run handoff needs a live
- * H-E-B session to prove the re-probe/backoff timing.
+ * design.md Decision 4: on an owner-started manual run's first detail
+ * failure classified as session loss, Incapsula block, or challenge, spend
+ * the one shared `manualAction` attempt, re-probe via `probeHebSession`,
+ * wait the bounded polite delay, and report whether the session recovered.
+ * Never called on an unattended run (callers gate on `flags.isManualRun`
+ * before reaching here) and never called more than once per run (callers
+ * gate on `flags.manualRepairAttempted`) — this function itself marks the
+ * attempt spent unconditionally on entry, before it knows the outcome, so a
+ * thrown/rejected manualAction still consumes the one-shot budget rather
+ * than being retried.
  */
-export function resolveOrderDetail(page: Page, flags: RunFlags, orderId: string): Promise<DetailFetchResult> {
+async function attemptManualSessionRepair(page: Page, deps: RepairDeps, flags: RunFlags): Promise<boolean> {
+  flags.manualRepairAttempted = true;
+  try {
+    await manualAction(
+      {
+        ...(deps.capture ? { capture: deps.capture } : {}),
+        message:
+          "H-E-B needs you to sign back in or complete a challenge so this run can keep collecting your order details.",
+        page,
+        reason: "login",
+      },
+      deps.sendInteraction
+    );
+  } catch {
+    return false;
+  }
+  const recovered = await probeHebSession(page);
+  if (!recovered) {
+    return false;
+  }
+  await politeDelay(
+    REPAIR_RETRY_DELAY_MIN_MS + Math.random() * (REPAIR_RETRY_DELAY_MAX_MS - REPAIR_RETRY_DELAY_MIN_MS)
+  );
+  return true;
+}
+
+/**
+ * design.md Decision 4 / spec.md "manual-run-only for owner-started
+ * assistance and latch-only for unattended runs":
+ *   - Unattended run: on the first failure classified as session loss,
+ *     Incapsula block, or challenge, latch `sessionRepairRequired`
+ *     immediately and defer — no browser assistance is ever opened. This is
+ *     the ONLY behavior on an unattended run; it never spends the manual
+ *     repair budget, because it never has one.
+ *   - Owner-started manual run: on that same first failure, if the one
+ *     shared repair attempt has not yet been spent, spend it
+ *     (`attemptManualSessionRepair`) and retry only the affected detail once
+ *     if it recovers. If the attempt is already spent, or this repair
+ *     attempt itself fails, latch and defer exactly like the unattended
+ *     path — every subsequent failure this run behaves identically to an
+ *     unattended run.
+ *
+ * `resolveOrderDetail` remains the single choke point every detail fetch
+ * (forward-scan and old-gap recovery alike) passes through, so the shared
+ * budget in `flags` cannot be spent twice by the two call sites.
+ */
+export async function resolveOrderDetail(
+  page: Page,
+  flags: RunFlags,
+  orderId: string,
+  repairDeps?: RepairDeps
+): Promise<DetailFetchResult> {
   if (flags.sessionRepairRequired) {
+    if (flags.isManualRun && !flags.manualRepairAttempted && repairDeps) {
+      const recovered = await attemptManualSessionRepair(page, repairDeps, flags);
+      if (recovered) {
+        flags.sessionRepairRequired = false;
+        flags.detailAttempts++;
+        const retryResult = await fetchOrderDetail(page, orderId);
+        if (retryResult.status === "failed" && retryResult.failureKind === "session_repair_required") {
+          // A second challenge right after a successful re-probe — latch for
+          // the rest of the run rather than spending a second attempt.
+          flags.sessionRepairRequired = true;
+        }
+        return retryResult;
+      }
+      // Repair itself failed (manualAction rejected or re-probe still dead):
+      // latch permanently and fall through to the deferred response below.
+      flags.sessionRepairRequired = true;
+    }
     return Promise.resolve({
       failureKind: "session_repair_required",
       reason: reasonForDetailFailure("session_repair_required"),
@@ -418,11 +561,13 @@ function readRecoverableHebOrderDetailGap(
 }
 
 export interface HebDetailRecoveryDeps {
+  capture?: BrowserCollectContext["capture"];
   detailGaps: readonly BrowserCollectContext["detailGaps"][number][];
   emit: BrowserCollectContext["emit"];
   emitRecord: BrowserCollectContext["emitRecord"];
   emittedAt: string;
   requestDetailGapPage?: BrowserCollectContext["requestDetailGapPage"] | undefined;
+  sendInteraction: BrowserCollectContext["sendInteraction"];
 }
 
 async function recoverPendingOrderItemDetailGapPage(
@@ -442,7 +587,10 @@ async function recoverPendingOrderItemDetailGapPage(
       }
       continue;
     }
-    const result = await resolveOrderDetail(page, flags, locator.orderId);
+    const result = await resolveOrderDetail(page, flags, locator.orderId, {
+      ...(deps.capture ? { capture: deps.capture } : {}),
+      sendInteraction: deps.sendInteraction,
+    });
     if (result.status === "hydrated") {
       if (!locator.orderDate) {
         // A legacy/pre-fix gap carries no trustworthy order_date in its
@@ -545,6 +693,34 @@ async function emitOrderAndItems(
 
 /** Process one list-page order: fetch detail (if in scope), account for
  *  coverage, emit gaps, and emit the order + item records. */
+/** The `deps.wantsItems` branch of `processListOrder`: fetch the order
+ *  detail (spending the repair budget through `resolveOrderDetail` if
+ *  needed), account for coverage, and emit a gap on a non-hydrated outcome.
+ *  Split out to keep `processListOrder`'s own cognitive complexity bounded. */
+async function fetchDetailAndRecordCoverage(
+  page: Page,
+  deps: EmitDeps,
+  flags: RunFlags,
+  listOrder: ListPageOrder,
+  orderDate: string
+): Promise<OrderDetail | null> {
+  const result = await resolveOrderDetail(page, flags, listOrder.orderId, {
+    ...(deps.capture ? { capture: deps.capture } : {}),
+    sendInteraction: deps.sendInteraction,
+  });
+  if (result.status === "failed" && result.failureKind === "session_repair_required") {
+    flags.sessionRepairRequired = true;
+  }
+  if (deps.orderItemsCoverage) {
+    const outcome: DetailOutcome = result.status === "hydrated" ? "hydrated" : "gap";
+    recordDetailOutcome(deps.orderItemsCoverage, listOrder.orderId, outcome);
+    if (result.status !== "hydrated") {
+      await deps.emit(buildHebDetailGap(listOrder.orderId, result.reason, result.failureKind, orderDate));
+    }
+  }
+  return result.status === "hydrated" ? result.detail : null;
+}
+
 export async function processListOrder(
   page: Page,
   deps: EmitDeps,
@@ -570,22 +746,7 @@ export async function processListOrder(
     return;
   }
 
-  let detail: OrderDetail | null = null;
-  if (deps.wantsItems) {
-    const result = await resolveOrderDetail(page, flags, listOrder.orderId);
-    if (result.status === "hydrated") {
-      detail = result.detail;
-    } else if (result.status === "failed" && result.failureKind === "session_repair_required") {
-      flags.sessionRepairRequired = true;
-    }
-    if (deps.orderItemsCoverage) {
-      const outcome: DetailOutcome = result.status === "hydrated" ? "hydrated" : "gap";
-      recordDetailOutcome(deps.orderItemsCoverage, listOrder.orderId, outcome);
-      if (outcome === "gap" && result.status !== "hydrated") {
-        await deps.emit(buildHebDetailGap(listOrder.orderId, result.reason, result.failureKind, orderDate));
-      }
-    }
-  }
+  const detail = deps.wantsItems ? await fetchDetailAndRecordCoverage(page, deps, flags, listOrder, orderDate) : null;
 
   await emitOrderAndItems(deps, listOrder, detail, orderDate);
 }
@@ -696,7 +857,20 @@ async function loadListPage(
   const html = await page.content().catch((): string => "");
   const orders = await extractAndShapeCheckOrders(html, emit);
   if (orders.length > 0) {
-    return { maxPage: parseMaxPage(html), orders };
+    const maxPageResolution = resolveMaxPage(html);
+    if (maxPageResolution.kind !== "resolved") {
+      const reason =
+        maxPageResolution.kind === "absent" ? "pagination_metadata_absent" : "pagination_metadata_contradictory";
+      await emit({
+        type: "SKIP_RESULT",
+        stream: "orders",
+        reason,
+        message: `H-E-B list page ${pageNum}: ${orders.length} orders parsed but maxPage could not be resolved (${reason}); refusing to silently assume a single-page result.`,
+        diagnostics: { max_page_resolution: maxPageResolution },
+      });
+      throw new Error(`heb_empty_list_page_${reason}`);
+    }
+    return { maxPage: maxPageResolution.value, orders };
   }
   if (navError) {
     const message = navError instanceof Error ? navError.message : String(navError);
@@ -807,7 +981,7 @@ if (isMainModule(import.meta.url)) {
       }
     },
     async collect(ctx: BrowserCollectContext): Promise<void> {
-      const { scope, state, emitRecord, emit, progress, emittedAt, page } = ctx;
+      const { scope, state, emitRecord, emit, progress, emittedAt, page, capture, sendInteraction } = ctx;
       const requested = new Map((scope?.streams || []).map((s) => [s.name, s]));
       const wantsOrders = requested.has("orders");
       const wantsItems = requested.has("order_items");
@@ -824,14 +998,21 @@ if (isMainModule(import.meta.url)) {
         : undefined;
       const orderItemsCoverage = wantsItems ? newOrderItemsCoverage() : undefined;
 
-      const flags: RunFlags = { detailAttempts: 0, sessionRepairRequired: false };
+      const flags: RunFlags = {
+        detailAttempts: 0,
+        isManualRun: hebAllowsInteractiveAuthRepair(),
+        manualRepairAttempted: false,
+        sessionRepairRequired: false,
+      };
       const deps: EmitDeps = {
+        ...(capture ? { capture } : {}),
         emit,
         emitRecord,
         emittedAt,
         orderItemsCoverage,
         ordersFingerprintCursor,
         progress,
+        sendInteraction,
         wantsItems,
         wantsOrders,
       };
@@ -839,11 +1020,13 @@ if (isMainModule(import.meta.url)) {
       const gapRecovery = await recoverPendingOrderItemDetailGapsBeforeForwardRun(
         page,
         {
+          ...(capture ? { capture } : {}),
           detailGaps: ctx.detailGaps,
           emit,
           emitRecord,
           emittedAt,
           requestDetailGapPage: ctx.requestDetailGapPage,
+          sendInteraction,
         },
         flags,
         { recoveryOnly: ctx.recoveryOnly === true, wantsItems }

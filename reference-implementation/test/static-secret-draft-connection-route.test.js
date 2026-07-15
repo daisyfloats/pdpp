@@ -236,6 +236,16 @@ async function listConnections(asUrl, cookie) {
   });
 }
 
+// The owner-facing dashboard/Sources/Syncs summary feed — deliberately
+// DIFFERENT from `/_ref/connections` (see fix-pending-connection-discovery
+// design): this is the one surface that includes `draft` rows, so a freshly
+// created connection is discoverable before its first ingest.
+async function listConnectors(asUrl, cookie) {
+  return fetchJson(`${asUrl}/_ref/connectors`, {
+    headers: { Accept: 'application/json', Cookie: cookie },
+  });
+}
+
 function findDraftAudit(resp, outcome) {
   const traceId = resp.headers.get('PDPP-Reference-Trace-Id');
   assert.ok(traceId?.startsWith('trc_'), 'draft response should carry a trace id');
@@ -485,6 +495,182 @@ test('zero-record ingest leaves the draft invisible (no phantom active connectio
         !list.body.data.some((c) => c.connection_id === connectionId || c.connector_instance_id === connectionId),
         'a zero-record ingest must not activate or reveal the draft',
       );
+    });
+  });
+});
+
+// ─── fix-pending-connection-discovery regression coverage ──────────────────
+//
+// Root cause: a freshly created draft connection was invisible on every
+// owner-navigable list (Sources, Syncs, source-detail-by-id) until its first
+// successful ingest, discoverable only via a push notification's run-scoped
+// deep link. The fix keeps `/_ref/connections` (raw connection listing)
+// hiding drafts exactly as before, but makes `/_ref/connectors` (the
+// dashboard/Sources/Syncs summary feed) include them as an explicit
+// `setup_in_progress` owner state — never healthy, never silently absent.
+//
+// These tests pin the pre-first-record (draft, just created) and the
+// waiting-owner-action (draft, credential captured, no ingest yet) states on
+// the real summary feed. The active-run / failed-run / success-promotion
+// states for an ACTIVATED connection are covered by the owner-state.test.js
+// exhaustive cross-product (collecting / system_degraded / needs_owner /
+// healthy resolvers) and by this file's existing
+// 'first ingest ... flips the draft to active and makes it visible' test —
+// this file adds the piece that was missing: the draft itself must be
+// discoverable, distinctly labeled, and never counted healthy.
+
+test('pre-first-record: a freshly created draft is discoverable on /_ref/connectors as setup_in_progress, still hidden from /_ref/connections', async () => {
+  await withCredentialKey(TEST_KEY, async () => {
+    await withServer(async ({ asUrl }) => {
+      await registerConnector(asUrl, 'gmail');
+      const cookie = await login(asUrl);
+
+      const created = await createDraft(asUrl, cookie, 'gmail');
+      assert.equal(created.status, 201, `draft create: ${created.text}`);
+      const connectionId = created.body.connection_id;
+
+      // Still hidden from the raw connection list (unchanged contract).
+      const connections = await listConnections(asUrl, cookie);
+      assert.ok(
+        !connections.body.data.some((c) => c.connection_id === connectionId),
+        'draft must still be hidden from /_ref/connections',
+      );
+
+      // Discoverable on the dashboard/Sources/Syncs summary feed.
+      const connectors = await listConnectors(asUrl, cookie);
+      assert.equal(connectors.status, 200);
+      const row = connectors.body.data.find(
+        (c) => c.connection_id === connectionId || c.connector_instance_id === connectionId,
+      );
+      assert.ok(row, 'draft connection must be discoverable on /_ref/connectors before its first record');
+      assert.equal(row.status, 'draft');
+      assert.equal(row.owner_state?.resolver, 'setup_in_progress');
+      assert.equal(row.owner_state?.owner_of_state, 'owner');
+      // Never healthy, never a fabricated defect tone — the owner state is
+      // the honest signal; the legacy verdict pill is not asserted here
+      // (it may still read grey/unmeasured), only that owner_state is correct.
+      assert.notEqual(row.owner_state?.resolver, 'healthy');
+    });
+  });
+});
+
+test('setup-status resolves a draft by its exact connection_id, not by connector-key fallback', async () => {
+  await withCredentialKey(TEST_KEY, async () => {
+    await withServer(async ({ asUrl }) => {
+      await registerConnector(asUrl, 'gmail');
+      const cookie = await login(asUrl);
+
+      const created = await createDraft(asUrl, cookie, 'gmail');
+      assert.equal(created.status, 201, `draft create: ${created.text}`);
+      const connectionId = created.body.connection_id;
+      assert.notEqual(
+        connectionId,
+        'gmail',
+        'the durable connection_id must differ from the bare connector key for this regression to be meaningful',
+      );
+
+      // The exact durable connection_id (what every in-app affordance links
+      // with — Sources row, next-action, passport, Syncs card) resolves.
+      const byExactId = await fetchJson(
+        `${asUrl}/_ref/connections/${encodeURIComponent(connectionId)}/setup-status`,
+        { headers: { Accept: 'application/json', Cookie: cookie } },
+      );
+      assert.equal(byExactId.status, 200, `exact connection_id must resolve: ${byExactId.text}`);
+      assert.equal(byExactId.body.connection_id, connectionId);
+
+      // The bare connector-key (a route selector some other route resolves via
+      // connector-key fallback, e.g. the `/sources/:connector` records route)
+      // is NOT a valid setup-status selector: this route only accepts an
+      // explicit connector_instance_id, so it must 404 rather than silently
+      // resolving against the wrong resource or a different draft. Any
+      // in-app redirect into this route must therefore always carry the
+      // resolved durable connection_id, never a raw connector-key route
+      // segment (fix-pending-connection-discovery revision, Finding #1).
+      const byConnectorKey = await fetchJson(`${asUrl}/_ref/connections/gmail/setup-status`, {
+        headers: { Accept: 'application/json', Cookie: cookie },
+      });
+      assert.equal(byConnectorKey.status, 404, `bare connector-key must not resolve setup-status: ${byConnectorKey.text}`);
+      assert.equal(byConnectorKey.body?.error?.code, 'connector_instance_not_found');
+    });
+  });
+});
+
+test('waiting owner action: credential captured but no ingest yet stays setup_in_progress on /_ref/connectors, not healthy or degraded', async () => {
+  await withCredentialKey(TEST_KEY, async () => {
+    await withServer(async ({ asUrl }) => {
+      await registerConnector(asUrl, 'gmail');
+      const cookie = await login(asUrl);
+
+      const created = await createDraft(asUrl, cookie, 'gmail');
+      const connectionId = created.body.connection_id;
+
+      const captured = await fetchJson(
+        `${asUrl}/_ref/connections/${encodeURIComponent(connectionId)}/static-secret-credential`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json', Cookie: cookie },
+          body: JSON.stringify({ credential_kind: 'app_password', secret: SECRET }),
+        },
+      );
+      assert.equal(captured.status, 201, `capture onto draft should succeed: ${captured.text}`);
+
+      const connectors = await listConnectors(asUrl, cookie);
+      const row = connectors.body.data.find(
+        (c) => c.connection_id === connectionId || c.connector_instance_id === connectionId,
+      );
+      assert.ok(row, 'draft with a captured credential but no run yet must still be discoverable');
+      assert.equal(row.status, 'draft');
+      assert.equal(row.owner_state?.resolver, 'setup_in_progress');
+      assert.notEqual(row.owner_state?.resolver, 'healthy');
+      assert.notEqual(row.owner_state?.resolver, 'system_degraded');
+    });
+  });
+});
+
+test('success promotion: first successful ingest flips owner_state from setup_in_progress to a real health resolver, and the connection stays visible', async () => {
+  await withCredentialKey(TEST_KEY, async () => {
+    await withOpenServer(async ({ asUrl, rsUrl }) => {
+      await registerConnector(asUrl, 'gmail');
+      const cookie = '';
+      const created = await createDraft(asUrl, cookie, 'gmail');
+      const connectionId = created.body.connection_id;
+
+      // Before ingest: setup_in_progress on the summary feed.
+      const before = await listConnectors(asUrl, cookie);
+      const beforeRow = before.body.data.find((c) => c.connection_id === connectionId);
+      assert.equal(beforeRow?.owner_state?.resolver, 'setup_in_progress');
+
+      const ownerToken = await issueOwnerToken(asUrl);
+      const ingested = await ingest(rsUrl, ownerToken, 'gmail', connectionId, 'messages', [
+        { id: 'm1', subject: 'hello', emitted_at: '2026-06-02T12:00:00.000Z' },
+      ]);
+      assert.equal(ingested.status, 200, `ingest into draft should succeed: ${ingested.text}`);
+      assert.equal(ingested.body.records_accepted, 1, `expected 1 record accepted: ${ingested.text}`);
+
+      // No manual cache surgery: `maybeActivateDraftAfterIngest`
+      // (rs-mutation.ts) invalidates the dashboard/Sources/Syncs summary
+      // cache itself as part of the real first-ingest activation path (same
+      // invalidation every other connection-mutating route performs), so the
+      // very next `/_ref/connectors` read below observes `active` immediately
+      // — this proves that production invalidation, not a test workaround.
+
+      // After ingest: active, visible on BOTH feeds, and owner_state has moved
+      // off setup_in_progress (the connection now has real health evidence).
+      const connections = await listConnections(asUrl, cookie);
+      const connectionsRow = connections.body.data.find(
+        (c) => c.connection_id === connectionId || c.connector_instance_id === connectionId,
+      );
+      assert.ok(
+        connectionsRow,
+        `activated connection must be visible on /_ref/connections: ${JSON.stringify(connections.body)}`,
+      );
+      assert.equal(connectionsRow.status, 'active');
+
+      const after = await listConnectors(asUrl, cookie);
+      const afterRow = after.body.data.find((c) => c.connection_id === connectionId);
+      assert.ok(afterRow, 'activated connection must still be visible on /_ref/connectors');
+      assert.equal(afterRow.status, 'active');
+      assert.notEqual(afterRow.owner_state?.resolver, 'setup_in_progress');
     });
   });
 });

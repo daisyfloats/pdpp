@@ -4156,6 +4156,12 @@ function buildRsApp(opts = {}) {
       const instance = await createRequestConnectorInstanceStore().activateDraft(connectorInstanceId);
       return await attachActivationScheduleForConnection(instance);
     },
+    // Same cache the mutation routes below already invalidate on every other
+    // connection-mutating action (revoke, reactivate, schedule, run, rename,
+    // delete). `maybeActivateDraftAfterIngest` (rs-mutation.ts) calls this
+    // after a first-ingest activation so the dashboard/Sources/Syncs summary
+    // feed reflects draft -> active immediately.
+    invalidateConnectorSummariesCache,
     getLatestAcquisitionBatchForConnection: async (connectorInstanceId) =>
       (await createRequestAcquisitionBatchStore().listByConnection(connectorInstanceId, { limit: 1 }))[0] ?? null,
     markAcquisitionBatchCommitted: (connectorInstanceId, counts) =>

@@ -666,6 +666,7 @@ export type RefOwnerStateResolver =
   | "owner_paused"
   | "refresh_due"
   | "retired"
+  | "setup_in_progress"
   | "system_degraded";
 
 export type RefOwnerOfState = "maintainer" | "owner" | "system";

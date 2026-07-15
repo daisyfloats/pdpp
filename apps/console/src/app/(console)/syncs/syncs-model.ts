@@ -30,7 +30,9 @@ import { isActiveConnectorRunSummaryStatus } from "../lib/connector-run-summary-
 import type { RefCollectionReportEntry, RefConnectorSummary, RefSchedule, RunSummary } from "../lib/ref-client.ts";
 import {
   EMPTY_SOURCE_WORK_GROUPS,
+  isSetupInProgressConnector,
   projectSourceActionability,
+  SETUP_IN_PROGRESS_CTA_LABEL,
   type SourceStatusFlag,
   type SourceWorkItem,
   sourceAttentionHeadline,
@@ -140,6 +142,29 @@ export interface FailureCard {
 }
 
 /**
+ * A draft connection that has not completed its first credential capture /
+ * browser enrollment and has never ingested. It has no run history, schedule,
+ * or stream evidence, so it cannot form a {@link SyncGroup} (a table of
+ * per-stream sync rows) or a {@link FailureCard} (a rendered-verdict-derived
+ * defect) — both assume evidence a draft does not have yet. This card is the
+ * Syncs-surface half of connection discoverability: without it, a freshly
+ * created connection would be invisible here even after becoming visible on
+ * Sources. `continueHref` is the SAME `/connect/status/:id` target every
+ * other draft surface (Sources row, source-detail redirect) resolves to. See
+ * fix-pending-connection-discovery design.
+ */
+export interface PendingSetupCard {
+  /** Durable connection identity. */
+  connectionId: string;
+  /** Connector key. */
+  connectorId: string;
+  /** The single "Continue setup" target — `/connect/status/:id`. */
+  continueHref: string;
+  /** Connection display name (the card title). */
+  name: string;
+}
+
+/**
  * Several active same-type sources can still carry fallback labels ("Amazon").
  * Syncs is an operational overview, so it collapses those indistinguishable
  * shells exactly like Sources does: no data is hidden, but the owner is sent to
@@ -181,6 +206,8 @@ export interface SyncsViewModel {
   duplicateGroups: DuplicateSyncGroup[];
   failureCards: FailureCard[];
   groups: SyncGroup[];
+  /** Draft connections awaiting first credential capture / ingest. Sorted first, alongside failure cards. */
+  pendingSetupCards: PendingSetupCard[];
   totalGroupCount: number;
   totalReviewCardCount: number;
   totalStreamCount: number;
@@ -494,15 +521,18 @@ function buildSyncRows(input: {
 function buildHealthBand(input: {
   failureCards: FailureCard[];
   groups: SyncGroup[];
+  pendingSetupWork: readonly SourceWorkItem[];
   projections: readonly SyncProjection[];
 }): HealthBand {
   const onSchedule = input.groups.filter((g) => g.health === "ok").reduce((sum, g) => sum + g.totalStreamCount, 0);
   // "Need your hand" is the SHARED attention headline — the same derivation the
   // dashboard hero uses — so the two surfaces can never disagree on how many
-  // sources need the owner. It counts ONLY the needs-you group.
-  const needsOwner = input.projections
-    .map((projection) => projection.work)
-    .filter((item): item is SourceWorkItem => item?.group === "needsOwner");
+  // sources need the owner. It counts ONLY the needs-you group, INCLUDING
+  // draft connections awaiting setup (`pendingSetupWork`) — a fresh connection
+  // genuinely needs the owner's hand, same as a reauth prompt.
+  const needsOwner = [...input.projections.map((projection) => projection.work), ...input.pendingSetupWork].filter(
+    (item): item is SourceWorkItem => item?.group === "needsOwner"
+  );
   const needYourHand = sourceAttentionHeadline({ ...EMPTY_SOURCE_WORK_GROUPS, needsOwner }).needsYou;
   const needsReview = input.failureCards.length;
   return {
@@ -616,6 +646,39 @@ function toFailureCard(projection: SyncProjection): FailureCard {
   };
 }
 
+/**
+ * Maps a draft connector summary to the {@link PendingSetupCard} shape. Same
+ * `/connect/status/:id` target `sources-view-model.ts`'s `sourceDetailHrefFor`
+ * resolves to for a draft — duplicated here (one line) rather than imported
+ * cross-module, matching this file's existing pattern of per-surface href
+ * builders (`browseStreamHref`, `exploreHrefFor`).
+ */
+function toPendingSetupCard(connector: RefConnectorSummary): PendingSetupCard {
+  const routeId = connector.connection_id ?? connector.connector_instance_id ?? connector.connector_id;
+  return {
+    continueHref: `/connect/status/${encodeURIComponent(routeId)}`,
+    connectionId: connector.connection_id,
+    connectorId: connector.connector_id,
+    name: connector.display_name,
+  };
+}
+
+/** The shared needs-you work item for a draft connection, for the health band count. */
+function pendingSetupWorkItem(connector: RefConnectorSummary): SourceWorkItem {
+  const routeId = connector.connection_id ?? connector.connector_instance_id ?? connector.connector_id;
+  return {
+    actionLabel: SETUP_IN_PROGRESS_CTA_LABEL,
+    connectorKey: connector.connector_id,
+    deviceLocal: false,
+    group: "needsOwner",
+    id: `needsOwner:${routeId}`,
+    label: connector.display_name,
+    routeId,
+    statusLabel: "needs you",
+    what: "Finish connecting this source to start its first sync.",
+  };
+}
+
 function projectSyncProjection(input: {
   connector: RefConnectorSummary;
   runs: readonly RunSummary[];
@@ -678,8 +741,19 @@ export function buildSyncsViewModel(input: {
   runs: readonly RunSummary[];
 }): SyncsViewModel {
   const projections: SyncProjection[] = [];
+  const pendingSetupCards: PendingSetupCard[] = [];
+  const pendingSetupWork: SourceWorkItem[] = [];
 
   for (const connector of input.connectors) {
+    // A draft connection has no run/schedule/coverage evidence — it cannot
+    // form a SyncProjection (which reads run history to build rhythm/stream
+    // rows). Route it to its own pending-setup card instead of the group/
+    // failure-card pipeline below. See `PendingSetupCard`.
+    if (isSetupInProgressConnector(connector)) {
+      pendingSetupCards.push(toPendingSetupCard(connector));
+      pendingSetupWork.push(pendingSetupWorkItem(connector));
+      continue;
+    }
     const projection = projectSyncProjection({ connector, runs: input.runs });
     if (projection) {
       projections.push(projection);
@@ -707,12 +781,13 @@ export function buildSyncsViewModel(input: {
   // duplicate groups that were collapsed away are surfaced separately through
   // the duplicate-group panel, so counting them here would tell the owner to
   // "review the cards below" when no such card is visible.
-  const band = buildHealthBand({ groups: allGroups, failureCards, projections: ordered });
+  const band = buildHealthBand({ groups: allGroups, failureCards, pendingSetupWork, projections: ordered });
   return {
     band,
     duplicateGroups,
     failureCards,
     groups,
+    pendingSetupCards,
     totalGroupCount: projections.length,
     totalReviewCardCount: allFailureCards.length,
     totalStreamCount,

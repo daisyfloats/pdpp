@@ -29,14 +29,17 @@ import {
   type EmitDeps,
   emitOrderItemsCoverage,
   fetchOrderDetail,
+  hebAllowsInteractiveAuthRepair,
   newOrderItemsCoverage,
   type OrderItemsCoverage,
   processListOrder,
+  type RepairDeps,
   type RunFlags,
   reasonForDetailFailure,
   recordDetailOutcome,
   recoverPendingOrderItemDetailGaps,
   recoverPendingOrderItemDetailGapsBeforeForwardRun,
+  resolveOrderDetail,
   runForwardScan,
 } from "./index.ts";
 import { validateRecord } from "./schemas.ts";
@@ -64,6 +67,10 @@ interface RecordingDeps {
   protocolMessages: EmittedMessage[];
 }
 
+function noopSendInteraction(): ReturnType<BrowserCollectContext["sendInteraction"]> {
+  throw new Error("sendInteraction should not be called in this test");
+}
+
 function makeRecordingDeps(overrides: Partial<EmitDeps> = {}): RecordingDeps {
   const harness = makeRecordingEmit(validateRecord);
   const deps: EmitDeps = {
@@ -73,6 +80,7 @@ function makeRecordingDeps(overrides: Partial<EmitDeps> = {}): RecordingDeps {
     orderItemsCoverage: undefined,
     ordersFingerprintCursor: undefined,
     progress: (): Promise<void> => Promise.resolve(),
+    sendInteraction: noopSendInteraction,
     wantsItems: true,
     wantsOrders: true,
     ...overrides,
@@ -81,7 +89,13 @@ function makeRecordingDeps(overrides: Partial<EmitDeps> = {}): RecordingDeps {
 }
 
 function makeRunFlags(overrides: Partial<RunFlags> = {}): RunFlags {
-  return { detailAttempts: 0, sessionRepairRequired: false, ...overrides };
+  return {
+    detailAttempts: 0,
+    isManualRun: false,
+    manualRepairAttempted: false,
+    sessionRepairRequired: false,
+    ...overrides,
+  };
 }
 
 function makeListOrder(overrides: Partial<ListPageOrder> = {}): ListPageOrder {
@@ -91,8 +105,14 @@ function makeListOrder(overrides: Partial<ListPageOrder> = {}): ListPageOrder {
     fulfillmentMethod: "curbside",
     fulfillmentLocation: "H-E-B plus! Austin Mueller",
     status: "Delivered",
+    statusCode: null,
+    storeName: null,
+    timeslotStart: null,
+    timeslotEnd: null,
     total: "$42.00",
     itemCount: 3,
+    source: "dom",
+    unfulfilledCount: null,
     ...overrides,
   };
 }
@@ -162,6 +182,65 @@ const NEVER_CALLED_PAGE = new Proxy(
     },
   }
 ) as Page;
+
+const ORDERS_URL = "https://www.heb.com/my-account/your-orders";
+const LIVE_ORDERS_HTML = '<html><body><main><div data-qe-id="orderResults"></div></main></body></html>';
+const STILL_DEAD_HTML = '<html><body><main><form><input type="password"></form></main></body></html>';
+
+/**
+ * A Page stub that also supports the extra surface `probeHebSession`
+ * (auto-login/heb.ts's `inspectAuthSurface` → `page.locator("form").count()`)
+ * and `manualAction` (browser-handoff.ts, which degrades to a no-CDP-target
+ * no-op when PDPP_RUN_ID/PDPP_REFERENCE_BASE_URL aren't set — true in a test
+ * process — so it never actually touches the page beyond
+ * `readManualActionPageMetadata`, which only calls `.url()`/`.title()`).
+ * `htmlSequence` is consumed one entry per goto()+content() cycle so a test
+ * can script "session still dead after repair" vs "session recovered".
+ */
+function makeSessionRepairPageStub(opts: { detailHtmlAfterRepair?: string; htmlSequence: string[] }): Page {
+  const htmlSequence = [...opts.htmlSequence];
+  let currentHtml = STILL_DEAD_HTML;
+  let currentUrl = ORDERS_URL;
+  return new Proxy(
+    {},
+    {
+      get(_target, prop): unknown {
+        if (prop === "goto") {
+          return (navUrl: string): Promise<null> => {
+            currentUrl = navUrl.startsWith("http") ? navUrl : ORDERS_URL;
+            const next = htmlSequence.shift();
+            if (next !== undefined) {
+              currentHtml = next;
+            } else if (navUrl.includes("order-history") && opts.detailHtmlAfterRepair) {
+              currentHtml = opts.detailHtmlAfterRepair;
+            }
+            return Promise.resolve(null);
+          };
+        }
+        if (prop === "waitForSelector" || prop === "waitForTimeout") {
+          return (): Promise<null> => Promise.resolve(null);
+        }
+        if (prop === "content") {
+          return (): Promise<string> => Promise.resolve(currentHtml);
+        }
+        if (prop === "url") {
+          return (): string => currentUrl;
+        }
+        if (prop === "title") {
+          return (): Promise<string> => Promise.resolve("");
+        }
+        if (prop === "locator") {
+          return (): {
+            count: () => Promise<number>;
+          } => ({
+            count: () => Promise.resolve(0),
+          });
+        }
+        throw new Error(`unexpected page.${String(prop)} in session-repair test stub`);
+      },
+    }
+  ) as Page;
+}
 
 // ─── #2: malformed order dates still classify into detail coverage ───────
 
@@ -286,11 +365,208 @@ test("classifyHebDetailFailure: a non-retryable navigation failure classifies as
   assert.equal(classifyHebDetailFailure("navigation_failed_non_retryable"), "connector_defect");
 });
 
+// ─── design.md Decision 4: owner-started manual repair vs unattended latch ─
+
+test("hebAllowsInteractiveAuthRepair: true when PDPP_RUN_TRIGGER_KIND is 'manual'", () => {
+  assert.equal(hebAllowsInteractiveAuthRepair({ PDPP_RUN_TRIGGER_KIND: "manual" }), true);
+});
+
+test("hebAllowsInteractiveAuthRepair: false for a scheduled/retry/webhook trigger kind", () => {
+  assert.equal(hebAllowsInteractiveAuthRepair({ PDPP_RUN_TRIGGER_KIND: "scheduled" }), false);
+  assert.equal(hebAllowsInteractiveAuthRepair({ PDPP_RUN_TRIGGER_KIND: "retry" }), false);
+  assert.equal(hebAllowsInteractiveAuthRepair({ PDPP_RUN_TRIGGER_KIND: "webhook" }), false);
+});
+
+test("hebAllowsInteractiveAuthRepair: defaults to true when the trigger-kind metadata is absent", () => {
+  assert.equal(hebAllowsInteractiveAuthRepair({}), true);
+});
+
+function fakeSendInteraction(
+  response: Partial<import("../../src/connector-runtime.ts").InteractionResponse> = {}
+): BrowserCollectContext["sendInteraction"] {
+  return () =>
+    Promise.resolve({
+      request_id: "test-request",
+      status: "success",
+      type: "INTERACTION_RESPONSE",
+      ...response,
+    });
+}
+
+test("resolveOrderDetail: unattended run — sessionRepairRequired latches immediately with zero interaction, no repair spent", async () => {
+  const flags: RunFlags = {
+    detailAttempts: 0,
+    isManualRun: false,
+    manualRepairAttempted: false,
+    sessionRepairRequired: true,
+  };
+  const repairDeps: RepairDeps = { sendInteraction: fakeSendInteraction() };
+  const result = await resolveOrderDetail(NEVER_CALLED_PAGE, flags, "HEB1000000001", repairDeps);
+  assert.equal(result.status, "deferred");
+  assert.equal(result.failureKind, "session_repair_required");
+  assert.equal(flags.manualRepairAttempted, false, "an unattended run must never spend the repair attempt");
+  assert.equal(flags.sessionRepairRequired, true, "the latch stays set for the rest of the run");
+});
+
+test("resolveOrderDetail: unattended run never calls manualAction even when repairDeps are supplied (page is never touched)", async () => {
+  // NEVER_CALLED_PAGE throws on any property access — if the unattended path
+  // accidentally called manualAction/probeHebSession, this test would fail
+  // with a page-touched error instead of the expected deferred result.
+  const flags: RunFlags = {
+    detailAttempts: 0,
+    isManualRun: false,
+    manualRepairAttempted: false,
+    sessionRepairRequired: true,
+  };
+  const repairDeps: RepairDeps = { sendInteraction: fakeSendInteraction() };
+  const result = await resolveOrderDetail(NEVER_CALLED_PAGE, flags, "HEB1000000001", repairDeps);
+  assert.equal(result.status, "deferred");
+});
+
+test("resolveOrderDetail: owner-started manual run — successful repair retries the affected detail once and succeeds", async () => {
+  const flags: RunFlags = {
+    detailAttempts: 0,
+    isManualRun: true,
+    manualRepairAttempted: false,
+    sessionRepairRequired: true,
+  };
+  const page = makeSessionRepairPageStub({
+    htmlSequence: [LIVE_ORDERS_HTML],
+    detailHtmlAfterRepair: DETAIL_HTML,
+  });
+  const repairDeps: RepairDeps = { sendInteraction: fakeSendInteraction() };
+  const result = await resolveOrderDetail(page, flags, "HEB1000000001", repairDeps);
+  assert.equal(flags.manualRepairAttempted, true, "the one shared attempt is now spent");
+  assert.equal(result.status, "hydrated", "the retried detail fetch must succeed after a recovered session");
+  assert.equal(flags.sessionRepairRequired, false, "a successful repair+retry clears the latch");
+});
+
+test("resolveOrderDetail: owner-started manual run — manualAction itself fails (sendInteraction errors) latches and defers", async () => {
+  const flags: RunFlags = {
+    detailAttempts: 0,
+    isManualRun: true,
+    manualRepairAttempted: false,
+    sessionRepairRequired: true,
+  };
+  const failingSendInteraction: BrowserCollectContext["sendInteraction"] = () =>
+    Promise.reject(new Error("owner cancelled"));
+  const result = await resolveOrderDetail(NEVER_CALLED_PAGE, flags, "HEB1000000001", {
+    sendInteraction: failingSendInteraction,
+  });
+  assert.equal(flags.manualRepairAttempted, true, "the attempt is consumed even though it failed");
+  assert.equal(result.status, "deferred");
+  assert.equal(result.failureKind, "session_repair_required");
+  assert.equal(flags.sessionRepairRequired, true, "latches after a failed repair, same as the unattended path");
+});
+
+test("resolveOrderDetail: owner-started manual run — re-probe still finds a dead session (failed re-probe) latches and defers", async () => {
+  const flags: RunFlags = {
+    detailAttempts: 0,
+    isManualRun: true,
+    manualRepairAttempted: false,
+    sessionRepairRequired: true,
+  };
+  const page = makeSessionRepairPageStub({ htmlSequence: [STILL_DEAD_HTML] });
+  const repairDeps: RepairDeps = { sendInteraction: fakeSendInteraction() };
+  const result = await resolveOrderDetail(page, flags, "HEB1000000001", repairDeps);
+  assert.equal(flags.manualRepairAttempted, true);
+  assert.equal(result.status, "deferred");
+  assert.equal(result.failureKind, "session_repair_required");
+  assert.equal(flags.sessionRepairRequired, true);
+});
+
+test("resolveOrderDetail: owner-started manual run — retry of the affected detail fails after a successful re-probe latches and defers", async () => {
+  const flags: RunFlags = {
+    detailAttempts: 0,
+    isManualRun: true,
+    manualRepairAttempted: false,
+    sessionRepairRequired: true,
+  };
+  // Re-probe (goto ORDERS_URL) sees a live session, but the SUBSEQUENT detail
+  // retry goto() lands back on a signed-out/challenge surface.
+  const page = makeSessionRepairPageStub({
+    htmlSequence: [LIVE_ORDERS_HTML, STILL_DEAD_HTML],
+  });
+  const repairDeps: RepairDeps = { sendInteraction: fakeSendInteraction() };
+  const result = await resolveOrderDetail(page, flags, "HEB1000000001", repairDeps);
+  assert.equal(flags.manualRepairAttempted, true);
+  assert.equal(result.status, "failed");
+  assert.equal(result.failureKind, "session_repair_required");
+  assert.equal(
+    flags.sessionRepairRequired,
+    true,
+    "a second challenge right after repair re-latches for the rest of the run"
+  );
+});
+
+test("resolveOrderDetail: owner-started manual run — the one shared attempt is spent only once across repeated failures", async () => {
+  const flags: RunFlags = {
+    detailAttempts: 0,
+    isManualRun: true,
+    manualRepairAttempted: false,
+    sessionRepairRequired: true,
+  };
+  const page = makeSessionRepairPageStub({ htmlSequence: [STILL_DEAD_HTML] });
+  const repairDeps: RepairDeps = { sendInteraction: fakeSendInteraction() };
+
+  const first = await resolveOrderDetail(page, flags, "HEB1000000001", repairDeps);
+  assert.equal(first.status, "deferred");
+  assert.equal(flags.manualRepairAttempted, true);
+
+  // A second failure in the same run must NOT spend a second attempt — it
+  // must behave exactly like the unattended path from here on (immediate
+  // defer, page never touched again).
+  const second = await resolveOrderDetail(NEVER_CALLED_PAGE, flags, "HEB1000000002", repairDeps);
+  assert.equal(second.status, "deferred");
+  assert.equal(second.failureKind, "session_repair_required");
+});
+
+test("resolveOrderDetail: without repairDeps, an owner-started manual run still latches and defers (repairDeps is optional)", async () => {
+  const flags: RunFlags = {
+    detailAttempts: 0,
+    isManualRun: true,
+    manualRepairAttempted: false,
+    sessionRepairRequired: true,
+  };
+  const result = await resolveOrderDetail(NEVER_CALLED_PAGE, flags, "HEB1000000001");
+  assert.equal(result.status, "deferred");
+  assert.equal(flags.manualRepairAttempted, false, "no repairDeps means no attempt can be spent");
+});
+
+test("resolveOrderDetail: no owner-credential persistence — manualAction's message never references a stored password", async () => {
+  const flags: RunFlags = {
+    detailAttempts: 0,
+    isManualRun: true,
+    manualRepairAttempted: false,
+    sessionRepairRequired: true,
+  };
+  const page = makeSessionRepairPageStub({ htmlSequence: [LIVE_ORDERS_HTML], detailHtmlAfterRepair: DETAIL_HTML });
+  let observedMessage: string | undefined;
+  const repairDeps: RepairDeps = {
+    sendInteraction: (req) => {
+      observedMessage = req.message;
+      return Promise.resolve({
+        request_id: req.request_id ?? "test-request",
+        status: "success",
+        type: "INTERACTION_RESPONSE",
+      });
+    },
+  };
+  await resolveOrderDetail(page, flags, "HEB1000000001", repairDeps);
+  assert.ok(observedMessage);
+  assert.doesNotMatch(observedMessage ?? "", /password/i);
+});
+
 // ─── #13: cross-page dedup (pagination-boundary repeat) ───────────────────
 
 test("runForwardScan: an order id repeated across two list pages is only processed once", async () => {
   const { deps, emitted } = makeRecordingDeps({ wantsItems: false });
-  const paginationNav = `<nav aria-label="Pagination"><a href="?page=1">1</a><a href="?page=2">2</a><a href="?page=3">3</a></nav>`;
+  // maxPage advertised as 2 (matching reality: only pages 1-2 have orders) so
+  // the walk completes honestly at page 2 without ever requesting page 3 —
+  // under the maxPage-bounded completion contract, an empty page 3 would
+  // otherwise be an error (empty at-or-before an advertised maxPage), not a
+  // terminal signal; this test's purpose is dedup, not empty-page handling.
+  const paginationNav = `<nav aria-label="Pagination"><a href="?page=1">1</a><a href="?page=2">2</a></nav>`;
   const pages: Record<number, string> = {
     1: `<html><body><main>
       <a href="/my-account/order-history/HEB1000000002">July 14, 2026 $10.00, 1 items</a>
@@ -302,7 +578,6 @@ test("runForwardScan: an order id repeated across two list pages is only process
       <a href="/my-account/order-history/HEB1000000000">July 12, 2026 $30.00, 3 items</a>
       ${paginationNav}
     </main></body></html>`,
-    3: `<html><body><h3>Order History</h3><nav aria-label="breadcrumb"></nav><div data-testid="empty"></div></body></html>`,
   };
   let currentPage = 1;
   const page = new Proxy(
@@ -346,9 +621,14 @@ test("runForwardScan: item-enriched scan (wantsItems: true) still fetches page 2
   // that overwrites page.content() with detail HTML on every order-detail
   // goto() reproduces the bug directly — if pagination is (re-)read from
   // page.content() after the per-order loop runs, it sees detail HTML (no
-  // pagination nav), parseMaxPage returns 1, and the scan stops after page 1.
+  // pagination nav), resolveMaxPage resolves "absent" (fails closed) instead
+  // of the real maxPage, and the scan would incorrectly stop or error after
+  // page 1.
   const { deps, emitted } = makeRecordingDeps({ wantsItems: true, wantsOrders: true });
-  const paginationNav = `<nav aria-label="Pagination"><a href="?page=1">1</a><a href="?page=2">2</a><a href="?page=3">3</a></nav>`;
+  // maxPage advertised as 2 — see the sibling dedup test's comment above for
+  // why an empty page 3 is no longer a valid terminal signal under the
+  // maxPage-bounded completion contract.
+  const paginationNav = `<nav aria-label="Pagination"><a href="?page=1">1</a><a href="?page=2">2</a></nav>`;
   const listPages: Record<number, string> = {
     1: `<html><body><main>
       <a href="/my-account/order-history/HEB1000000002">July 14, 2026 $10.00, 1 items</a>
@@ -360,7 +640,6 @@ test("runForwardScan: item-enriched scan (wantsItems: true) still fetches page 2
       <a href="/my-account/order-history/HEB1000000000">July 12, 2026 $30.00, 3 items</a>
       ${paginationNav}
     </main></body></html>`,
-    3: `<html><body><h3>Order History</h3><nav aria-label="breadcrumb"></nav><div data-testid="empty"></div></body></html>`,
   };
   let lastContent = "";
   const page = new Proxy(
@@ -472,11 +751,60 @@ test("runForwardScan: page 2's goto() rejecting must not be classified as termin
   );
 });
 
-test("runForwardScan: a genuine empty page 2 (successful goto, real end-of-history) still classifies terminal", async () => {
-  // Companion/no-regression check: when the goto() itself SUCCEEDS and page 2
-  // is legitimately the end of history, the scan must still stop normally
-  // (return, not throw) with only page 1's order emitted.
+test("runForwardScan: a genuine single-page result (maxPage: 1, affirmatively asserted) completes without requesting page 2", async () => {
+  // design.md Decision 3 / Stop Condition #3: an empty page 2 is no longer a
+  // possible terminal signal when the source's own pagination metadata
+  // advertised a higher maxPage (that combination is now an ERROR — see the
+  // "empty page before maxPage" test below). A genuine one-page result is
+  // instead proven by page 1's own metadata affirmatively asserting
+  // maxPage: 1 (here, a nav with exactly one page=1 link and no higher
+  // link) — the walk completes after page 1 and never requests page 2 at all.
   const { deps, emitted } = makeRecordingDeps({ wantsItems: false });
+  const singlePageNav = `<nav aria-label="Pagination"><a href="?page=1">1</a></nav>`;
+  const page1Html = `<html><body><main>
+      <a href="/my-account/order-history/HEB1000000001">July 13, 2026 $20.00, 2 items</a>
+      ${singlePageNav}
+    </main></body></html>`;
+  let gotoCount = 0;
+  const page = new Proxy(
+    {},
+    {
+      get(_target, prop): unknown {
+        if (prop === "goto") {
+          return (): Promise<null> => {
+            gotoCount++;
+            return Promise.resolve(null);
+          };
+        }
+        if (prop === "waitForSelector") {
+          return (): Promise<null> => Promise.resolve(null);
+        }
+        if (prop === "content") {
+          return (): Promise<string> => Promise.resolve(page1Html);
+        }
+        if (prop === "url") {
+          return (): string => "https://www.heb.com/my-account/your-orders?page=1";
+        }
+        throw new Error(`unexpected page.${String(prop)} in genuine-single-page test stub`);
+      },
+    }
+  ) as Page;
+
+  const newestOrderDate = await runForwardScan(page, deps, makeRunFlags(), null);
+
+  assert.equal(gotoCount, 1, "a genuine single-page result must never request page 2");
+  assert.equal(newestOrderDate, "2026-07-13", "page 1's order must still be processed normally");
+  const orderIds = emitted.filter((r) => r.stream === "orders").map((r) => r.data.id);
+  assert.deepEqual(orderIds, ["HEB1000000001"]);
+});
+
+test("runForwardScan: an empty page before the advertised maxPage fails closed (throws), never silently terminal", async () => {
+  // The direct replacement for the old (now-rejected) "empty page N>1 is
+  // terminal" behavior: page 1 advertises maxPage: 2, but page 2 comes back
+  // with zero order cards — this is now an error (Stop Condition #3), not a
+  // possible end-of-history signal, because the source itself claimed a
+  // second page of orders exists.
+  const { deps } = makeRecordingDeps({ wantsItems: false });
   const paginationNav = `<nav aria-label="Pagination"><a href="?page=1">1</a><a href="?page=2">2</a></nav>`;
   const pages: Record<number, string> = {
     1: `<html><body><main>
@@ -506,19 +834,68 @@ test("runForwardScan: a genuine empty page 2 (successful goto, real end-of-histo
         if (prop === "url") {
           return (): string => `https://www.heb.com/my-account/your-orders?page=${currentPage}`;
         }
-        throw new Error(`unexpected page.${String(prop)} in genuine-terminal test stub`);
+        throw new Error(`unexpected page.${String(prop)} in empty-before-maxPage test stub`);
       },
     }
   ) as Page;
 
-  const newestOrderDate = await runForwardScan(page, deps, makeRunFlags(), null);
+  await assert.rejects(
+    () => runForwardScan(page, deps, makeRunFlags(), null),
+    // Page 2's own HTML has zero order cards AND no pagination nav — so
+    // `resolveDomMaxPage` on page 2 resolves "absent" rather than a numeric
+    // value, which classifyEmptyListPage also treats as fail-closed (not
+    // just "empty before a resolved maxPage"). Either failure reason proves
+    // the same point: no reading of page 2 in isolation can be terminal when
+    // page 1 advertised more pages exist.
+    /heb_empty_list_page_(empty_page_before_max_page|pagination_metadata_absent)/,
+    "an empty page at or before the advertised maxPage must fail closed, not be treated as terminal"
+  );
+});
 
-  assert.equal(newestOrderDate, "2026-07-13", "page 1's order must still be processed normally");
-  const orderIds = emitted.filter((r) => r.stream === "orders").map((r) => r.data.id);
-  assert.deepEqual(
-    orderIds,
-    ["HEB1000000001"],
-    "a genuine end-of-history on page 2 (successful goto, no cards) must not throw or fabricate extra orders"
+test("runForwardScan: an empty page whose OWN pagination nav still agrees maxPage=2 hits empty_page_before_max_page exactly", async () => {
+  // Narrower companion to the test above: here page 2 itself still carries
+  // the same pagination nav (so resolveDomMaxPage on page 2 resolves to 2,
+  // not "absent"), isolating the empty_page_before_max_page branch
+  // specifically from the pagination_metadata_absent branch.
+  const { deps } = makeRecordingDeps({ wantsItems: false });
+  const paginationNav = `<nav aria-label="Pagination"><a href="?page=1">1</a><a href="?page=2">2</a></nav>`;
+  const pages: Record<number, string> = {
+    1: `<html><body><main>
+      <a href="/my-account/order-history/HEB1000000001">July 13, 2026 $20.00, 2 items</a>
+      ${paginationNav}
+    </main></body></html>`,
+    2: `<html><body><main>${paginationNav}</main></body></html>`,
+  };
+  let currentPage = 1;
+  const page = new Proxy(
+    {},
+    {
+      get(_target, prop): unknown {
+        if (prop === "goto") {
+          return (url: string): Promise<null> => {
+            const m = /page=(\d+)/.exec(url);
+            currentPage = m?.[1] ? Number(m[1]) : 1;
+            return Promise.resolve(null);
+          };
+        }
+        if (prop === "waitForSelector") {
+          return (): Promise<null> => Promise.resolve(null);
+        }
+        if (prop === "content") {
+          return (): Promise<string> => Promise.resolve(pages[currentPage] ?? "");
+        }
+        if (prop === "url") {
+          return (): string => `https://www.heb.com/my-account/your-orders?page=${currentPage}`;
+        }
+        throw new Error(`unexpected page.${String(prop)} in empty-before-maxPage-with-nav test stub`);
+      },
+    }
+  ) as Page;
+
+  await assert.rejects(
+    () => runForwardScan(page, deps, makeRunFlags(), null),
+    /heb_empty_list_page_empty_page_before_max_page/,
+    "an empty page whose own metadata still resolves a maxPage must classify as empty_page_before_max_page, not absent"
   );
 });
 
@@ -555,7 +932,13 @@ test("recoverPendingOrderItemDetailGaps: hydrates a pending order_items gap and 
 
   const result = await recoverPendingOrderItemDetailGaps(
     page,
-    { detailGaps: [makeGap("HEB1000000001")], emit: deps.emit, emitRecord: deps.emitRecord, emittedAt: deps.emittedAt },
+    {
+      detailGaps: [makeGap("HEB1000000001")],
+      emit: deps.emit,
+      emitRecord: deps.emitRecord,
+      emittedAt: deps.emittedAt,
+      sendInteraction: deps.sendInteraction,
+    },
     flags
   );
 
@@ -579,7 +962,13 @@ test("recoverPendingOrderItemDetailGaps: a failed recovery re-emits a pending ga
 
   const result = await recoverPendingOrderItemDetailGaps(
     page,
-    { detailGaps: [makeGap("HEB1000000002")], emit: deps.emit, emitRecord: deps.emitRecord, emittedAt: deps.emittedAt },
+    {
+      detailGaps: [makeGap("HEB1000000002")],
+      emit: deps.emit,
+      emitRecord: deps.emitRecord,
+      emittedAt: deps.emittedAt,
+      sendInteraction: deps.sendInteraction,
+    },
     flags
   );
 
@@ -603,6 +992,7 @@ test("recoverPendingOrderItemDetailGaps: a session-repair failure stops draining
       emit: deps.emit,
       emitRecord: deps.emitRecord,
       emittedAt: deps.emittedAt,
+      sendInteraction: deps.sendInteraction,
     },
     flags
   );
@@ -632,6 +1022,7 @@ test("recoverPendingOrderItemDetailGaps: a legacy gap with no order_date does NO
       emit: deps.emit,
       emitRecord: deps.emitRecord,
       emittedAt: deps.emittedAt,
+      sendInteraction: deps.sendInteraction,
     },
     flags
   );
@@ -660,7 +1051,13 @@ test("recoverPendingOrderItemDetailGapsBeforeForwardRun: recoveryOnly suppresses
 
   const result = await recoverPendingOrderItemDetailGapsBeforeForwardRun(
     page,
-    { detailGaps: [makeGap("HEB1000000005")], emit: deps.emit, emitRecord: deps.emitRecord, emittedAt: deps.emittedAt },
+    {
+      detailGaps: [makeGap("HEB1000000005")],
+      emit: deps.emit,
+      emitRecord: deps.emitRecord,
+      emittedAt: deps.emittedAt,
+      sendInteraction: deps.sendInteraction,
+    },
     flags,
     { recoveryOnly: true, wantsItems: true }
   );
@@ -675,7 +1072,13 @@ test("recoverPendingOrderItemDetailGapsBeforeForwardRun: order_items out of scop
 
   const result = await recoverPendingOrderItemDetailGapsBeforeForwardRun(
     NEVER_CALLED_PAGE,
-    { detailGaps: [makeGap("HEB1000000006")], emit: deps.emit, emitRecord: deps.emitRecord, emittedAt: deps.emittedAt },
+    {
+      detailGaps: [makeGap("HEB1000000006")],
+      emit: deps.emit,
+      emitRecord: deps.emitRecord,
+      emittedAt: deps.emittedAt,
+      sendInteraction: deps.sendInteraction,
+    },
     flags,
     { recoveryOnly: false, wantsItems: false }
   );

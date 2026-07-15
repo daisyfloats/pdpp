@@ -483,16 +483,36 @@ export function createSqliteConnectorInstanceStore() {
     },
 
     listByOwner(ownerSubjectId, { limit = LIST_LIMIT } = {}) {
-      // Draft instances are invisible to every connection read surface; the
+      // Draft instances are invisible to this read; the
       // `connectorInstancesListByOwner` query excludes `status = 'draft'` in
       // SQL (so the LIMIT window counts only visible rows). The JS post-filter
       // below is defense-in-depth in case the query is ever swapped. This is
-      // the single choke point that hides drafts from the dashboard,
-      // /_ref/connections, /_ref/connector-instances, owner-agent reads,
-      // templates, and device-exporter listings. See Decision 2.
+      // the choke point for /_ref/connections, /_ref/connector-instances,
+      // owner-agent reads, templates, and device-exporter listings — surfaces
+      // where a not-yet-ingested draft would read as a misleadingly "already
+      // connected" row. See Decision 2. The owner-facing dashboard/Sources/
+      // Syncs summary path is the one deliberate exception: it needs drafts
+      // visible (as an explicit setup-in-progress state) for connection
+      // discoverability, so it reads `listByOwnerIncludingDrafts` instead. See
+      // fix-pending-connection-discovery design.
       return getMany(referenceQueries.connectorInstancesListByOwner, [ownerSubjectId], { limit })
         .rows.map(mapInstance)
         .filter((instance) => !READ_SURFACE_HIDDEN_STATUSES.has(instance.status));
+    },
+
+    // Same rows as `listByOwner`, but includes `draft` instances. Scoped to
+    // the dashboard/Sources/Syncs connector-summary projection
+    // (`listConnectorInstanceRowsForDashboard` in ref-control.ts) — the one
+    // owner-facing surface responsible for making a freshly created,
+    // not-yet-ingested connection discoverable as "setup in progress" rather
+    // than invisible until its first successful ingest. Every other consumer
+    // of `listByOwner` should keep hiding drafts (see Decision 2 above); do
+    // not redirect a new caller here without confirming it renders a draft as
+    // a distinct pending state, not as an already-configured connection.
+    listByOwnerIncludingDrafts(ownerSubjectId, { limit = LIST_LIMIT } = {}) {
+      return getMany(referenceQueries.connectorInstancesListByOwnerIncludingDrafts, [ownerSubjectId], {
+        limit,
+      }).rows.map(mapInstance);
     },
 
     resolveActiveByConnector(ownerSubjectId, connectorId) {
@@ -773,13 +793,29 @@ export function createPostgresConnectorInstanceStore() {
     },
 
     async listByOwner(ownerSubjectId, { limit = LIST_LIMIT } = {}) {
-      // Draft instances are invisible to every connection read surface (the
-      // single choke point — see SQLite arm / Decision 2). Filtered in SQL here
-      // so the LIMIT applies to visible rows.
+      // Draft instances are invisible to this read (see SQLite arm /
+      // Decision 2). Filtered in SQL here so the LIMIT applies to visible
+      // rows. The dashboard/Sources/Syncs summary path is the one deliberate
+      // exception — see `listByOwnerIncludingDrafts` below.
       const result = await postgresQuery(
         `SELECT connector_instance_id, owner_subject_id, connector_id, display_name, status, source_kind, source_binding_key, source_binding_json, created_at, updated_at, revoked_at
          FROM connector_instances
          WHERE owner_subject_id = $1 AND status <> 'draft'
+         ORDER BY connector_id ASC, created_at ASC, connector_instance_id ASC
+         LIMIT $2`,
+        [ownerSubjectId, limit],
+      );
+      return result.rows.map(mapInstance);
+    },
+
+    // Same rows as `listByOwner`, but includes `draft` instances. See the
+    // SQLite arm's `listByOwnerIncludingDrafts` for the scoping rule (dashboard
+    // summary path only).
+    async listByOwnerIncludingDrafts(ownerSubjectId, { limit = LIST_LIMIT } = {}) {
+      const result = await postgresQuery(
+        `SELECT connector_instance_id, owner_subject_id, connector_id, display_name, status, source_kind, source_binding_key, source_binding_json, created_at, updated_at, revoked_at
+         FROM connector_instances
+         WHERE owner_subject_id = $1
          ORDER BY connector_id ASC, created_at ASC, connector_instance_id ASC
          LIMIT $2`,
         [ownerSubjectId, limit],

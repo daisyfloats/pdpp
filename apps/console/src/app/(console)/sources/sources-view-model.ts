@@ -41,6 +41,7 @@ import type {
 } from "../lib/ref-client.ts";
 import {
   isRevokedConnector,
+  isSetupInProgressConnector,
   projectSourceActionability,
   type SourceOwnerActionCue,
   type SourcePrimaryVerdictAction,
@@ -267,6 +268,25 @@ export function exploreHrefFor(connectionId: string, streamName: string): string
   return `${EXPLORE_BASE}?${params.toString()}`;
 }
 
+/**
+ * The single "Continue/Open" target for one source row. A draft connection
+ * has no `/sources/:id` detail page (there is no health/coverage/schedule
+ * evidence to show yet) — its one durable, binding-agnostic status surface
+ * is `/connect/status/:id` (`connect/status/[connectionId]/page.tsx`), which
+ * already resolves `draft` connections for both static-secret and
+ * browser-enrollment-shell setup. Every owner-facing "Continue setup" CTA
+ * (list row click, next-action CTA, passport-foot action, and — via
+ * `syncs-model.ts`'s shared projection — the Syncs pending-setup card) binds
+ * to THIS href, so there is exactly one place a fresh connection resolves
+ * to. See fix-pending-connection-discovery design.
+ */
+export function sourceDetailHrefFor(routeId: string, summary: RefConnectorSummary): string {
+  if (isSetupInProgressConnector(summary)) {
+    return `/connect/status/${encodeURIComponent(routeId)}`;
+  }
+  return `/sources/${encodeURIComponent(routeId)}`;
+}
+
 function manifestMatchesConnectorId(manifest: SourceManifestLike, connectorId: string): boolean {
   const canonical = canonicalConnectorKey(connectorId);
   return (
@@ -453,7 +473,7 @@ export function toSourceInstanceView(
     connectorId,
     connectionId,
     connectorInstanceId,
-    detailHref: `/sources/${encodeURIComponent(routeId)}`,
+    detailHref: sourceDetailHrefFor(routeId, summary),
     displayName,
     kind,
     listKind,

@@ -1,4 +1,3 @@
-import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -12,10 +11,16 @@ function read(path) {
 // the consumer wiring only make sense when it is installed; skip them cleanly
 // when it is absent, matching the shim's degrade-not-crash semantics. Boundary
 // assertions that verify PDPP-owned ownership need no dependency and always run.
-const require = createRequire(import.meta.url);
-function remoteSurfaceInstalled() {
+//
+// The package is ESM-only (exports declares only "import"/"types" conditions,
+// no "require"), so require.resolve() always throws here regardless of
+// whether the package is installed — that false-negative silently skipped
+// the one real package-consumer assertion below in every environment,
+// including CI. Use dynamic import() instead, which resolves the same
+// exports map require.resolve() cannot.
+async function remoteSurfaceInstalled() {
   try {
-    require.resolve('@opendatalabs/remote-surface/leases');
+    await import('@opendatalabs/remote-surface/leases');
     return true;
   } catch {
     return false;
@@ -61,7 +66,7 @@ test('run-target registry and connector handoff remain reference-owned host orch
   assert.match(registration, /PDPP_STREAMING_REGISTRATION_TOKEN/);
 });
 
-test('dynamic n.eko allocation seams use package leases while Docker lifecycle stays reference-owned', (t) => {
+test('dynamic n.eko allocation seams use package leases while Docker lifecycle stays reference-owned', async (t) => {
   const leaseStore = read('reference-implementation/server/stores/browser-surface-lease-store.ts');
   const compose = read('docker-compose.neko.yml');
   const allocator = read('reference-implementation/server/neko-surface-allocator-server.ts');
@@ -78,7 +83,7 @@ test('dynamic n.eko allocation seams use package leases while Docker lifecycle s
 
   // The lease store consumes the package's /leases seam — only meaningful when
   // the optional dependency is installed.
-  if (!remoteSurfaceInstalled()) {
+  if (!(await remoteSurfaceInstalled())) {
     t.skip('@opendatalabs/remote-surface not installed; skipping package-consumer assertion');
     return;
   }

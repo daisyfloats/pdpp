@@ -103,6 +103,18 @@ export const DISPLAY_MESSAGES: Record<string, string> = {
   heb_dom_wiring_pending: "H-E-B support isn't wired up yet",
   history_not_found: "We couldn't find any history to import",
   http_error: "We hit a network problem talking to the service",
+  // ─── H-E-B order-history pagination honesty (2026-07-15) ──────────────────
+  // Emitted when the source's own page-count signal can't be trusted, so the
+  // connector refuses to guess rather than silently under-collecting.
+  pagination_metadata_absent:
+    "H-E-B didn't tell us how many pages of orders there are, so we stopped to avoid missing any",
+  pagination_metadata_contradictory:
+    "H-E-B gave us conflicting page-count information, so we stopped to avoid missing any orders",
+  empty_page_before_max_page:
+    "We hit an empty page of orders before we expected to, so we stopped to check rather than assume we were done",
+  list_page_navigation_failed:
+    "We couldn't load a page of your H-E-B order history and didn't want to assume that meant the end",
+  login: "H-E-B needs you to sign back in or complete a verification check",
   hydrate_crashed: "Something went wrong while loading the page",
   ics_fetch_failed: "We couldn't download the calendar feed",
   instagram_graphql_wiring_pending: "Instagram support isn't wired up yet",

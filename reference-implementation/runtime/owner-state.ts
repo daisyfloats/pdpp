@@ -81,6 +81,7 @@ export type OwnerStateResolver =
   | "owner_paused"
   | "refresh_due"
   | "retired"
+  | "setup_in_progress"
   | "system_degraded";
 
 /**
@@ -119,13 +120,14 @@ export interface OwnerState {
 }
 
 /**
- * Real lifecycle evidence for `retired`. Omit (pass `null`) when the caller
- * has no instance-level lifecycle row in scope (e.g. the connector-keyed
- * detail path, which has no instance row) — `retired` is then unreachable
- * rather than inferred from health shape.
+ * Real lifecycle evidence for `retired` and `setup_in_progress`. Omit (pass
+ * `null`) when the caller has no instance-level lifecycle row in scope (e.g.
+ * the connector-keyed detail path, which has no instance row) — both
+ * `retired` and `setup_in_progress` are then unreachable rather than inferred
+ * from health shape.
  */
 export interface OwnerStateLifecycle {
-  readonly status: "active" | "revoked" | string;
+  readonly status: "active" | "draft" | "revoked" | string;
 }
 
 /**
@@ -285,6 +287,18 @@ function resolveOwnerStateResolver(
     return "retired";
   }
 
+  // Setup in progress: ONLY from explicit lifecycle evidence (the connector-
+  // instance row's own `status`), same discipline as `retired` (design gate
+  // #2's sibling). A `draft` connection has not completed its first
+  // credential capture / browser enrollment and has never ingested, so its
+  // health/schedule/coverage shape is not yet meaningful — checked before
+  // every other resolver so a draft never reads as `needs_owner`,
+  // `not_measured`, or (worse) `healthy`. See
+  // fix-pending-connection-discovery design.
+  if (evidence.lifecycle?.status === "draft") {
+    return "setup_in_progress";
+  }
+
   // A genuine defect (owner-attention, maintainer code_fix) always outranks
   // a merely-paused schedule: a disabled schedule must never mask a more
   // urgent credential failure or maintainer-blocked coverage gap underneath
@@ -371,6 +385,7 @@ const RESOLVER_OWNER: Record<OwnerStateResolver, OwnerOfState> = {
   owner_paused: "owner",
   refresh_due: "owner",
   retired: "maintainer",
+  setup_in_progress: "owner",
   system_degraded: "system",
 };
 
@@ -383,8 +398,9 @@ const RESOLVER_OWNER: Record<OwnerStateResolver, OwnerOfState> = {
  * both are positive current facts (a live pass, or a successful proof), not
  * a stale defect being re-shown. `none` (no evidence at all) is `observed`
  * too — an absence of evidence is not a frozen defect being re-shown; it
- * pairs with `resolver: "not_measured"`/`"healthy"` (never-run), which is
- * already the honest "nothing to freeze" case.
+ * pairs with `resolver: "not_measured"`/`"healthy"` (never-run) and
+ * `"setup_in_progress"` (draft, not yet ingested), all of which are honest
+ * "nothing to freeze" cases.
  */
 function derivePosture(evidence: OwnerStateEvidence): OwnerStatePosture {
   return evidence.source === "latest_terminal_run" ? "frozen-since-last-run" : "observed";

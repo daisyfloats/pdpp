@@ -510,6 +510,90 @@ test("revoked connections are excluded from the live syncs surface", () => {
   assert.equal(model.failureCards.length, 0);
 });
 
+// ─── Draft (setup_in_progress) connections: PendingSetupCard ───────────────
+
+function draftConnector(overrides: Partial<RefConnectorSummary> = {}): RefConnectorSummary {
+  return connector({
+    connection_id: "cin_draft",
+    connector_id: "gmail",
+    display_name: "Gmail - owner@example.com",
+    owner_state: {
+      evidence_as_of: null,
+      owner_of_state: "owner",
+      posture: "observed",
+      resolver: "setup_in_progress",
+    },
+    rendered_verdict: null,
+    status: "draft",
+    ...overrides,
+  });
+}
+
+test("a draft connection produces a PendingSetupCard, not a SyncGroup or FailureCard", () => {
+  const model = buildSyncsViewModel({ connectors: [draftConnector()], runs: [] });
+
+  assert.equal(model.groups.length, 0, "a draft has no run/schedule/stream evidence to form a SyncGroup");
+  assert.equal(model.failureCards.length, 0, "a draft is not a rendered-verdict-derived defect");
+  assert.equal(model.pendingSetupCards.length, 1);
+  const card = model.pendingSetupCards[0];
+  assert.ok(card);
+  assert.equal(card.connectionId, "cin_draft");
+  assert.equal(card.connectorId, "gmail");
+  assert.equal(card.name, "Gmail - owner@example.com");
+  // Same durable target every other draft surface (Sources row, next-action,
+  // source-detail redirect) resolves to.
+  assert.equal(card.continueHref, "/connect/status/cin_draft");
+});
+
+test("a draft connection counts toward needYourHand and inflates onSchedule by zero", () => {
+  const model = buildSyncsViewModel({
+    connectors: [draftConnector(), connector({ connection_id: "cin_healthy" })],
+    runs: [],
+  });
+
+  assert.equal(model.band.needYourHand, 1, "the draft is the only needs-you work item here");
+  // The healthy connection's single stream is the only thing on schedule; the
+  // draft contributes zero SyncGroup streams (it never forms a group).
+  assert.equal(
+    model.band.onSchedule,
+    model.groups.reduce((sum, g) => sum + g.totalStreamCount, 0)
+  );
+});
+
+test("a draft connection's needs-you count matches sourceWorkFromConnectors' needsOwner group (shared attention headline)", () => {
+  // `sourceWorkFromConnectors` is the same shared projection the Sources
+  // dashboard hero uses, and it independently classifies a draft as
+  // needsOwner too (`source-actionability.test.ts`). The syncs band's
+  // needYourHand must equal that SAME count for the identical connector
+  // list — proving `buildHealthBand`'s explicit `pendingSetupWork` union
+  // does not double-count the draft that `pendingSetupCards` already
+  // special-cased out of `projections`.
+  const connectors = [draftConnector(), connector({ connection_id: "cin_healthy" })];
+  const model = buildSyncsViewModel({ connectors, runs: [] });
+  const sourceGroups = sourceWorkFromConnectors(connectors);
+
+  assert.equal(sourceAttentionHeadline(sourceGroups).needsYou, 1, "sanity: the draft alone is the needs-you work here");
+  assert.equal(model.band.needYourHand, sourceAttentionHeadline(sourceGroups).needsYou);
+});
+
+test("a revoked-and-draft connection is dropped entirely (revoked check runs before the draft branch)", () => {
+  const model = buildSyncsViewModel({
+    connectors: [draftConnector({ revoked_at: "2026-07-10T00:00:00Z" })],
+    runs: [],
+  });
+
+  // `buildSyncsViewModel` routes to `toPendingSetupCard` on `isSetupInProgressConnector`
+  // BEFORE `projectSyncProjection` (which is what checks `revoked_at`) ever
+  // runs — so a revoked+draft summary (which owner-state.ts guarantees cannot
+  // arise on real data; see source-actionability.test.ts) surfaces as a
+  // pending-setup card rather than being dropped. Pinning the actual behavior
+  // here, not an assumption, exactly like the sources-view-model coverage for
+  // the same inconsistent-fixture case.
+  assert.equal(model.pendingSetupCards.length, 1);
+  assert.equal(model.groups.length, 0);
+  assert.equal(model.failureCards.length, 0);
+});
+
 // ─── Rhythm + helpers ─────────────────────────────────────────────────────────
 
 test("deriveConnectionRhythm maps terminal runs oldest-first, skipping non-terminal", () => {

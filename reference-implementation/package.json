@@ -71,6 +71,6 @@
   },
   "license": "Apache-2.0",
   "optionalDependencies": {
-    "@opendatalabs/remote-surface": "^0.3.0"
+    "@opendatalabs/remote-surface": "^0.3.1"
   }
 }

@@ -16,7 +16,7 @@ import {
 
 export type SourceWorkGroupId = "needsOwner" | "notMeasured" | "review" | "systemIssue" | "working";
 
-export type SourceStatusKind = "blocked" | "degraded" | "healthy" | "revoked" | "unknown";
+export type SourceStatusKind = "blocked" | "degraded" | "healthy" | "pending" | "revoked" | "unknown";
 
 export type SourceStatusTone = "destructive" | "muted" | "success" | "warning";
 
@@ -164,6 +164,24 @@ export function isRevokedConnector(connector: RefConnectorSummary): boolean {
   return connector.status === "revoked" || Boolean(connector.revoked_at);
 }
 
+/**
+ * A `draft` connection has completed neither its credential capture nor its
+ * first ingest — `rendered_verdict`/`connection_health` carry no lifecycle
+ * concept (they are built from health/coverage/schedule evidence that a
+ * draft simply does not have yet), so this is a lifecycle check independent
+ * of the verdict, exactly like {@link isRevokedConnector}. Prefers the
+ * server-derived `owner_state.resolver` (the closed, exhaustively-tested
+ * source of truth — `runtime/owner-state.ts`) and falls back to the raw
+ * `status` field for a reference build that predates `owner_state`. See
+ * fix-pending-connection-discovery design.
+ */
+export function isSetupInProgressConnector(connector: RefConnectorSummary): boolean {
+  if (connector.owner_state) {
+    return connector.owner_state.resolver === "setup_in_progress";
+  }
+  return connector.status === "draft";
+}
+
 export function isOwnerSatisfiableAction(action: RefRequiredAction | null | undefined): action is RefRequiredAction {
   return Boolean(action && action.audience === "owner" && action.satisfied_when.kind !== "none");
 }
@@ -207,10 +225,18 @@ function labelWithFreshness(base: string, note: string | null): string {
 
 export function deriveRenderedSourceStatus(
   verdict: RefRenderedVerdict | null | undefined,
-  revoked: boolean
+  revoked: boolean,
+  pending = false
 ): SourceStatusFlag {
   if (revoked) {
     return { kind: "revoked", dot: "⊘", tone: "muted", label: "Revoked", freshnessNote: null };
+  }
+  // Setup-in-progress overrides any verdict shape, same priority as revoked:
+  // a draft has no meaningful health/coverage evidence yet (see
+  // `isSetupInProgressConnector`), so its verdict tone (if any) must never be
+  // shown as the status.
+  if (pending) {
+    return { kind: "pending", dot: "◌", tone: "muted", label: "Setup in progress", freshnessNote: null };
   }
   if (!verdict) {
     return {
@@ -230,9 +256,32 @@ export function deriveRenderedSourceStatus(
   };
 }
 
+/** The one owner-facing CTA label for a draft, not-yet-ingested connection. */
+export const SETUP_IN_PROGRESS_CTA_LABEL = "Continue setup";
+
+/**
+ * A draft connection's `rendered_verdict` carries no lifecycle concept (see
+ * {@link isSetupInProgressConnector}), so it never contains a "continue
+ * setup" required action — this synthesizes the one honest CTA for that
+ * state instead of reading it out of the verdict. The link target is the
+ * SAME `detailHref` every other next-action CTA uses; `sources-view-model.ts`
+ * routes `detailHref` to the durable `/connect/status/:id` page for a draft,
+ * so this action, the Sources row, and the Syncs pending-setup card all
+ * resolve to one place.
+ */
 export function formatRenderedRequiredAction(
-  verdict: RefRenderedVerdict | null | undefined
+  verdict: RefRenderedVerdict | null | undefined,
+  pending = false
 ): FormattedNextAction | null {
+  if (pending) {
+    return {
+      actionTarget: "connection_detail",
+      caveat: null,
+      label: SETUP_IN_PROGRESS_CTA_LABEL,
+      notificationHint: null,
+      variant: "structured",
+    };
+  }
   const action = primaryRequiredAction(verdict);
   if (!isOwnerSatisfiableAction(action)) {
     return null;
@@ -246,9 +295,33 @@ export function formatRenderedRequiredAction(
   };
 }
 
+/**
+ * Synthesizes the same "Continue setup" action as
+ * {@link formatRenderedRequiredAction}, in the passport-foot shape. Marked
+ * `ownerRunnable` (not a `refresh_now`/`retry_gap` kind) so
+ * `CollectionRunAction` renders it as a Link to `detailHref` rather than
+ * falling through to the live "Sync now" button — a draft has no usable
+ * credential/session yet, so offering to sync it now would be dishonest.
+ */
+function setupInProgressPrimaryVerdictAction(): SourcePrimaryVerdictAction {
+  return {
+    audience: "owner",
+    channel: "attention",
+    cta: SETUP_IN_PROGRESS_CTA_LABEL,
+    kind: "reauth",
+    ownerRunnable: true,
+    satisfiedWhenKind: "credential_present_and_unrejected",
+    terminal: false,
+  };
+}
+
 export function formatPrimaryVerdictAction(
-  verdict: RefRenderedVerdict | null | undefined
+  verdict: RefRenderedVerdict | null | undefined,
+  pending = false
 ): SourcePrimaryVerdictAction | null {
+  if (pending) {
+    return setupInProgressPrimaryVerdictAction();
+  }
   if (!verdict) {
     return null;
   }
@@ -398,6 +471,19 @@ export function sourceWorkItemFromConnector(connector: RefConnectorSummary): Sou
     return null;
   }
 
+  // Setup-in-progress outranks the verdict (see `isSetupInProgressConnector`):
+  // a draft has no health/coverage evidence to derive work from, and the
+  // owner genuinely has something to finish, so it always surfaces in the
+  // needs-you group with the same "Continue setup" CTA every other draft
+  // surface uses.
+  if (isSetupInProgressConnector(connector)) {
+    return itemFromConnector(connector, "needsOwner", {
+      actionLabel: SETUP_IN_PROGRESS_CTA_LABEL,
+      statusLabel: "needs you",
+      what: "Finish connecting this source to start its first sync.",
+    });
+  }
+
   const verdict = connector.rendered_verdict;
   if (!verdict) {
     const summary = deriveFailureSummary(connector.connection_health, null);
@@ -485,17 +571,20 @@ export function projectSourceActionability(connector: RefConnectorSummary): Sour
   const routeId = connectionRouteId(connector);
   const label = connectorLabel(connector);
   const revoked = isRevokedConnector(connector);
-  const primaryAction = primaryRequiredAction(connector.rendered_verdict);
-  const primaryVerdictAction = formatPrimaryVerdictAction(connector.rendered_verdict);
+  const pending = !revoked && isSetupInProgressConnector(connector);
+  const primaryAction = pending ? null : primaryRequiredAction(connector.rendered_verdict);
+  const primaryVerdictAction = formatPrimaryVerdictAction(connector.rendered_verdict, pending);
   return {
-    failureSummary: deriveFailureSummary(connector.connection_health, connector.rendered_verdict ?? null),
+    failureSummary: pending
+      ? null
+      : deriveFailureSummary(connector.connection_health, connector.rendered_verdict ?? null),
     label,
-    nextAction: formatRenderedRequiredAction(connector.rendered_verdict),
-    ownerActionByStream: ownerActionAvailabilityByStream(connector.rendered_verdict ?? null),
+    nextAction: formatRenderedRequiredAction(connector.rendered_verdict, pending),
+    ownerActionByStream: pending ? {} : ownerActionAvailabilityByStream(connector.rendered_verdict ?? null),
     ownerActionCue: ownerActionCueFromVerdictAction(primaryVerdictAction),
     primaryAction,
     primaryVerdictAction,
-    renderedStatus: deriveRenderedSourceStatus(connector.rendered_verdict, revoked),
+    renderedStatus: deriveRenderedSourceStatus(connector.rendered_verdict, revoked, pending),
     revoked,
     routeId,
     work: sourceWorkItemFromConnector(connector),
