@@ -75,6 +75,9 @@ const ADD_CONNECTION_GUIDANCE_RE = /AddConnectionGuidance/;
 // The sources page must load toSourcesView, not a raw catalog
 const TO_SOURCES_VIEW_RE = /toSourcesView/;
 const SOURCES_VIEW_COMPONENT_RE = /<SourcesView/;
+const SOURCES_PAGE_STATUS_HELPER_IMPORT_RE =
+  /isActiveConnectorRunSummaryStatus[\s\S]*from "\.\.\/lib\/connector-run-summary-status\.ts"/;
+const SOURCES_PAGE_STATUS_HELPER_CALL_RE = /isActiveConnectorRunSummaryStatus\(\s*s\.last_run\.status\s*\)/;
 const LIST_CONNECTOR_MANIFESTS_RE = /listConnectorManifests\(\)/;
 const BUILD_CONNECTOR_CATALOG_RE = /buildConnectorCatalog\(manifests\)/;
 const SOURCE_SETUP_CATALOG_RE = /<SourceSetupCatalog/;
@@ -193,6 +196,8 @@ test("Sources page projects through toSourcesView, not the full catalog picker",
   // page.tsx drives the view through toSourcesView (pure projection, no catalog).
   assert.match(records, TO_SOURCES_VIEW_RE);
   assert.match(records, SOURCES_VIEW_COMPONENT_RE);
+  assert.match(records, SOURCES_PAGE_STATUS_HELPER_IMPORT_RE);
+  assert.match(records, SOURCES_PAGE_STATUS_HELPER_CALL_RE);
   // The first screen must not import the full add-source catalog picker — that
   // belongs to /sources/add so existing-source monitoring stays light.
   const view = await readFile(VIEW_FILE, "utf8");

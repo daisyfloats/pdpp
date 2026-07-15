@@ -13,6 +13,7 @@
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { findManifestForConnectorId } from "../sources/lib/relationships.ts";
+import { isActiveConnectorRunSummaryStatus } from "./connector-run-summary-status.ts";
 import {
   getOwnerToken,
   getRsInternalUrl,
@@ -1342,8 +1343,6 @@ export async function streamHealth(
   };
 }
 
-const RUNNING_STATUSES = new Set(["started", "in_progress"]);
-
 function projectRun(
   summary:
     | {
@@ -1386,7 +1385,7 @@ export async function getConnectorOverview(connector: ConnectorManifest): Promis
     ]);
     const lastRun = projectRun(latestResp.data?.[0]);
     const lastSuccessfulRun = projectRun(successResp.data?.[0]);
-    const isRunning = lastRun != null && RUNNING_STATUSES.has(lastRun.status);
+    const isRunning = lastRun != null && isActiveConnectorRunSummaryStatus(lastRun.status);
 
     return {
       connector,

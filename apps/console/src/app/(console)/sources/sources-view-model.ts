@@ -30,6 +30,7 @@ import {
   manualUploadSetupFromManifest,
 } from "pdpp-reference-implementation/connection-setup-plan";
 import { formatStreamCollectionFacts, indexCollectionReportByStream } from "../lib/collection-report.ts";
+import { isActiveConnectorRunSummaryStatus } from "../lib/connector-run-summary-status.ts";
 import type { FormattedNextAction } from "../lib/next-action.ts";
 import type {
   RefConnectorRunSummary,
@@ -365,8 +366,7 @@ export function toSourceInstanceView(
   const routeId = connectionId ?? connectorInstanceId ?? actionability.routeId;
   const revoked = isRevokedConnector(summary);
   const isLocalDevicePush = Boolean(summary.local_device_progress);
-  const isRunning =
-    summary.last_run != null && (summary.last_run.status === "started" || summary.last_run.status === "in_progress");
+  const isRunning = summary.last_run != null && isActiveConnectorRunSummaryStatus(summary.last_run.status);
   const manualUploadHref = manualUploadHrefForSource(summary, options.manifests);
   const collectionFactsByStream = new Map(
     [...indexCollectionReportByStream(summary.collection_report)].map(([stream, entry]) => [

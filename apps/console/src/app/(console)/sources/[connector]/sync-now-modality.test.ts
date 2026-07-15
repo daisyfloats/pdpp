@@ -34,8 +34,12 @@ const PRIMARY_ACTION_KEYS_RAW_HEALTH = /derivePrimaryRowAction\(\{[\s\S]{0,220}h
 const SYNC_ACTION_LABEL_FROM_LAST_RUN = /const syncIdleLabel = syncActionIdleLabel\(overview\.lastRun\?\.status\)/;
 const SYNC_BUTTON_RECEIVES_IDLE_LABEL = /idleLabel=\{syncIdleLabel\}/;
 const ACTIVE_RUN_ID_FROM_SCHEDULE = /activeRunId:\s*schedule\?\.active_run_id \?\? null/;
+const ACTIVE_SUMMARY_STATUS_HELPER_IMPORT =
+  /isActiveConnectorRunSummaryStatus[\s\S]*from "\.\.\/\.\.\/lib\/connector-run-summary-status\.ts"/;
+const ACTIVE_SUMMARY_STATUS_HELPER_CALL =
+  /isRunning:[\s\S]*?lastRun != null &&[\s\S]*?isActiveConnectorRunSummaryStatus\(lastRun\.status\)/;
 const ACTIVE_RUN_HREF_FROM_ID =
-  /const activeRunHref = activeRunId \? `\/syncs\/\$\{encodeURIComponent\(activeRunId\)\}` : null;/;
+  /activeRunHref:\s*activeRunId \? `\/syncs\/\$\{encodeURIComponent\(activeRunId\)\}` : null,/;
 const ACTIVE_RUN_LINK_NO_PREFETCH = /href=\{activeRunHref\}\s+prefetch=\{false\}/;
 const ACTIVE_SYNC_LINK = /Active sync →/;
 const ALL_SYNCS_LINK = /All syncs →/;
@@ -114,6 +118,8 @@ test("detail page labels failed owner syncs as retryable", async () => {
 test("detail page uses the durable schedule active-run id for exact active-sync navigation", async () => {
   const src = await readFile(PAGE_FILE, "utf8");
   assert.match(src, ACTIVE_RUN_ID_FROM_SCHEDULE);
+  assert.match(src, ACTIVE_SUMMARY_STATUS_HELPER_IMPORT);
+  assert.match(src, ACTIVE_SUMMARY_STATUS_HELPER_CALL);
   assert.match(src, ACTIVE_RUN_HREF_FROM_ID);
   assert.match(src, ACTIVE_RUN_LINK_NO_PREFETCH);
   assert.match(src, ACTIVE_SYNC_LINK);

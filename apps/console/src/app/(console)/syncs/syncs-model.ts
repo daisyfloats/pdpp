@@ -26,6 +26,7 @@
 import { formatConnectorNameForDisplay, isFallbackConnectionLabel } from "@pdpp/operator-ui/lib/connector-display";
 import { indexCollectionReportByStream } from "../lib/collection-report.ts";
 import type { FailureSummary } from "../lib/connection-evidence.ts";
+import { isActiveConnectorRunSummaryStatus } from "../lib/connector-run-summary-status.ts";
 import type { RefCollectionReportEntry, RefConnectorSummary, RefSchedule, RunSummary } from "../lib/ref-client.ts";
 import {
   EMPTY_SOURCE_WORK_GROUPS,
@@ -78,7 +79,10 @@ export interface SyncRow {
 
 /** One connection's group of sync rows. */
 export interface SyncGroup {
-  /** Exact active run id from the durable schedule summary, when one exists. */
+  /**
+   * Exact active run id from durable current evidence:
+   * `schedule.active_run_id` when present, otherwise the active last-run id.
+   */
   activeRunId: string | null;
   /** Durable connection identity (`connection_id`). */
   connectionId: string;
@@ -612,6 +616,55 @@ function toFailureCard(projection: SyncProjection): FailureCard {
   };
 }
 
+function projectSyncProjection(input: {
+  connector: RefConnectorSummary;
+  runs: readonly RunSummary[];
+}): SyncProjection | null {
+  const { connector, runs } = input;
+  // Revoked connections are not active syncs; skip them from the live surface.
+  if (connector.revoked_at) {
+    return null;
+  }
+  const actionability = projectSourceActionability(connector);
+  const summary = actionability.failureSummary;
+  const work = actionability.work;
+  const renderedHealth = connector.rendered_verdict ? renderedStatusGroupHealth(actionability.renderedStatus) : null;
+  const failing = (renderedHealth ?? connectionHealth(summary)) === "failing";
+  const connectionRuns = connectionRunHistory({ connector, runs });
+  const { rows, lastFailed, lastRun } = buildSyncRows({ connector, connectionRuns, failing });
+  const lastAt = lastRun?.last_at ?? connector.last_run?.last_at ?? connector.last_successful_run?.last_at ?? null;
+  const lastAtMs = lastAt ? Date.parse(lastAt) : 0;
+  const eventCount = lastRun ? lastRun.event_count : null;
+  const lastRunDelta = lastRun === null ? null : describeDelta({ failed: lastFailed, eventCount });
+  const lastRunDuration = describeDuration(lastRun?.first_at ?? null, lastRun?.last_at ?? null);
+  const lastRunRhythm = deriveConnectionRhythm(connectionRuns);
+
+  return {
+    connector,
+    failing,
+    lastAtMs: Number.isNaN(lastAtMs) ? 0 : lastAtMs,
+    summary,
+    work,
+    group: {
+      activeRunId:
+        connector.schedule?.active_run_id ??
+        (connector.last_run && isActiveConnectorRunSummaryStatus(connector.last_run.status)
+          ? connector.last_run.run_id
+          : null),
+      name: connector.display_name,
+      connectionId: connector.connection_id,
+      connectorId: connector.connector_id,
+      health: failing ? "failing" : "ok",
+      lastRunDelta,
+      lastRunDuration,
+      lastRunAt: lastAt,
+      lastRunRhythm,
+      streams: rows,
+      totalStreamCount: rows.length,
+    },
+  };
+}
+
 /**
  * Build the entire Syncs view-model from the three real contracts.
  *
@@ -627,44 +680,10 @@ export function buildSyncsViewModel(input: {
   const projections: SyncProjection[] = [];
 
   for (const connector of input.connectors) {
-    // Revoked connections are not active syncs; skip them from the live surface.
-    if (connector.revoked_at) {
-      continue;
+    const projection = projectSyncProjection({ connector, runs: input.runs });
+    if (projection) {
+      projections.push(projection);
     }
-    const actionability = projectSourceActionability(connector);
-    const summary = actionability.failureSummary;
-    const work = actionability.work;
-    const renderedHealth = connector.rendered_verdict ? renderedStatusGroupHealth(actionability.renderedStatus) : null;
-    const failing = (renderedHealth ?? connectionHealth(summary)) === "failing";
-    const connectionRuns = connectionRunHistory({ connector, runs: input.runs });
-    const { rows, lastFailed, lastRun } = buildSyncRows({ connector, connectionRuns, failing });
-    const lastAt = lastRun?.last_at ?? connector.last_run?.last_at ?? connector.last_successful_run?.last_at ?? null;
-    const lastAtMs = lastAt ? Date.parse(lastAt) : 0;
-    const eventCount = lastRun ? lastRun.event_count : null;
-    const lastRunDelta = lastRun === null ? null : describeDelta({ failed: lastFailed, eventCount });
-    const lastRunDuration = describeDuration(lastRun?.first_at ?? null, lastRun?.last_at ?? null);
-    const lastRunRhythm = deriveConnectionRhythm(connectionRuns);
-
-    projections.push({
-      connector,
-      failing,
-      lastAtMs: Number.isNaN(lastAtMs) ? 0 : lastAtMs,
-      summary,
-      work,
-      group: {
-        activeRunId: connector.schedule?.active_run_id ?? null,
-        name: connector.display_name,
-        connectionId: connector.connection_id,
-        connectorId: connector.connector_id,
-        health: failing ? "failing" : "ok",
-        lastRunDelta,
-        lastRunDuration,
-        lastRunAt: lastAt,
-        lastRunRhythm,
-        streams: rows,
-        totalStreamCount: rows.length,
-      },
-    });
   }
 
   // --- dedup / sort ---

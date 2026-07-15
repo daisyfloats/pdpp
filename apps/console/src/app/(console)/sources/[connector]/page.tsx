@@ -32,6 +32,7 @@ import {
   syncActionIdleLabel,
 } from "../../lib/connection-evidence.ts";
 import { isBrowserBoundConnector, isBrowserSessionBoundConnection } from "../../lib/connection-modality.ts";
+import { isActiveConnectorRunSummaryStatus } from "../../lib/connector-run-summary-status.ts";
 import { getReferencePublicOrigin, ReferenceServerUnreachableError } from "../../lib/owner-token.ts";
 import { isRevokedConnection } from "../../lib/records-list-classification.ts";
 import {
@@ -242,7 +243,7 @@ function toConnectorOverview(summary: RefConnectorSummary, streams: StreamSummar
     localDeviceProgress: summary.local_device_progress ?? null,
     lastRun,
     lastSuccessfulRun,
-    isRunning: lastRun != null && new Set(["started", "in_progress"]).has(lastRun.status),
+    isRunning: lastRun != null && isActiveConnectorRunSummaryStatus(lastRun.status),
   };
 }
 

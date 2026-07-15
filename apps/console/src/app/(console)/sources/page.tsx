@@ -21,6 +21,7 @@
  */
 import { RecordroomShellWithPalette } from "@/app/(console)/components/recordroom-shell-with-palette.tsx";
 import { ServerUnreachable } from "../components/shell.tsx";
+import { isActiveConnectorRunSummaryStatus } from "../lib/connector-run-summary-status.ts";
 import { liveDashboardDataSource } from "../lib/data-source.ts";
 import { getReferencePublicOrigin, ReferenceServerUnreachableError } from "../lib/owner-token.ts";
 import type { RefConnectorSummary } from "../lib/ref-client.ts";
@@ -108,7 +109,7 @@ export default async function RecordsIndexPage({
   // run) only selects the fast vs. idle cadence. Named `runningCount` to match
   // the records-poller mount invariant.
   const runningCount = summaries.filter(
-    (s) => s.last_run != null && (s.last_run.status === "started" || s.last_run.status === "in_progress")
+    (s) => s.last_run != null && isActiveConnectorRunSummaryStatus(s.last_run.status)
   ).length;
 
   return (

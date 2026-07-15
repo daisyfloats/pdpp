@@ -305,28 +305,21 @@ test("connector-wide runs are not attributed to every same-type connection", () 
   );
 });
 
-test("schedule.active_run_id threads the exact active sync target without rewriting terminal history", () => {
+test("schedule.active_run_id wins over a live last_run on the same connection", () => {
   const model = buildSyncsViewModel({
     connectors: [
       connector({
-        connection_id: "cin_heb_a",
+        connection_id: "cin_heb_scheduled",
         connector_id: "heb",
-        display_name: "HEB — Central",
+        display_name: "HEB — Scheduled",
         last_run: connectorRun({ event_count: 12, run_id: "run_1784089918637", status: "succeeded" }),
         schedule: schedule({ active_run_id: "run_1784089918638" }),
-        streams: ["orders"],
-      }),
-      connector({
-        connection_id: "cin_heb_b",
-        connector_id: "heb",
-        display_name: "HEB — North",
-        schedule: schedule({ active_run_id: null }),
         streams: ["orders"],
       }),
     ],
     runs: [
       run({
-        connection_id: "cin_heb_a",
+        connection_id: "cin_heb_scheduled",
         event_count: 12,
         first_at: "2026-06-13T04:00:00Z",
         last_at: "2026-06-13T04:00:06Z",
@@ -337,10 +330,124 @@ test("schedule.active_run_id threads the exact active sync target without rewrit
   });
 
   const byConnection = new Map(model.groups.map((group) => [group.connectionId, group]));
-  assert.equal(byConnection.get("cin_heb_a")?.activeRunId, "run_1784089918638");
-  assert.equal(byConnection.get("cin_heb_a")?.lastRunDelta, "+12 records");
-  assert.equal(byConnection.get("cin_heb_b")?.activeRunId, null);
-  assert.equal(byConnection.get("cin_heb_b")?.lastRunDelta, null);
+  assert.equal(byConnection.get("cin_heb_scheduled")?.activeRunId, "run_1784089918638");
+  assert.equal(byConnection.get("cin_heb_scheduled")?.lastRunDelta, "+12 records");
+});
+
+test("a genuinely active last_run backfills the exact sync link when schedule is null", () => {
+  const model = buildSyncsViewModel({
+    connectors: [
+      connector({
+        connection_id: "cin_heb_live",
+        connector_id: "heb",
+        display_name: "HEB — Live",
+        last_run: connectorRun({
+          event_count: 5,
+          run_id: "run_1784089918639",
+          status: "pending",
+        }),
+        schedule: null,
+        streams: ["orders"],
+      }),
+    ],
+    runs: [
+      run({
+        connection_id: "cin_heb_live",
+        event_count: 5,
+        first_at: "2026-06-13T04:01:00Z",
+        last_at: "2026-06-13T04:01:06Z",
+        run_id: "run_1784089918639",
+        status: "pending",
+      }),
+    ],
+  });
+
+  const byConnection = new Map(model.groups.map((group) => [group.connectionId, group]));
+  assert.equal(byConnection.get("cin_heb_live")?.activeRunId, "run_1784089918639");
+});
+
+test("a succeeded terminal last_run is never promoted to an active sync link", () => {
+  const model = buildSyncsViewModel({
+    connectors: [
+      connector({
+        connection_id: "cin_heb_succeeded",
+        connector_id: "heb",
+        display_name: "HEB — Succeeded",
+        last_run: connectorRun({ event_count: 7, run_id: "run_1784089918640", status: "succeeded" }),
+        schedule: null,
+        streams: ["orders"],
+      }),
+    ],
+    runs: [
+      run({
+        connection_id: "cin_heb_succeeded",
+        event_count: 7,
+        first_at: "2026-06-13T04:02:00Z",
+        last_at: "2026-06-13T04:02:06Z",
+        run_id: "run_1784089918640",
+        status: "succeeded",
+      }),
+    ],
+  });
+
+  const byConnection = new Map(model.groups.map((group) => [group.connectionId, group]));
+  assert.equal(byConnection.get("cin_heb_succeeded")?.activeRunId, null);
+});
+
+test("an error terminal last_run is never promoted to an active sync link", () => {
+  const model = buildSyncsViewModel({
+    connectors: [
+      connector({
+        connection_id: "cin_heb_error",
+        connector_id: "heb",
+        display_name: "HEB — Error",
+        last_run: connectorRun({ event_count: 8, run_id: "run_1784089918641", status: "error" }),
+        schedule: null,
+        streams: ["orders"],
+      }),
+    ],
+    runs: [
+      run({
+        connection_id: "cin_heb_error",
+        event_count: 8,
+        first_at: "2026-06-13T04:03:00Z",
+        last_at: "2026-06-13T04:03:06Z",
+        run_id: "run_1784089918641",
+        status: "error",
+      }),
+    ],
+  });
+
+  const byConnection = new Map(model.groups.map((group) => [group.connectionId, group]));
+  assert.equal(byConnection.get("cin_heb_error")?.activeRunId, null);
+});
+
+test("an unknown last_run status is never promoted to an active sync link", () => {
+  const model = buildSyncsViewModel({
+    connectors: [
+      connector({
+        connection_id: "cin_heb_unknown",
+        connector_id: "heb",
+        display_name: "HEB — Unknown",
+        last_run: connectorRun({ event_count: 9, run_id: "run_1784089918642", status: "future_status" }),
+        schedule: null,
+        streams: ["orders"],
+      }),
+    ],
+    runs: [
+      run({
+        connection_id: "cin_heb_unknown",
+        event_count: 9,
+        first_at: "2026-06-13T04:04:00Z",
+        last_at: "2026-06-13T04:04:06Z",
+        run_id: "run_1784089918642",
+        status: "future_status",
+      }),
+    ],
+  });
+
+  const byConnection = new Map(model.groups.map((group) => [group.connectionId, group]));
+  assert.equal(byConnection.get("cin_heb_unknown")?.activeRunId, null);
 });
 
 test("browser surface profile keys attribute a run only to the matching connection", () => {

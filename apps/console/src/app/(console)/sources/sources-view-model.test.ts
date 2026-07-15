@@ -76,6 +76,19 @@ function summary(partial: Partial<RefConnectorSummary> = {}): RefConnectorSummar
   };
 }
 
+function lastRun(status: string): NonNullable<RefConnectorSummary["last_run"]> {
+  return {
+    event_count: 1,
+    failure_reason: null,
+    finished_at: "2026-06-13T04:00:06Z",
+    first_at: "2026-06-13T04:00:00Z",
+    last_at: "2026-06-13T04:00:06Z",
+    run_id: "run_1",
+    started_at: "2026-06-13T04:00:00Z",
+    status,
+  } as NonNullable<RefConnectorSummary["last_run"]>;
+}
+
 function renderedVerdict(partial: Partial<RefRenderedVerdict> = {}): RefRenderedVerdict {
   return {
     annotations: [],
@@ -145,6 +158,22 @@ test("toSourceInstanceView reads status from rendered_verdict when present", () 
   );
   assert.equal(view.status.kind, "blocked");
   assert.equal(view.status.label, "Can't collect");
+});
+
+test("toSourceInstanceView treats pending last_run as running and keeps terminal or unknown statuses out", () => {
+  const cases: [string, boolean][] = [
+    ["pending", true],
+    ["started", true],
+    ["in_progress", true],
+    ["succeeded", false],
+    ["error", false],
+    ["future_status", false],
+  ];
+
+  for (const [status, expected] of cases) {
+    const view = toSourceInstanceView(summary({ last_run: lastRun(status) }));
+    assert.equal(view.isRunning, expected, `status ${status} should${expected ? "" : " not"} be running`);
+  }
 });
 
 test("toSourceInstanceView reads owner CTA from rendered_verdict required actions", () => {
