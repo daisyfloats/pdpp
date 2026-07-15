@@ -8,7 +8,9 @@
   the design. Add a runtime interface only if a narrow response-capture
   metadata seam is demonstrably missing; do not add protocol/core semantics.
   (Added `connectors/heb/order-item-discovery.ts` as the narrow, connector-
-  local seam the design anticipated — no runtime/protocol change.)
+  local seam the design anticipated — no runtime/protocol change. This task
+  built and unit-tested the standalone module only; it was NOT wired into
+  the real order-detail path at this point — see 1.6.)
 - [x] 1.3 Implement a dedicated, testable, opt-in GraphQL response-discovery
   mode that is distinct from `PDPP_CAPTURE_FIXTURES=1` (which additionally
   enables DOM/screenshot/record/trace capture) and restricted to exactly one
@@ -17,7 +19,12 @@
   resolves/fails/times out, filter to the exact H-E-B GraphQL origin/path and
   POST method, correlate the selected response to the navigation in memory
   only, never record request headers, cookies, credentials, or request body,
-  and bound both candidate-response count and persisted body size.
+  and bound both candidate-response count and persisted body size. (As of
+  this task, `discoverOrderItemNetworkResponse`/`runOrderItemNetworkDiscovery`
+  existed and were fully unit-tested via a fake `DiscoveryPage`/`DiscoverySink`
+  harness, but no production H-E-B run imported or called this module —
+  `PDPP_HEB_DISCOVER_ORDER_ITEM_NETWORK=1` had no effect on a real run. See
+  1.6 for the fix.)
 - [x] 1.4 Implement ambiguous-candidate handling: if more than one filtered
   candidate response is observed for the one selected navigation and the
   allowlisted metadata cannot disambiguate which corresponds to it, discovery
@@ -30,6 +37,31 @@
   bounds, ambiguous-candidate fail-closed with no branch selected, best-effort
   capture failure not affecting collection, and raw/scrubbed fixture
   boundaries.
+- [x] 1.6 Wire the module built in 1.2/1.3 into the real H-E-B order-detail
+  path: at the single shared choke point every detail fetch passes through
+  (`resolveOrderDetail`/`fetchOrderDetail`, used by both old-gap recovery and
+  forward scanning), attach the discovery observer immediately before the
+  order-detail navigation and detach in a `finally` block, only when
+  `isOrderItemDiscoveryEnabled()` is true and the run has not already spent
+  its one-shot budget. Added `RunFlags.orderItemDiscoveryUsed`, set
+  unconditionally before the navigation regardless of discovery's outcome, so
+  at most one order-detail navigation is ever observed per run across
+  recovery and forward scan. Discovery uses the existing `CaptureSession`
+  (`deps.capture`) as its sink — no new capture subsystem. Fixed a
+  navigation-error-masking bug found while wiring: discovery's own
+  `navigate()` wrapper swallows a thrown navigation error into a diagnostic
+  `{kind:"error"}` discovery result instead of rethrowing it, which would
+  have silently turned a real navigation failure into a false "hydrated"
+  detail outcome once discovery was live; the real error is now captured out
+  of band and rethrown after discovery settles, so `fetchOrderDetail`'s
+  existing failure classification is unaffected by discovery being active.
+  Added `connectors/heb/order-item-discovery-wiring.test.ts` proving:
+  flag-off zero observer use across any number of detail attempts,
+  flag-on exactly one observed navigation shared across recovery and forward
+  scan (whichever runs first spends the budget), `PDPP_CAPTURE_FIXTURES=1`
+  alone still does not enable it, and a discovery failure (thrown navigation,
+  throwing sink) never changes the real detail-fetch outcome or
+  classification.
 
 ## 2. Structured orders with compatible fallback
 

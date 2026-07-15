@@ -93,6 +93,7 @@ function makeRunFlags(overrides: Partial<RunFlags> = {}): RunFlags {
     detailAttempts: 0,
     isManualRun: false,
     manualRepairAttempted: false,
+    orderItemDiscoveryUsed: false,
     sessionRepairRequired: false,
     ...overrides,
   };
@@ -280,7 +281,7 @@ test("emitOrderItemsCoverage: a skipped order counts toward covered (it's a poli
 
 test("fetchOrderDetail: a password-form response at a non-sign-in URL classifies session_repair_required", async () => {
   const page = makePageStub({ content: PASSWORD_FORM_HTML });
-  const result = await fetchOrderDetail(page, "HEB1000000001");
+  const result = await fetchOrderDetail(page, "HEB1000000001", makeRunFlags());
   assert.equal(result.status, "failed");
   assert.equal(result.failureKind, "session_repair_required");
 });
@@ -310,7 +311,7 @@ test("processListOrder: a password-form detail response latches sessionRepairReq
 
 test("fetchOrderDetail: a single transient navigation failure retries and then succeeds (not immediately exhausted)", async () => {
   const page = makePageStub({ content: DETAIL_HTML, throwsNTimes: 1 });
-  const result = await fetchOrderDetail(page, "HEB1000000001");
+  const result = await fetchOrderDetail(page, "HEB1000000001", makeRunFlags());
   assert.equal(result.status, "hydrated", "one transient failure must not be reported as exhausted");
 });
 
@@ -318,7 +319,7 @@ test("fetchOrderDetail: navigation_retry_exhausted is only reported once the ret
   // throwsNTimes is larger than the retry budget (retries: 2 => 3 total
   // attempts), so every attempt fails and the budget is genuinely exhausted.
   const page = makePageStub({ content: DETAIL_HTML, throwsNTimes: 10 });
-  const result = await fetchOrderDetail(page, "HEB1000000001");
+  const result = await fetchOrderDetail(page, "HEB1000000001", makeRunFlags());
   assert.equal(result.status, "failed");
   assert.equal(result.failureKind, "navigation_retry_exhausted");
 });
@@ -349,7 +350,7 @@ test("fetchOrderDetail: a non-retryable navigation error (e.g. page closed) is n
     }
   ) as Page;
 
-  const result = await fetchOrderDetail(page, "HEB1000000001");
+  const result = await fetchOrderDetail(page, "HEB1000000001", makeRunFlags());
 
   assert.equal(gotoCalls, 1, "a non-retryable error must not consume the retry budget");
   assert.equal(result.status, "failed");
@@ -398,6 +399,7 @@ test("resolveOrderDetail: unattended run — sessionRepairRequired latches immed
     detailAttempts: 0,
     isManualRun: false,
     manualRepairAttempted: false,
+    orderItemDiscoveryUsed: false,
     sessionRepairRequired: true,
   };
   const repairDeps: RepairDeps = { sendInteraction: fakeSendInteraction() };
@@ -416,6 +418,7 @@ test("resolveOrderDetail: unattended run never calls manualAction even when repa
     detailAttempts: 0,
     isManualRun: false,
     manualRepairAttempted: false,
+    orderItemDiscoveryUsed: false,
     sessionRepairRequired: true,
   };
   const repairDeps: RepairDeps = { sendInteraction: fakeSendInteraction() };
@@ -428,6 +431,7 @@ test("resolveOrderDetail: owner-started manual run — successful repair retries
     detailAttempts: 0,
     isManualRun: true,
     manualRepairAttempted: false,
+    orderItemDiscoveryUsed: false,
     sessionRepairRequired: true,
   };
   const page = makeSessionRepairPageStub({
@@ -446,6 +450,7 @@ test("resolveOrderDetail: owner-started manual run — manualAction itself fails
     detailAttempts: 0,
     isManualRun: true,
     manualRepairAttempted: false,
+    orderItemDiscoveryUsed: false,
     sessionRepairRequired: true,
   };
   const failingSendInteraction: BrowserCollectContext["sendInteraction"] = () =>
@@ -464,6 +469,7 @@ test("resolveOrderDetail: owner-started manual run — re-probe still finds a de
     detailAttempts: 0,
     isManualRun: true,
     manualRepairAttempted: false,
+    orderItemDiscoveryUsed: false,
     sessionRepairRequired: true,
   };
   const page = makeSessionRepairPageStub({ htmlSequence: [STILL_DEAD_HTML] });
@@ -480,6 +486,7 @@ test("resolveOrderDetail: owner-started manual run — retry of the affected det
     detailAttempts: 0,
     isManualRun: true,
     manualRepairAttempted: false,
+    orderItemDiscoveryUsed: false,
     sessionRepairRequired: true,
   };
   // Re-probe (goto ORDERS_URL) sees a live session, but the SUBSEQUENT detail
@@ -504,6 +511,7 @@ test("resolveOrderDetail: owner-started manual run — the one shared attempt is
     detailAttempts: 0,
     isManualRun: true,
     manualRepairAttempted: false,
+    orderItemDiscoveryUsed: false,
     sessionRepairRequired: true,
   };
   const page = makeSessionRepairPageStub({ htmlSequence: [STILL_DEAD_HTML] });
@@ -526,6 +534,7 @@ test("resolveOrderDetail: without repairDeps, an owner-started manual run still 
     detailAttempts: 0,
     isManualRun: true,
     manualRepairAttempted: false,
+    orderItemDiscoveryUsed: false,
     sessionRepairRequired: true,
   };
   const result = await resolveOrderDetail(NEVER_CALLED_PAGE, flags, "HEB1000000001");
@@ -538,6 +547,7 @@ test("resolveOrderDetail: no owner-credential persistence — manualAction's mes
     detailAttempts: 0,
     isManualRun: true,
     manualRepairAttempted: false,
+    orderItemDiscoveryUsed: false,
     sessionRepairRequired: true,
   };
   const page = makeSessionRepairPageStub({ htmlSequence: [LIVE_ORDERS_HTML], detailHtmlAfterRepair: DETAIL_HTML });

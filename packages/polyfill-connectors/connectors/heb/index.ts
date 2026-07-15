@@ -32,6 +32,11 @@ import {
 import { type FingerprintCursor, openFingerprintCursor } from "../../src/fingerprint-cursor.ts";
 import { isMainModule } from "../../src/is-main-module.ts";
 import {
+  type DiscoverySink,
+  isOrderItemDiscoveryEnabled,
+  runOrderItemNetworkDiscovery,
+} from "./order-item-discovery.ts";
+import {
   buildOrderItemRecord,
   buildOrderRecord,
   diagnoseEmptyListPage,
@@ -183,10 +188,63 @@ async function navigateToOrderDetail(page: Page, url: string): Promise<void> {
   );
 }
 
-export async function fetchOrderDetail(page: Page, orderId: string): Promise<DetailFetchResult> {
+/**
+ * Run the one-shot, opt-in H-E-B order-item network-discovery observer
+ * around the given order-detail navigation, when eligible. Eligibility is
+ * `isOrderItemDiscoveryEnabled()` (the dedicated
+ * `PDPP_HEB_DISCOVER_ORDER_ITEM_NETWORK=1` flag — never enabled merely by
+ * `PDPP_CAPTURE_FIXTURES=1`) AND `flags.orderItemDiscoveryUsed === false`.
+ * `flags.orderItemDiscoveryUsed` is set unconditionally before the
+ * navigation runs, regardless of the discovery outcome, so at most one
+ * order-detail navigation across the whole run — recovery and forward scan
+ * alike, since both funnel through `resolveOrderDetail` — ever has the
+ * observer attached (design.md Decision 2 / tasks.md 1.3). Discovery itself
+ * is best-effort and diagnostic-only — `runOrderItemNetworkDiscovery` never
+ * throws — but the wrapped navigation's OWN failure must still propagate to
+ * the caller exactly as it would unwrapped, so `fetchOrderDetail`'s existing
+ * failure classification (retryable vs non-retryable, session-repair, etc.)
+ * is unaffected by discovery being active. `discoverOrderItemNetworkResponse`
+ * swallows a thrown `navigate()` into a diagnostic `{kind:"error"}` result
+ * rather than rethrowing, so the real navigation error is captured out of
+ * band here and rethrown after discovery settles.
+ */
+async function navigateToOrderDetailWithOptionalDiscovery(
+  page: Page,
+  url: string,
+  flags: RunFlags,
+  sink: DiscoverySink | null | undefined
+): Promise<void> {
+  if (!isOrderItemDiscoveryEnabled() || flags.orderItemDiscoveryUsed) {
+    await navigateToOrderDetail(page, url);
+    return;
+  }
+  flags.orderItemDiscoveryUsed = true;
+  let navigateError: unknown;
+  await runOrderItemNetworkDiscovery(
+    page,
+    async () => {
+      try {
+        await navigateToOrderDetail(page, url);
+      } catch (err) {
+        navigateError = err;
+      }
+    },
+    sink ?? null
+  );
+  if (navigateError !== undefined) {
+    throw navigateError;
+  }
+}
+
+export async function fetchOrderDetail(
+  page: Page,
+  orderId: string,
+  flags: RunFlags,
+  discoverySink?: DiscoverySink | null
+): Promise<DetailFetchResult> {
   const url = `https://www.heb.com/my-account/order-history/${orderId}`;
   try {
-    await navigateToOrderDetail(page, url);
+    await navigateToOrderDetailWithOptionalDiscovery(page, url, flags, discoverySink);
   } catch (err) {
     // pRetry's shouldRetry gate (RETRYABLE_ERROR_RE) only lets transient
     // transport errors consume the retry budget — a non-retryable error
@@ -412,6 +470,11 @@ export interface RunFlags {
   detailAttempts: number;
   isManualRun: boolean;
   manualRepairAttempted: boolean;
+  /** Set on the first order-detail navigation attempted with the opt-in
+   *  order-item network-discovery observer eligible, regardless of that
+   *  discovery's outcome — enforces at most one observed navigation per run
+   *  across old-gap recovery and forward scanning (design.md Decision 2). */
+  orderItemDiscoveryUsed: boolean;
   sessionRepairRequired: boolean;
 }
 
@@ -499,7 +562,8 @@ export async function resolveOrderDetail(
   page: Page,
   flags: RunFlags,
   orderId: string,
-  repairDeps?: RepairDeps
+  repairDeps?: RepairDeps,
+  discoverySink?: DiscoverySink | null
 ): Promise<DetailFetchResult> {
   if (flags.sessionRepairRequired) {
     if (flags.isManualRun && !flags.manualRepairAttempted && repairDeps) {
@@ -507,7 +571,7 @@ export async function resolveOrderDetail(
       if (recovered) {
         flags.sessionRepairRequired = false;
         flags.detailAttempts++;
-        const retryResult = await fetchOrderDetail(page, orderId);
+        const retryResult = await fetchOrderDetail(page, orderId, flags, discoverySink);
         if (retryResult.status === "failed" && retryResult.failureKind === "session_repair_required") {
           // A second challenge right after a successful re-probe — latch for
           // the rest of the run rather than spending a second attempt.
@@ -533,7 +597,7 @@ export async function resolveOrderDetail(
     });
   }
   flags.detailAttempts++;
-  return fetchOrderDetail(page, orderId);
+  return fetchOrderDetail(page, orderId, flags, discoverySink);
 }
 
 // ─── Old-gap recovery (drains pending order_items detail gaps) ────────────
@@ -587,10 +651,16 @@ async function recoverPendingOrderItemDetailGapPage(
       }
       continue;
     }
-    const result = await resolveOrderDetail(page, flags, locator.orderId, {
-      ...(deps.capture ? { capture: deps.capture } : {}),
-      sendInteraction: deps.sendInteraction,
-    });
+    const result = await resolveOrderDetail(
+      page,
+      flags,
+      locator.orderId,
+      {
+        ...(deps.capture ? { capture: deps.capture } : {}),
+        sendInteraction: deps.sendInteraction,
+      },
+      deps.capture
+    );
     if (result.status === "hydrated") {
       if (!locator.orderDate) {
         // A legacy/pre-fix gap carries no trustworthy order_date in its
@@ -704,10 +774,16 @@ async function fetchDetailAndRecordCoverage(
   listOrder: ListPageOrder,
   orderDate: string
 ): Promise<OrderDetail | null> {
-  const result = await resolveOrderDetail(page, flags, listOrder.orderId, {
-    ...(deps.capture ? { capture: deps.capture } : {}),
-    sendInteraction: deps.sendInteraction,
-  });
+  const result = await resolveOrderDetail(
+    page,
+    flags,
+    listOrder.orderId,
+    {
+      ...(deps.capture ? { capture: deps.capture } : {}),
+      sendInteraction: deps.sendInteraction,
+    },
+    deps.capture
+  );
   if (result.status === "failed" && result.failureKind === "session_repair_required") {
     flags.sessionRepairRequired = true;
   }
@@ -1002,6 +1078,7 @@ if (isMainModule(import.meta.url)) {
         detailAttempts: 0,
         isManualRun: hebAllowsInteractiveAuthRepair(),
         manualRepairAttempted: false,
+        orderItemDiscoveryUsed: false,
         sessionRepairRequired: false,
       };
       const deps: EmitDeps = {
