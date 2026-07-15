@@ -4,7 +4,8 @@
  * Strategy:
  *   1. Probe the live orders page first.
  *   2. If dead and stored sign-in details are present, fill the verified login
- *      form only, submit it, and probe again.
+ *      form only, submit it, and wait for a bounded post-submit state change
+ *      before re-checking the session.
  *   3. If H-E-B shows passkey, verification-code, CAPTCHA, Incapsula, or any
  *      other unexpected UI, hand the browser to the owner and probe again.
  *
@@ -14,13 +15,15 @@
  */
 
 import type { Locator, Page } from "playwright";
-import { isIncapsulaBlocked } from "../../connectors/heb/parsers.ts";
+import { isIncapsulaBlocked, looksLoggedOut } from "../../connectors/heb/parsers.ts";
 import { manualAction } from "../browser-handoff.ts";
 import type { InteractionRequest, InteractionResponse, SessionCheckpointFn } from "../connector-runtime.ts";
 import type { CaptureSession } from "../fixture-capture.ts";
 
 const ORDERS_URL = "https://www.heb.com/my-account/your-orders";
 const SESSION_PROBE_WAIT_MS = 2000;
+const POST_SUBMIT_POLL_INTERVAL_MS = 200;
+const POST_SUBMIT_TIMEOUT_MS = 8000;
 const FIELD_TIMEOUT_MS = 15_000;
 const EMAIL_SELECTOR =
   'input[name="email"], input[type="email"], input[autocomplete="username"], input[name="username"]';
@@ -29,6 +32,7 @@ const SUBMIT_SELECTOR = 'button[type="submit"], input[type="submit"]';
 const PASSKEY_RE = /\bpasskey\b/i;
 const VERIFICATION_CODE_RE = /\b(verification code|security code|one[- ]time code|code sent)\b/i;
 const CAPTCHA_RE = /\b(captcha|verify you are human|security check)\b/i;
+const AUTHENTICATED_ORDERS_EVIDENCE_RE = /data-qe-id="orderResults"|data-testid="no-orders-message"/i;
 const LOGIN_FORM_SELECTOR = "form";
 
 export type HebAuthSurface =
@@ -44,7 +48,13 @@ interface EnsureHebSessionArgs {
   capture?: CaptureSession | null;
   checkpoint?: SessionCheckpointFn;
   page: Page;
+  postSubmitWaitClock?: PostSubmitWaitClock;
   sendInteraction: (req: InteractionRequest) => Promise<InteractionResponse>;
+}
+
+interface PostSubmitWaitClock {
+  now: () => number;
+  wait: (ms: number) => Promise<void>;
 }
 
 async function countUsableCandidates(locator: Locator): Promise<number> {
@@ -162,6 +172,10 @@ function classifyChallengeSurface(
   return null;
 }
 
+function hasAuthenticatedOrdersEvidence(html: string): boolean {
+  return AUTHENTICATED_ORDERS_EVIDENCE_RE.test(html);
+}
+
 function manualLoginMessage(surface: Exclude<HebAuthSurface, "live">): string {
   switch (surface) {
     case "login_form":
@@ -195,7 +209,29 @@ async function inspectAuthSurface(page: Page): Promise<HebAuthSurface> {
   if (challengeSurface) {
     return challengeSurface;
   }
-  if (url === ORDERS_URL) {
+  if (url === ORDERS_URL && hasAuthenticatedOrdersEvidence(html)) {
+    return "live";
+  }
+  return "unknown";
+}
+
+async function inspectPostSubmitAuthSurface(page: Page): Promise<HebAuthSurface> {
+  const url = page.url();
+  const html = await page.content().catch((): string => "");
+  if (!html) {
+    return "unknown";
+  }
+  if (isIncapsulaBlocked(html)) {
+    return "incapsula";
+  }
+  const challengeSurface = classifyChallengeSurface(url, html);
+  if (challengeSurface) {
+    return challengeSurface;
+  }
+  if (looksLoggedOut(url, html)) {
+    return "login_form";
+  }
+  if (url === ORDERS_URL && hasAuthenticatedOrdersEvidence(html)) {
     return "live";
   }
   return "unknown";
@@ -214,6 +250,57 @@ async function probeOrdersPage(page: Page): Promise<HebAuthSurface> {
 
 async function reProbeAfterManualAction(page: Page): Promise<boolean> {
   return (await probeOrdersPage(page)) === "live";
+}
+
+function defaultPostSubmitWaitClock(page: Page): PostSubmitWaitClock {
+  return {
+    now: (): number => Date.now(),
+    wait: (ms: number): Promise<void> => page.waitForTimeout(ms),
+  };
+}
+
+type PostSubmitAuthOutcome =
+  | { kind: "live" }
+  | { kind: "challenge"; surface: Exclude<HebAuthSurface, "live" | "login_form" | "unknown"> }
+  | { kind: "timeout"; surface: Exclude<HebAuthSurface, "live"> };
+
+async function waitForPostSubmitAuthSurface(
+  page: Page,
+  clock: PostSubmitWaitClock,
+  checkpoint?: SessionCheckpointFn
+): Promise<PostSubmitAuthOutcome> {
+  const startedAt = clock.now();
+  let observedUrl = page.url();
+  let observedHtml = await page.content().catch((): string => "");
+
+  await checkpoint?.("heb-post-submit-await-transition");
+
+  while (clock.now() - startedAt <= POST_SUBMIT_TIMEOUT_MS) {
+    const surface = await inspectPostSubmitAuthSurface(page);
+    if (surface === "live") {
+      return { kind: "live" };
+    }
+    if (surface === "passkey" || surface === "verification_code" || surface === "captcha" || surface === "incapsula") {
+      return { kind: "challenge", surface };
+    }
+
+    const currentUrl = page.url();
+    const currentHtml = await page.content().catch((): string => "");
+    if (currentUrl !== observedUrl || currentHtml !== observedHtml) {
+      await checkpoint?.("heb-post-submit-transition-observed");
+      observedUrl = currentUrl;
+      observedHtml = currentHtml;
+    }
+
+    await clock.wait(POST_SUBMIT_POLL_INTERVAL_MS);
+  }
+
+  await checkpoint?.("heb-post-submit-timeout");
+  const finalSurface = await inspectPostSubmitAuthSurface(page);
+  return {
+    kind: "timeout",
+    surface: finalSurface === "live" ? "unknown" : finalSurface,
+  };
 }
 
 async function handOffToOwner({
@@ -235,6 +322,53 @@ async function handOffToOwner({
     sendInteraction
   );
   return reProbeAfterManualAction(page);
+}
+
+async function handleVerifiedLoginFormSubmission({
+  capture,
+  checkpoint,
+  page,
+  postSubmitWaitClock,
+  password,
+  sendInteraction,
+  username,
+  loginFormRoot,
+}: Pick<EnsureHebSessionArgs, "page" | "sendInteraction"> & {
+  readonly capture?: CaptureSession | null | undefined;
+  readonly checkpoint?: SessionCheckpointFn | undefined;
+  readonly loginFormRoot: Locator;
+  readonly postSubmitWaitClock?: PostSubmitWaitClock | undefined;
+  readonly password: string;
+  readonly username: string;
+}): Promise<boolean> {
+  await checkpoint?.("heb-login-form-loaded");
+  const submitted = await submitVerifiedLoginForm(loginFormRoot, page, username, password);
+  if (!submitted) {
+    return false;
+  }
+
+  const postSubmitSurface = await waitForPostSubmitAuthSurface(
+    page,
+    postSubmitWaitClock ?? defaultPostSubmitWaitClock(page),
+    checkpoint
+  );
+  if (postSubmitSurface.kind === "live") {
+    await checkpoint?.("heb-post-submit-live");
+    return true;
+  }
+
+  await checkpoint?.("heb-manual-login-handoff");
+  const recovered = await handOffToOwner({
+    ...(capture ? { capture } : {}),
+    page,
+    sendInteraction,
+    surface: postSubmitSurface.surface,
+  });
+  if (recovered) {
+    return true;
+  }
+
+  throw new Error("heb_login_unexpected_ui");
 }
 
 async function submitVerifiedLoginForm(
@@ -266,6 +400,7 @@ export async function ensureHebSession({
   capture,
   checkpoint,
   page,
+  postSubmitWaitClock,
   sendInteraction,
 }: EnsureHebSessionArgs): Promise<boolean> {
   await checkpoint?.("heb-auth-probe");
@@ -280,13 +415,18 @@ export async function ensureHebSession({
   const surface = loginFormRoot ? "login_form" : await inspectAuthSurface(page);
 
   if (username && password && loginFormRoot) {
-    await checkpoint?.("heb-login-form-loaded");
-    const submitted = await submitVerifiedLoginForm(loginFormRoot, page, username, password);
+    const submitted = await handleVerifiedLoginFormSubmission({
+      capture,
+      checkpoint,
+      loginFormRoot,
+      page,
+      postSubmitWaitClock,
+      password,
+      sendInteraction,
+      username,
+    });
     if (submitted) {
-      await checkpoint?.("heb-post-submit-recheck");
-      if (await probeHebSession(page)) {
-        return true;
-      }
+      return true;
     }
   }
 

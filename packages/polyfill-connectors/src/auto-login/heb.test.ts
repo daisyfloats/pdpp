@@ -31,6 +31,7 @@ const PASSKEY_HTML = readFileSync(
   new URL("../../connectors/heb/__fixtures__/passkey-page.html", import.meta.url),
   "utf8"
 );
+const LOADING_HTML = "<html><body><main><p>Loading your orders...</p></main></body></html>";
 const VERIFICATION_HTML = readFileSync(
   new URL("../../connectors/heb/__fixtures__/verification-code-page.html", import.meta.url),
   "utf8"
@@ -76,6 +77,14 @@ function makeInteractionHarness({
 
 type PageStateKind = "live" | "login" | "incapsula" | "passkey" | "verification" | "captcha" | "unknown";
 type ControlKind = "email" | "password" | "submit";
+type PostSubmitOutcomeKind = Exclude<PageStateKind, "login">;
+
+interface PostSubmitTransition {
+  atMs: number;
+  html?: string;
+  kind: PostSubmitOutcomeKind;
+  url?: string;
+}
 
 interface FakeControlState {
   enabled: boolean;
@@ -97,13 +106,24 @@ interface FakeFormState {
 
 interface FakePageState {
   forms: FakeFormState[];
+  gotoEvents: Array<{
+    atMs: number;
+    url: string;
+  }>;
   html: string;
   live: boolean;
   loginHtml: string;
+  nowMs: number;
+  postSubmitOutcomes: PostSubmitTransition[];
   submitClicks: number;
   url: string;
   view: PageStateKind;
 }
+
+type FakePageInit = Partial<Omit<FakePageState, "postSubmitOutcomes">> & {
+  postSubmitOutcome?: PostSubmitTransition;
+  postSubmitOutcomes?: PostSubmitTransition[];
+};
 
 let state: FakePageState;
 
@@ -134,6 +154,79 @@ function assertNever(value: never): never {
 
 function defaultLoginForms(): FakeFormState[] {
   return [createForm()];
+}
+
+function makePostSubmitWaitClock(page: Page): { now: () => number; wait: (ms: number) => Promise<void> } {
+  return {
+    now: (): number => state.nowMs,
+    wait: (ms: number): Promise<void> => page.waitForTimeout(ms),
+  };
+}
+
+function applyPostSubmitOutcome(outcome: PostSubmitTransition): void {
+  switch (outcome.kind) {
+    case "live":
+      state.live = true;
+      state.url = outcome.url ?? ORDERS_URL;
+      state.html = outcome.html ?? LIVE_HTML;
+      state.forms = [];
+      state.view = "live";
+      return;
+    case "incapsula":
+      state.live = false;
+      state.url = outcome.url ?? SIGNIN_URL;
+      state.html = outcome.html ?? INCAPSULA_HTML;
+      state.forms = [];
+      state.view = "incapsula";
+      return;
+    case "passkey":
+      state.live = false;
+      state.url = outcome.url ?? SIGNIN_URL;
+      state.html = outcome.html ?? PASSKEY_HTML;
+      state.forms = [];
+      state.view = "passkey";
+      return;
+    case "verification":
+      state.live = false;
+      state.url = outcome.url ?? SIGNIN_URL;
+      state.html = outcome.html ?? VERIFICATION_HTML;
+      state.forms = [];
+      state.view = "verification";
+      return;
+    case "captcha":
+      state.live = false;
+      state.url = outcome.url ?? SIGNIN_URL;
+      state.html = outcome.html ?? CAPTCHA_HTML;
+      state.forms = [];
+      state.view = "captcha";
+      return;
+    case "unknown":
+      state.live = false;
+      state.url = outcome.url ?? SIGNIN_URL;
+      state.html = outcome.html ?? UNKNOWN_HTML;
+      state.forms = [];
+      state.view = "unknown";
+      return;
+    default:
+      assertNever(outcome.kind as never);
+  }
+}
+
+function maybeApplyPostSubmitOutcome(): void {
+  if (state.postSubmitOutcomes.length === 0) {
+    return;
+  }
+  while (state.postSubmitOutcomes.length > 0) {
+    const outcome = state.postSubmitOutcomes[0];
+    if (!outcome) {
+      return;
+    }
+    if (state.submitClicks === 0 || state.nowMs < outcome.atMs) {
+      return;
+    }
+    state.postSubmitOutcomes.shift();
+    applyPostSubmitOutcome(outcome);
+  }
 }
 
 function emptyLocator(): Locator {
@@ -198,7 +291,12 @@ function controlLocator(form: FakeFormState, _formIndex: number, kind: ControlKi
     click: (): Promise<void> => {
       if (kind === "submit") {
         state.submitClicks += 1;
-        if (form.values.email && form.values.password && process.env.HEB_LOGIN_SHOULD_SUCCEED !== "0") {
+        if (
+          form.values.email &&
+          form.values.password &&
+          process.env.HEB_LOGIN_SHOULD_SUCCEED !== "0" &&
+          state.postSubmitOutcomes.length === 0
+        ) {
           state.live = true;
           state.url = ORDERS_URL;
           state.html = LIVE_HTML;
@@ -309,12 +407,15 @@ function formsLocator(): Locator {
   return locator as Locator;
 }
 
-function makePage(initial: Partial<FakePageState> = {}): Page {
+function makePage(initial: FakePageInit = {}): Page {
   state = {
     forms: initial.forms ?? (initial.view === "login" ? defaultLoginForms() : []),
     html: initial.html ?? UNKNOWN_HTML,
+    gotoEvents: [],
     live: initial.live ?? false,
     loginHtml: initial.html ?? SIGNIN_HTML,
+    nowMs: 0,
+    postSubmitOutcomes: initial.postSubmitOutcomes ?? (initial.postSubmitOutcome ? [initial.postSubmitOutcome] : []),
     submitClicks: 0,
     url: initial.url ?? SIGNIN_URL,
     view: initial.view ?? "unknown",
@@ -323,6 +424,10 @@ function makePage(initial: Partial<FakePageState> = {}): Page {
   const page: Partial<Page> = {
     content: (): Promise<string> => Promise.resolve(state.html),
     goto: (url: string): Promise<null> => {
+      state.gotoEvents.push({
+        atMs: state.nowMs,
+        url,
+      });
       if (url === ORDERS_URL) {
         if (state.live) {
           state.url = ORDERS_URL;
@@ -345,8 +450,7 @@ function makePage(initial: Partial<FakePageState> = {}): Page {
           state.url = SIGNIN_URL;
           state.html = state.loginHtml;
         } else {
-          state.url = SIGNIN_URL;
-          state.html = UNKNOWN_HTML;
+          state.url = url;
         }
       } else {
         state.url = url;
@@ -360,7 +464,11 @@ function makePage(initial: Partial<FakePageState> = {}): Page {
       return emptyLocator();
     },
     url: (): string => state.url,
-    waitForTimeout: (): Promise<void> => Promise.resolve(),
+    waitForTimeout: (ms: number): Promise<void> => {
+      state.nowMs += ms;
+      maybeApplyPostSubmitOutcome();
+      return Promise.resolve();
+    },
   };
   return page as Page;
 }
@@ -403,12 +511,23 @@ test("probeHebSession returns false when orders redirects to a sign-in form", as
   assert.equal(await probeHebSession(page), false);
 });
 
-test("ensureHebSession fills the verified login form, submits, and re-probes to a live session", async () => {
+test("probeHebSession does not treat a loading orders page as live", async () => {
+  const page = makePage({ html: LOADING_HTML, live: false, url: ORDERS_URL, view: "unknown" });
+  assert.equal(await probeHebSession(page), false);
+});
+
+test("probeHebSession returns true when the orders page carries authenticated evidence", async () => {
+  const page = makePage({ html: LIVE_HTML, live: false, url: ORDERS_URL, view: "unknown" });
+  assert.equal(await probeHebSession(page), true);
+});
+
+test("ensureHebSession fills the verified login form, submits, and waits for the live transition", async () => {
   await withHebCredentials(async () => {
     const page = makePage({ html: SIGNIN_HTML, live: false, url: SIGNIN_URL, view: "login" });
     const harness = makeInteractionHarness();
     const ok = await ensureHebSession({
       page,
+      postSubmitWaitClock: makePostSubmitWaitClock(page),
       sendInteraction: harness.sendInteraction,
     });
     assert.equal(ok, true);
@@ -416,7 +535,37 @@ test("ensureHebSession fills the verified login form, submits, and re-probes to 
     assert.equal(state.submitClicks, 1);
     assert.equal(state.live, true);
     assert.equal(state.url, ORDERS_URL);
+    assert.equal(state.gotoEvents.length, 1);
   });
+});
+
+test("ensureHebSession does not fast-path a loading orders page as a live session", async () => {
+  const page = makePage({ html: LOADING_HTML, live: false, url: ORDERS_URL, view: "unknown" });
+  const harness = makeInteractionHarness({ makeSessionLiveOnManualAction: false });
+  await assert.rejects(
+    ensureHebSession({
+      page,
+      postSubmitWaitClock: makePostSubmitWaitClock(page),
+      sendInteraction: harness.sendInteraction,
+    }),
+    /heb_login_unexpected_ui/
+  );
+  assert.equal(harness.requests.length, 1);
+  assert.equal(harness.requests[0]?.kind, "manual_action");
+  assert.match(harness.requests[0]?.message ?? "", /did not render the expected login form|open the secure browser/i);
+});
+
+test("ensureHebSession fast-paths authenticated orders evidence", async () => {
+  const page = makePage({ html: LIVE_HTML, live: false, url: ORDERS_URL, view: "unknown" });
+  const harness = makeInteractionHarness({ makeSessionLiveOnManualAction: false });
+  const ok = await ensureHebSession({
+    page,
+    postSubmitWaitClock: makePostSubmitWaitClock(page),
+    sendInteraction: harness.sendInteraction,
+  });
+  assert.equal(ok, true);
+  assert.equal(harness.requests.length, 0);
+  assert.equal(state.gotoEvents.length, 1);
 });
 
 test("ensureHebSession fills the live optional-passkey form instead of handing off before credentials are used", async () => {
@@ -425,6 +574,7 @@ test("ensureHebSession fills the live optional-passkey form instead of handing o
     const harness = makeInteractionHarness();
     const ok = await ensureHebSession({
       page,
+      postSubmitWaitClock: makePostSubmitWaitClock(page),
       sendInteraction: harness.sendInteraction,
     });
     assert.equal(ok, true);
@@ -432,6 +582,114 @@ test("ensureHebSession fills the live optional-passkey form instead of handing o
     assert.equal(state.submitClicks, 1);
     assert.equal(state.live, true);
     assert.equal(state.url, ORDERS_URL);
+    assert.equal(state.gotoEvents.length, 1);
+  });
+});
+
+test("ensureHebSession waits through an unknown intermediate page before succeeding", async () => {
+  await withHebCredentials(async () => {
+    const page = makePage({
+      html: SIGNIN_HTML,
+      live: false,
+      postSubmitOutcomes: [
+        {
+          atMs: 200,
+          html: LOADING_HTML,
+          kind: "unknown",
+          url: ORDERS_URL,
+        },
+        {
+          atMs: 600,
+          html: LIVE_HTML,
+          kind: "live",
+          url: ORDERS_URL,
+        },
+      ],
+      url: SIGNIN_URL,
+      view: "login",
+    });
+    const harness = makeInteractionHarness();
+    const ok = await ensureHebSession({
+      page,
+      postSubmitWaitClock: makePostSubmitWaitClock(page),
+      sendInteraction: harness.sendInteraction,
+    });
+    assert.equal(ok, true);
+    assert.equal(harness.requests.length, 0);
+    assert.equal(state.submitClicks, 1);
+    assert.equal(state.live, true);
+    assert.equal(state.url, ORDERS_URL);
+    assert.equal(state.gotoEvents.length, 1);
+    assert.ok(state.nowMs >= 600);
+  });
+});
+
+test("ensureHebSession does not treat orders URL login/loading/challenge bodies as live", async () => {
+  await withHebCredentials(async () => {
+    const cases: Array<{
+      expectedMessage: RegExp;
+      postSubmitOutcomes: PostSubmitTransition[];
+    }> = [
+      {
+        expectedMessage: /did not finish signing in automatically/i,
+        postSubmitOutcomes: [
+          {
+            atMs: 200,
+            html: SIGNIN_HTML,
+            kind: "unknown",
+            url: ORDERS_URL,
+          },
+        ],
+      },
+      {
+        expectedMessage: /did not render the expected login form|open the secure browser/i,
+        postSubmitOutcomes: [
+          {
+            atMs: 200,
+            html: LOADING_HTML,
+            kind: "unknown",
+            url: ORDERS_URL,
+          },
+        ],
+      },
+      {
+        expectedMessage: PASSKEY_MSG_RE,
+        postSubmitOutcomes: [
+          {
+            atMs: 200,
+            html: PASSKEY_HTML,
+            kind: "passkey",
+            url: ORDERS_URL,
+          },
+        ],
+      },
+    ];
+
+    for (const { expectedMessage, postSubmitOutcomes } of cases) {
+      const page = makePage({
+        html: SIGNIN_HTML,
+        live: false,
+        postSubmitOutcomes,
+        url: SIGNIN_URL,
+        view: "login",
+      });
+      const harness = makeInteractionHarness({ makeSessionLiveOnManualAction: false });
+      await assert.rejects(
+        ensureHebSession({
+          page,
+          postSubmitWaitClock: makePostSubmitWaitClock(page),
+          sendInteraction: harness.sendInteraction,
+        }),
+        /heb_login_unexpected_ui/
+      );
+      assert.equal(state.live, false);
+      assert.equal(harness.requests.length, 1);
+      assert.equal(harness.requests[0]?.kind, "manual_action");
+      assert.match(harness.requests[0]?.message ?? "", expectedMessage);
+      assert.doesNotMatch(harness.requests[0]?.message ?? "", /owner@example\.com|synthetic-password/);
+      assert.equal(state.gotoEvents.length, 2);
+      assert.ok(state.gotoEvents[1]?.atMs !== undefined && state.gotoEvents[1].atMs >= 200);
+    }
   });
 });
 
@@ -448,6 +706,7 @@ test("ensureHebSession hands off when multiple visible login roots are present",
     await assert.rejects(
       ensureHebSession({
         page,
+        postSubmitWaitClock: makePostSubmitWaitClock(page),
         sendInteraction: harness.sendInteraction,
       }),
       /heb_login_unexpected_ui/
@@ -476,6 +735,7 @@ test("ensureHebSession ignores hidden and disabled distractors inside the chosen
     const harness = makeInteractionHarness();
     const ok = await ensureHebSession({
       page,
+      postSubmitWaitClock: makePostSubmitWaitClock(page),
       sendInteraction: harness.sendInteraction,
     });
     assert.equal(ok, true);
@@ -499,6 +759,7 @@ test("ensureHebSession hands off required passkey / verification-code / CAPTCHA 
     const harness = makeInteractionHarness();
     const ok = await ensureHebSession({
       page,
+      postSubmitWaitClock: makePostSubmitWaitClock(page),
       sendInteraction: harness.sendInteraction,
     });
     assert.equal(ok, true);
@@ -509,6 +770,44 @@ test("ensureHebSession hands off required passkey / verification-code / CAPTCHA 
   }
 });
 
+test("ensureHebSession waits through an unknown intermediate page before handing off on challenge", async () => {
+  await withHebCredentials(async () => {
+    const page = makePage({
+      html: SIGNIN_HTML,
+      live: false,
+      postSubmitOutcomes: [
+        {
+          atMs: 200,
+          html: LOADING_HTML,
+          kind: "unknown",
+          url: ORDERS_URL,
+        },
+        {
+          atMs: 400,
+          html: PASSKEY_HTML,
+          kind: "passkey",
+          url: ORDERS_URL,
+        },
+      ],
+      url: SIGNIN_URL,
+      view: "login",
+    });
+    const harness = makeInteractionHarness();
+    const ok = await ensureHebSession({
+      page,
+      postSubmitWaitClock: makePostSubmitWaitClock(page),
+      sendInteraction: harness.sendInteraction,
+    });
+    assert.equal(ok, true);
+    assert.equal(harness.requests.length, 1);
+    assert.equal(harness.requests[0]?.kind, "manual_action");
+    assert.match(harness.requests[0]?.message ?? "", PASSKEY_MSG_RE);
+    assert.doesNotMatch(harness.requests[0]?.message ?? "", /owner@example\.com|synthetic-password/);
+    assert.equal(state.gotoEvents.length, 2);
+    assert.ok(state.gotoEvents[1]?.atMs !== undefined && state.gotoEvents[1].atMs >= 400);
+  });
+});
+
 test("ensureHebSession falls back to manual action when the auto-login submit does not establish a session", async () => {
   await withHebCredentials(async () => {
     process.env.HEB_LOGIN_SHOULD_SUCCEED = "0";
@@ -517,11 +816,45 @@ test("ensureHebSession falls back to manual action when the auto-login submit do
     await assert.rejects(
       ensureHebSession({
         page,
+        postSubmitWaitClock: makePostSubmitWaitClock(page),
         sendInteraction: harness.sendInteraction,
       }),
       /heb_login_unexpected_ui/
     );
     assert.equal(harness.requests.length, 1);
     assert.equal(harness.requests[0]?.kind, "manual_action");
+  });
+});
+
+test("ensureHebSession times out on a stable unknown post-submit page", async () => {
+  await withHebCredentials(async () => {
+    const page = makePage({
+      html: SIGNIN_HTML,
+      live: false,
+      postSubmitOutcomes: [
+        {
+          atMs: 200,
+          html: LOADING_HTML,
+          kind: "unknown",
+          url: ORDERS_URL,
+        },
+      ],
+      url: SIGNIN_URL,
+      view: "login",
+    });
+    const harness = makeInteractionHarness({ makeSessionLiveOnManualAction: false });
+    await assert.rejects(
+      ensureHebSession({
+        page,
+        postSubmitWaitClock: makePostSubmitWaitClock(page),
+        sendInteraction: harness.sendInteraction,
+      }),
+      /heb_login_unexpected_ui/
+    );
+    assert.equal(harness.requests.length, 1);
+    assert.equal(harness.requests[0]?.kind, "manual_action");
+    assert.match(harness.requests[0]?.message ?? "", /did not render the expected login form|open the secure browser/i);
+    assert.equal(state.gotoEvents.length, 2);
+    assert.ok(state.gotoEvents[1]?.atMs !== undefined && state.gotoEvents[1].atMs >= 8000);
   });
 });

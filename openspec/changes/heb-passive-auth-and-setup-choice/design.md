@@ -23,8 +23,8 @@ The browser-session connector lifecycle remains the source of truth for session 
 - probe the live browser session first,
 - if dead, attempt the verified login form only when encrypted credentials are present,
 - prefer the verified login form when it is visible and enabled even if the page also advertises optional passkey or verification-code affordances,
-- re-probe after any automated submit,
-- and hand off to the secure browser on any passkey / code / CAPTCHA / Incapsula / unknown-UI / failed-login path.
+- wait for a bounded post-submit page-state transition before any re-probe,
+- and hand off to the secure browser on any passkey / code / CAPTCHA / Incapsula / unknown-UI / timeout / failed-login path.
 
 The runtime must not store provider passwords in browser state or logs.
 
@@ -49,7 +49,8 @@ The browser-session shell creation, launch, recover, and rerun flow stays unchan
 
 - H-E-B probe returns true for a live session and false for a dead one.
 - H-E-B auto-login fills only the verified login form when credentials exist.
-- H-E-B auto-login hands off on passkey / verification code / CAPTCHA / Incapsula / unknown UI / failed submit, then re-probes.
+- H-E-B auto-login waits for a bounded post-submit transition before re-probing.
+- H-E-B auto-login hands off on passkey / verification code / CAPTCHA / Incapsula / unknown UI / timeout / failed submit, then re-probes.
 - H-E-B manifest declares credential capture only after the implementation exists.
 - Browser-bound connectors with static-secret capture surface both setup choices in the console.
 - Non-browser static-secret connectors still surface only the static-secret path.
