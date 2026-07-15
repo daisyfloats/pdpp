@@ -67,3 +67,14 @@ export function pickMostRecentSurface(surfaces: readonly BrowserSurface[]): Brow
   });
   return mostRecent ?? null;
 }
+
+/**
+ * The most recent current browser surface evidence.
+ *
+ * Only ready, unleased surfaces qualify here. A released or retired row may
+ * still exist in storage for diagnostics, but it is historical and must not be
+ * promoted into current health authority on its own.
+ */
+export function pickMostRecentCurrentSurface(surfaces: readonly BrowserSurface[]): BrowserSurface | null {
+  return pickMostRecentSurface(surfaces.filter((surface) => surface.health === "ready" && !surface.active_lease_id));
+}

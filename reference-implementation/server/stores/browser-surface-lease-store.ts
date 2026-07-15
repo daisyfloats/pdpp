@@ -64,6 +64,7 @@ export interface BrowserSurfaceLeaseStore {
   ): Promise<BrowserSurfaceWithPersistenceMetadata | null>;
   getLease(leaseId: string): Promise<BrowserSurfaceLease | null>;
   getSurface(surfaceId: string): Promise<BrowserSurfaceWithPersistenceMetadata | null>;
+  listLeases(): Promise<BrowserSurfaceLease[]>;
   listNonTerminalLeases(): Promise<BrowserSurfaceLease[]>;
   listSurfaces(): Promise<BrowserSurfaceWithPersistenceMetadata[]>;
   repairStaleSurfaceActiveLeases(): Promise<void>;
@@ -299,6 +300,14 @@ class SqliteBrowserSurfaceLeaseStore implements BrowserSurfaceLeaseStore {
     return Promise.resolve(mapLease(row));
   }
 
+  listLeases(): Promise<BrowserSurfaceLease[]> {
+    // REVIEWED-DYNAMIC: browser leases are a small controller-owned runtime table.
+    const rows = allDynamicRows<BrowserSurfaceLeaseRow>(
+      "SELECT * FROM browser_surface_leases ORDER BY requested_at, lease_id"
+    );
+    return Promise.resolve(rows.map(mapRequiredLease));
+  }
+
   listSurfaces(): Promise<BrowserSurfaceWithPersistenceMetadata[]> {
     // REVIEWED-DYNAMIC: browser surfaces are a small controller-owned runtime table.
     const rows = allDynamicRows<BrowserSurfaceRow>("SELECT * FROM browser_surfaces ORDER BY surface_id");
@@ -468,6 +477,11 @@ class PostgresBrowserSurfaceLeaseStore implements BrowserSurfaceLeaseStore {
   async getLease(leaseId: string): Promise<BrowserSurfaceLease | null> {
     const result = await this.#query("SELECT * FROM browser_surface_leases WHERE lease_id = $1", [leaseId]);
     return mapLease(result.rows[0] as BrowserSurfaceLeaseRow | undefined);
+  }
+
+  async listLeases(): Promise<BrowserSurfaceLease[]> {
+    const result = await this.#query("SELECT * FROM browser_surface_leases ORDER BY requested_at, lease_id");
+    return (result.rows as BrowserSurfaceLeaseRow[]).map(mapRequiredLease);
   }
 
   async listSurfaces(): Promise<BrowserSurfaceWithPersistenceMetadata[]> {

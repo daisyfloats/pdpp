@@ -31,6 +31,7 @@
  *   5. backoff currently delaying retry            -> cooling_off
  *   6. outbox stalled / coverage/run incomplete    -> degraded
  *   7. current evidence without collection verdict -> unknown
+ *   7a. current managed remote-surface evidence absent -> unknown
  *   7b. otherwise-green stale connector that cannot or may-not refresh
  *       unattended (manual / paused / background-unsafe, or assisted-refresh
  *       whose posture predicts bounded owner help)  -> idle (stale advisory)
@@ -1120,6 +1121,7 @@ const HEALTH_CLASSIFICATION_STEPS: readonly ClassificationStep[] = [
   classifyCoolingOff,
   classifyDegradedEvidence,
   classifyCurrentEvidenceWithoutVerdict,
+  classifyCurrentManagedRemoteSurfaceUnknown,
   classifyManualStaleAdvisory,
   classifyAssistedStaleAdvisory,
   classifyNeverRunIdle,
@@ -1326,6 +1328,22 @@ function classifyCurrentEvidenceWithoutVerdict(ctx: ClassificationContext): Retu
     badges: ctx.badges,
     remoteSurface: ctx.remoteSurface,
     unknownReasons: ["collection"],
+  };
+}
+
+function classifyCurrentManagedRemoteSurfaceUnknown(ctx: ClassificationContext): ReturnType<ClassificationStep> {
+  if (ctx.remoteSurface?.axis !== "unknown") {
+    return null;
+  }
+  return {
+    state: "unknown",
+    reasonCode: null,
+    lastSuccessAt: ctx.lastSuccessAt,
+    nextAttemptAt: ctx.nextAttemptAt,
+    axes: ctx.axes,
+    badges: ctx.badges,
+    remoteSurface: ctx.remoteSurface,
+    unknownReasons: ["remote_surface"],
   };
 }
 

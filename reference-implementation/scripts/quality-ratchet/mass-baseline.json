@@ -98,7 +98,7 @@
     "server/record-query-helpers.ts": 22,
     "server/record-version-stats.ts": 36,
     "server/records.js": 641,
-    "server/ref-control.ts": 195,
+    "server/ref-control.ts": 193,
     "server/ref-record-utils.ts": 7,
     "server/reference-root-landing.ts": 4,
     "server/reference-topology.ts": 10,
@@ -178,7 +178,7 @@
     "server/version-disposition.ts": 6,
     "server/web-push-notifications.js": 9
   },
-  "total": 8177,
+  "total": 8175,
   "meta": {
     "biomeVersion": "2.4.12",
     "maxAllowedComplexity": 5

@@ -65,6 +65,7 @@ import {
 } from "./browser-enrollment-shell-retirement.ts";
 import {
   ACTIVE_WAITING_LEASE_STATUSES,
+  pickMostRecentCurrentSurface,
   pickMostRecentSurface,
   pickMostUrgentLease,
 } from "./browser-surface-selection.ts";
@@ -1136,7 +1137,7 @@ function projectStreamRecordSummariesWithDeclaredZeros(
   retainedSizeReliable: boolean
 ): StreamRecordSummary[] {
   const summaries = projectStreamRecordSummaries(byStream);
-  if (!retainedSizeReliable || !manifestStreams || manifestStreams.length === 0) {
+  if (!(retainedSizeReliable && manifestStreams) || manifestStreams.length === 0) {
     return summaries;
   }
   const present = new Set(summaries.map((entry) => entry.stream));
@@ -1888,34 +1889,42 @@ function credentialReasonFromGenericFailure(run: ConnectorRunSummary | null): st
   }
   const competingOwnerInteraction = hasCompetingOwnerInteractionGap(run.known_gaps);
   for (const gap of run.known_gaps) {
-    if (!gap || typeof gap !== "object" || Array.isArray(gap)) {
-      continue;
+    const reason = credentialReasonFromGenericGap(gap, competingOwnerInteraction);
+    if (reason) {
+      return reason;
     }
-    const severity = (gap as { severity?: unknown }).severity;
-    if (severity === "informational" || severity === "recoverable") {
-      continue;
-    }
-    const recoveryAction = (gap as { recovery_hint?: { action?: unknown } }).recovery_hint?.action;
-    const message = (gap as { message?: unknown }).message;
-    if (isSourceUnavailableMessage(message)) {
-      continue;
-    }
-    // A genuine, definitive credential signal (401/403/explicit
-    // credential-rejected/invalid-token language) always wins, even alongside
-    // a competing manual_action gap — a real rejected credential is never
-    // suppressed. Only the WEAKER signals (a bare `refresh_credentials`
-    // recovery_hint with no definitive auth-failure message, or a
-    // `session_failed`-shaped message with no definitive marker) defer to a
-    // more specific sibling gap when one exists.
-    if (isDefinitiveAuthFailureMessage(message)) {
-      return browserSessionReasonFromAuthMessage(message) ?? "credentials_required";
-    }
-    if (competingOwnerInteraction) {
-      continue;
-    }
-    if (recoveryAction === "refresh_credentials" || isAuthFailureMessage(message)) {
-      return browserSessionReasonFromAuthMessage(message) ?? "credentials_required";
-    }
+  }
+  return null;
+}
+
+function credentialReasonFromGenericGap(gap: unknown, competingOwnerInteraction: boolean): string | null {
+  if (!gap || typeof gap !== "object" || Array.isArray(gap)) {
+    return null;
+  }
+  const severity = (gap as { severity?: unknown }).severity;
+  if (severity === "informational" || severity === "recoverable") {
+    return null;
+  }
+  const message = (gap as { message?: unknown }).message;
+  if (isSourceUnavailableMessage(message)) {
+    return null;
+  }
+  // A genuine, definitive credential signal (401/403/explicit
+  // credential-rejected/invalid-token language) always wins, even alongside
+  // a competing manual_action gap — a real rejected credential is never
+  // suppressed. Only the WEAKER signals (a bare `refresh_credentials`
+  // recovery_hint with no definitive auth-failure message, or a
+  // `session_failed`-shaped message with no definitive marker) defer to a
+  // more specific sibling gap when one exists.
+  if (isDefinitiveAuthFailureMessage(message)) {
+    return browserSessionReasonFromAuthMessage(message) ?? "credentials_required";
+  }
+  if (competingOwnerInteraction) {
+    return null;
+  }
+  const recoveryAction = (gap as { recovery_hint?: { action?: unknown } }).recovery_hint?.action;
+  if (recoveryAction === "refresh_credentials" || isAuthFailureMessage(message)) {
+    return browserSessionReasonFromAuthMessage(message) ?? "credentials_required";
   }
   return null;
 }
@@ -2418,12 +2427,12 @@ export function buildCollectionReport(input: {
 
 interface IndexedCollectionReportInputs {
   readonly factByStream: ReadonlyMap<string, EffectiveStreamFact>;
-  readonly pendingGapCountByStream: ReadonlyMap<string, number>;
-  readonly terminalGapCountByStream: ReadonlyMap<string, number>;
-  readonly pendingGapReadHitLimit: boolean;
-  readonly manifestByStream: ReadonlyMap<string, ManifestStream>;
-  readonly localCoverageConditionByStream: ReadonlyMap<string, CoverageAxis>;
   readonly inScope: ReadonlySet<string>;
+  readonly localCoverageConditionByStream: ReadonlyMap<string, CoverageAxis>;
+  readonly manifestByStream: ReadonlyMap<string, ManifestStream>;
+  readonly pendingGapCountByStream: ReadonlyMap<string, number>;
+  readonly pendingGapReadHitLimit: boolean;
+  readonly terminalGapCountByStream: ReadonlyMap<string, number>;
 }
 
 /**
@@ -2523,10 +2532,10 @@ function buildCollectionReportEntry(input: {
 }
 
 interface CollectionReportEntryCoverage {
+  readonly coverageCondition: CoverageAxis;
   readonly effective: EffectiveStreamFact | undefined;
   readonly effectiveFact: RuntimeCollectionFact;
   readonly manifestStream: ManifestStream | undefined;
-  readonly coverageCondition: CoverageAxis;
 }
 
 function deriveCollectionReportEntryCoverage(input: {
@@ -3075,6 +3084,7 @@ export interface ConnectorBrowserSurfaceProjection {
 }
 
 interface BrowserSurfaceLeaseStoreReader {
+  listLeases(): Promise<readonly BrowserSurfaceLease[]>;
   listNonTerminalLeases(): Promise<readonly BrowserSurfaceLease[]>;
   listSurfaces(): Promise<readonly BrowserSurface[]>;
 }
@@ -3135,21 +3145,7 @@ function projectActiveBrowserSurfaceLease(
   return null;
 }
 
-function projectFallbackBrowserSurfaceFromSurface(surface: BrowserSurface): ConnectorBrowserSurfaceProjection {
-  if (surface.health === "unhealthy") {
-    return {
-      evidence: {
-        axis: "failed",
-        leaseId: surface.active_lease_id ?? null,
-        leaseStatus: null,
-        profileKey: surface.profile_key,
-        surfaceHealth: surface.health,
-        surfaceId: surface.surface_id,
-        waitReason: "surface_unhealthy",
-      },
-      unreliable: false,
-    };
-  }
+function projectIdleBrowserSurfaceFromSurface(surface: BrowserSurface): ConnectorBrowserSurfaceProjection {
   return {
     evidence: {
       axis: "idle",
@@ -3162,6 +3158,67 @@ function projectFallbackBrowserSurfaceFromSurface(surface: BrowserSurface): Conn
     },
     unreliable: false,
   };
+}
+
+function projectCurrentUnleasedBrowserSurfaceFailure(surface: BrowserSurface): ConnectorBrowserSurfaceProjection {
+  return {
+    evidence: {
+      axis: "failed",
+      leaseId: null,
+      leaseStatus: null,
+      profileKey: surface.profile_key,
+      surfaceHealth: surface.health,
+      surfaceId: surface.surface_id,
+      waitReason: "surface_unhealthy",
+    },
+    unreliable: false,
+  };
+}
+
+function projectNoCurrentBrowserSurfaceEvidence(
+  connectorLeaseHistory: ReadonlySet<string>
+): ConnectorBrowserSurfaceProjection {
+  return connectorLeaseHistory.size > 0
+    ? BROWSER_SURFACE_UNKNOWN_PROJECTION
+    : {
+        evidence: null,
+        unreliable: false,
+      };
+}
+
+function projectConnectorBrowserSurfaceEvidence(
+  connectorLeases: readonly BrowserSurfaceLease[],
+  connectorSurfaces: readonly BrowserSurface[],
+  connectorLeaseHistory: ReadonlySet<string>
+): ConnectorBrowserSurfaceProjection {
+  const picked = pickMostUrgentLease(connectorLeases);
+  if (picked) {
+    const surface = picked.surface_id ? connectorSurfaces.find((s) => s.surface_id === picked.surface_id) : undefined;
+    const projection = projectActiveBrowserSurfaceLease(picked, surface);
+    if (projection) {
+      return projection;
+    }
+  }
+
+  if (connectorSurfaces.length === 0) {
+    return projectNoCurrentBrowserSurfaceEvidence(connectorLeaseHistory);
+  }
+
+  const currentFailureSurface = pickMostRecentSurface(
+    connectorSurfaces.filter(
+      (item) => item.health === "unhealthy" && !item.active_lease_id && !connectorLeaseHistory.has(item.surface_id)
+    )
+  );
+  if (currentFailureSurface) {
+    return projectCurrentUnleasedBrowserSurfaceFailure(currentFailureSurface);
+  }
+
+  const surface = pickMostRecentCurrentSurface(connectorSurfaces);
+  if (surface) {
+    return projectIdleBrowserSurfaceFromSurface(surface);
+  }
+
+  return BROWSER_SURFACE_UNKNOWN_PROJECTION;
 }
 
 const BROWSER_SURFACE_UNRELIABLE_PROJECTION: ConnectorBrowserSurfaceProjection = {
@@ -3196,9 +3253,14 @@ export async function getConnectorBrowserSurfaceProjection(
 ): Promise<ConnectorBrowserSurfaceProjection> {
   const store = options.store ?? (getDefaultBrowserSurfaceLeaseStore() as BrowserSurfaceLeaseStoreReader);
   let leases: readonly BrowserSurfaceLease[];
+  let allLeases: readonly BrowserSurfaceLease[];
   let surfaces: readonly BrowserSurface[];
   try {
-    [leases, surfaces] = await Promise.all([store.listNonTerminalLeases(), store.listSurfaces()]);
+    [leases, allLeases, surfaces] = await Promise.all([
+      store.listNonTerminalLeases(),
+      store.listLeases(),
+      store.listSurfaces(),
+    ]);
   } catch {
     return BROWSER_SURFACE_UNRELIABLE_PROJECTION;
   }
@@ -3211,48 +3273,40 @@ export async function getConnectorBrowserSurfaceProjection(
   const connectorSurfaces = surfaces.filter(
     (surface) => surface.connector_id === connectorId && matchesProfile(surface.profile_key)
   );
+  const connectorLeaseHistory = new Set(
+    allLeases
+      .filter(
+        (lease): lease is BrowserSurfaceLease & { readonly surface_id: string } =>
+          lease.connector_id === connectorId &&
+          matchesProfile(lease.profile_key) &&
+          typeof lease.surface_id === "string" &&
+          lease.surface_id.length > 0
+      )
+      .map((lease) => lease.surface_id)
+  );
 
   if (connectorLeases.length === 0 && connectorSurfaces.length === 0) {
     // Host browser / API connector — no managed remote surface. Routine
     // absence of evidence, not unreliable evidence.
-    return { evidence: null, unreliable: false };
+    return projectNoCurrentBrowserSurfaceEvidence(connectorLeaseHistory);
   }
 
   // 1-2. Active lease evidence is the freshest signal. A stale unhealthy
   // surface from an earlier failed launch must not poison a connection that
   // subsequently leased a ready surface successfully.
-  const picked = pickMostUrgentLease(connectorLeases);
-  if (picked) {
-    const surface = picked.surface_id ? connectorSurfaces.find((s) => s.surface_id === picked.surface_id) : undefined;
-    const projection = projectActiveBrowserSurfaceLease(picked, surface);
-    if (projection) {
-      return projection;
-    }
-  }
-
-  // 3. Managed surface present, no active lease. Treat the most recent
-  // surface as current evidence; old unhealthy rows are diagnostic
-  // history, not the present runtime state.
-  const surface = pickMostRecentSurface(connectorSurfaces);
-  if (surface) {
-    return projectFallbackBrowserSurfaceFromSurface(surface);
-  }
-
-  // No surface row and no recognized lease status — conservative `unknown`
-  // so the dashboard surfaces the gap rather than painting false-green over
-  // evidence we cannot classify.
-  return BROWSER_SURFACE_UNKNOWN_PROJECTION;
+  const projection = projectConnectorBrowserSurfaceEvidence(connectorLeases, connectorSurfaces, connectorLeaseHistory);
+  return projection;
 }
 
 /**
- * Reads the two global browser-surface tables (`listNonTerminalLeases` +
- * `listSurfaces`) ONCE and returns a {@link BrowserSurfaceLeaseStoreReader}
- * that replays the snapshot for every connector. `getConnectorBrowserSurfaceProjection`
- * already filters those global rows by `connector_id` in memory, so the rows do
- * not depend on which connector is asking — reading them once per
- * `listConnectorSummaries` call instead of once per connector turns a 2N
- * full-table read into 2. The per-connector projection (filter / pick / classify)
- * is unchanged.
+ * Reads the global browser-surface tables (`listNonTerminalLeases`,
+ * `listLeases`, and `listSurfaces`) ONCE and returns a
+ * {@link BrowserSurfaceLeaseStoreReader} that replays the snapshot for every
+ * connector. `getConnectorBrowserSurfaceProjection` already filters those
+ * global rows by `connector_id` in memory, so the rows do not depend on which
+ * connector is asking — reading them once per `listConnectorSummaries` call
+ * instead of once per connector turns a 3N full-table read into 3. The
+ * per-connector projection (filter / pick / classify) is unchanged.
  *
  * Failure parity: if the single snapshot read throws, the returned reader
  * re-throws on every call, so each connector still routes through the existing
@@ -3264,11 +3318,19 @@ export async function loadSharedBrowserSurfaceReader(
   injectedStore?: BrowserSurfaceLeaseStoreReader
 ): Promise<BrowserSurfaceLeaseStoreReader> {
   const store = injectedStore ?? (getDefaultBrowserSurfaceLeaseStore() as BrowserSurfaceLeaseStoreReader);
-  let snapshot: { leases: readonly BrowserSurfaceLease[]; surfaces: readonly BrowserSurface[] } | null = null;
+  let snapshot: {
+    leases: readonly BrowserSurfaceLease[];
+    allLeases: readonly BrowserSurfaceLease[];
+    surfaces: readonly BrowserSurface[];
+  } | null = null;
   let snapshotError: unknown = null;
   try {
-    const [leases, surfaces] = await Promise.all([store.listNonTerminalLeases(), store.listSurfaces()]);
-    snapshot = { leases, surfaces };
+    const [leases, allLeases, surfaces] = await Promise.all([
+      store.listNonTerminalLeases(),
+      store.listLeases(),
+      store.listSurfaces(),
+    ]);
+    snapshot = { leases, allLeases, surfaces };
   } catch (err) {
     snapshotError = err;
   }
@@ -3277,6 +3339,7 @@ export async function loadSharedBrowserSurfaceReader(
   // the reject branch preserves the prior per-connector failure path so each
   // projection still routes to `BROWSER_SURFACE_UNRELIABLE_PROJECTION`.
   return {
+    listLeases: () => (snapshot === null ? Promise.reject(snapshotError) : Promise.resolve(snapshot.allLeases)),
     listNonTerminalLeases: () => (snapshot === null ? Promise.reject(snapshotError) : Promise.resolve(snapshot.leases)),
     listSurfaces: () => (snapshot === null ? Promise.reject(snapshotError) : Promise.resolve(snapshot.surfaces)),
   };

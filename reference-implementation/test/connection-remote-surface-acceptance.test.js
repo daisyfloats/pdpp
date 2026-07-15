@@ -52,7 +52,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { closeDb, initDb } from '../server/db.js';
+import { closeDb, getDb, initDb } from '../server/db.js';
 import { createAttention } from '../runtime/attention.ts';
 import {
   getConnectorBrowserSurfaceProjection,
@@ -219,21 +219,29 @@ test(
   }),
 );
 
-// ─── 7.6 capacity / surface failure degrades the headline ────────────────
+// ─── 7.6 current lease-backed surface failure degrades the headline ──────
 
 test(
-  '7.6 acceptance: an unhealthy browser surface degrades the connection per design.md (capacity failure)',
+  '7.6 acceptance: an unhealthy browser surface with a current lease degrades the connection per design.md',
   withTempDb(async () => {
     const store = createSqliteBrowserSurfaceLeaseStore();
-    // The allocator marks a surface unhealthy after a capacity / start /
-    // readiness failure. That live surface state — not a terminal lease
-    // row — is the canonical signal the runtime keeps around for the
-    // dashboard.
+    // The current lease-backed surface is unhealthy. That live failure, not
+    // historical surface-row recency, is the canonical signal the runtime
+    // keeps around for the dashboard.
     await store.upsertSurface(
       surfaceFixture({
         surface_id: 'surface_chatgpt_unhealthy',
         health: 'unhealthy',
-        active_lease_id: null,
+        active_lease_id: 'lease_chatgpt_current',
+      }),
+    );
+    await store.upsertLease(
+      leaseFixture({
+        lease_id: 'lease_chatgpt_current',
+        surface_id: 'surface_chatgpt_unhealthy',
+        run_id: 'run_chatgpt_current',
+        status: 'leased',
+        leased_at: '2026-05-19T11:58:30.000Z',
       }),
     );
 
@@ -274,10 +282,19 @@ test(
     const store = createSqliteBrowserSurfaceLeaseStore();
     await store.upsertSurface(
       surfaceFixture({
-        surface_id: 'surface_chatgpt_old_unhealthy',
+        surface_id: 'surface_chatgpt_released_history',
         health: 'unhealthy',
         created_at: '2026-05-19T10:00:00.000Z',
         last_used_at: '2026-05-19T10:05:00.000Z',
+      }),
+    );
+    await store.upsertLease(
+      leaseFixture({
+        lease_id: 'lease_chatgpt_released_history',
+        surface_id: 'surface_chatgpt_released_history',
+        run_id: 'run_chatgpt_released_history',
+        status: 'released',
+        released_at: '2026-05-19T10:06:00.000Z',
       }),
     );
     await store.upsertSurface(
@@ -307,6 +324,97 @@ test(
 
     assert.equal(snapshot.state, 'healthy', 'newer ready evidence wins over stale unhealthy history');
     assert.equal(snapshot.axes.remote_surface, 'idle');
+  }),
+);
+
+test(
+  '7.6 acceptance: retired browser-surface history with no current evidence projects unknown rather than degrading',
+  withTempDb(async () => {
+    const store = createSqliteBrowserSurfaceLeaseStore();
+    await store.upsertSurface(
+      surfaceFixture({
+        surface_id: 'surface_chatgpt_retired_history',
+        health: 'unhealthy',
+        active_lease_id: null,
+        created_at: '2026-05-19T10:00:00.000Z',
+        last_used_at: '2026-05-19T10:05:00.000Z',
+      }),
+    );
+    await store.upsertLease(
+      leaseFixture({
+        lease_id: 'lease_chatgpt_retired_history',
+        surface_id: 'surface_chatgpt_retired_history',
+        run_id: 'run_chatgpt_retired_history',
+        status: 'released',
+        released_at: '2026-05-19T10:06:00.000Z',
+      }),
+    );
+
+    const projection = await getConnectorBrowserSurfaceProjection('chatgpt');
+    assert.equal(projection.unreliable, false);
+    assert.equal(projection.evidence?.axis, 'unknown');
+    assert.equal(projection.evidence?.surfaceId, null);
+
+    const snapshot = projectConnectorSummaryConnectionHealth({
+      freshness: FRESH,
+      lastRun: succeededRun(),
+      lastSuccessfulRun: succeededRun(),
+      nowIso: NOW_ISO,
+      outbox: { axis: 'idle' },
+      remoteSurface: projection.evidence,
+      schedule: { enabled: true, last_successful_at: PRIOR_SUCCESS_ISO },
+    });
+
+    assert.equal(snapshot.state, 'unknown', 'historical unhealthy surface rows do not become current authority');
+    assert.equal(snapshot.axes.remote_surface, 'unknown');
+  }),
+);
+
+test(
+  '7.6 acceptance: released browser-surface lease history with no surface rows still projects unknown, not none',
+  withTempDb(async () => {
+    const store = createSqliteBrowserSurfaceLeaseStore();
+    await store.upsertSurface(
+      surfaceFixture({
+        surface_id: 'surface_chatgpt_released_history_only',
+        health: 'unhealthy',
+      }),
+    );
+    await store.upsertLease(
+      leaseFixture({
+        lease_id: 'lease_chatgpt_released_history_only',
+        connector_id: 'chatgpt',
+        profile_key: 'chatgpt',
+        run_id: 'run_chatgpt_released_history_only',
+        status: 'released',
+        surface_id: 'surface_chatgpt_released_history_only',
+        released_at: '2026-05-19T10:06:00.000Z',
+      }),
+    );
+    getDb().exec('PRAGMA foreign_keys = OFF');
+    try {
+      getDb().prepare('DELETE FROM browser_surfaces WHERE surface_id = ?').run('surface_chatgpt_released_history_only');
+    } finally {
+      getDb().exec('PRAGMA foreign_keys = ON');
+    }
+
+    const projection = await getConnectorBrowserSurfaceProjection('chatgpt');
+    assert.equal(projection.unreliable, false);
+    assert.equal(projection.evidence?.axis, 'unknown');
+    assert.equal(projection.evidence?.surfaceId, null);
+
+    const snapshot = projectConnectorSummaryConnectionHealth({
+      freshness: FRESH,
+      lastRun: succeededRun(),
+      lastSuccessfulRun: succeededRun(),
+      nowIso: NOW_ISO,
+      outbox: { axis: 'idle' },
+      remoteSurface: projection.evidence,
+      schedule: { enabled: true, last_successful_at: PRIOR_SUCCESS_ISO },
+    });
+
+    assert.equal(snapshot.state, 'unknown', 'released lease history must not collapse to a false-green none axis');
+    assert.equal(snapshot.axes.remote_surface, 'unknown');
   }),
 );
 
@@ -414,6 +522,9 @@ test(
     const failingStore = {
       async listNonTerminalLeases() {
         throw new Error('simulated lease store outage');
+      },
+      async listLeases() {
+        throw new Error('simulated lease history outage');
       },
       async listSurfaces() {
         throw new Error('simulated surface store outage');
