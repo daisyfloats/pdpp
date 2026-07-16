@@ -227,10 +227,10 @@ One row per declared manifest stream, across `packages/polyfill-connectors/manif
 | reactions | checkpoint_window | scheduled_window | — | true | messages | — |
 | files | checkpoint_window | scheduled_window | — | true | — | — |
 | canvases | full_inventory | scheduled_window | — | true | — | — |
-| stars | full_inventory | scheduled_window | — | true | — | — |
-| user_groups | full_inventory | scheduled_window | — | true | — | — |
-| reminders | full_inventory | scheduled_window | — | true | — | — |
-| dm_read_states | full_inventory | scheduled_window | — | true | — | — |
+| stars | full_inventory | scheduled_window | — | false | — | — |
+| user_groups | full_inventory | scheduled_window | — | false | — | — |
+| reminders | full_inventory | scheduled_window | — | false | — | — |
+| dm_read_states | full_inventory | scheduled_window | — | false | — | — |
 
 ## polyfill/spotify
 

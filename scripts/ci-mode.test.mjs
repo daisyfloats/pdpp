@@ -1,26 +1,31 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
+  CI_GATE_SELF_PATHS,
   changeTouchesCiGateSelf,
   changeTouchesConnectorSurface,
   ciModeSelfTestRequired,
+  CONNECTOR_CONFORMANCE_TEST_FILES,
   connectorGateRequired,
   detectCiMode,
   getRequiredStatusContexts,
   HOSTED_CONTEXT,
   LOCAL_CONTEXT,
   rulesetWithRequiredStatusContexts,
+  streamEvidenceInventoryGateRequired,
+  STREAM_EVIDENCE_INVENTORY_PATHS,
   workflowUpdatesForMode,
 } from './ci-mode.mjs';
 
 const CI_MODE_SCRIPT = fileURLToPath(new URL('./ci-mode.mjs', import.meta.url));
+const REPOSITORY_ROOT = dirname(dirname(CI_MODE_SCRIPT));
 
 function fixtureRuleset() {
   return {
@@ -167,8 +172,9 @@ test('workflowUpdatesForMode enables non-active managed workflows in hosted mode
   );
 });
 
-test('changeTouchesConnectorSurface flags any packages/polyfill-connectors/ path', () => {
+test('changeTouchesConnectorSurface flags bundled connector and reference-manifest paths', () => {
   assert.equal(changeTouchesConnectorSurface(['packages/polyfill-connectors/manifests/gmail.json']), true);
+  assert.equal(changeTouchesConnectorSurface(['reference-implementation/manifests/github.json']), true);
   assert.equal(changeTouchesConnectorSurface(['reference-implementation/server/ref-control.ts']), false);
   assert.equal(changeTouchesConnectorSurface([]), false);
   assert.equal(
@@ -182,32 +188,60 @@ test('changeTouchesConnectorSurface flags any packages/polyfill-connectors/ path
 
 test('connectorGateRequired is required when the connector surface is touched', () => {
   assert.equal(connectorGateRequired(['packages/polyfill-connectors/connectors/gmail/index.ts']), true);
+  assert.equal(connectorGateRequired(['reference-implementation/manifests/github.json']), true);
   assert.equal(connectorGateRequired(['CONTRIBUTING.md']), false);
   assert.equal(connectorGateRequired([]), false);
 });
 
 test('connectorGateRequired is ALSO required when only the gate itself changed (no connector-surface path)', () => {
-  // scripts/ci-mode.mjs is CI_GATE_SELF_PATHS, not CONNECTOR_SURFACE_PATH_PREFIXES —
-  // a naive `changeTouchesConnectorSurface`-only check would miss this. A change
-  // to the gate must prove the conformance suite it runs still passes, not just
+  // CI_GATE_SELF_PATHS is distinct from CONNECTOR_SURFACE_PATH_PREFIXES — a
+  // naive connector-surface-only check would miss a gate change. A change to
+  // the gate must prove the conformance suite it runs still passes, not just
   // that ci:mode:test passes.
   assert.equal(connectorGateRequired(['scripts/ci-mode.mjs']), true);
   assert.equal(connectorGateRequired(['scripts/ci-mode.test.mjs']), true);
   assert.equal(connectorGateRequired(['package.json']), true);
 });
 
-test('changeTouchesCiGateSelf flags the gate script, its test file, and package.json', () => {
-  assert.equal(changeTouchesCiGateSelf(['scripts/ci-mode.mjs']), true);
-  assert.equal(changeTouchesCiGateSelf(['scripts/ci-mode.test.mjs']), true);
-  assert.equal(changeTouchesCiGateSelf(['package.json']), true);
+test('changeTouchesCiGateSelf pins the gate implementation and every conformance test path', () => {
+  const expectedSelfPaths = [
+    'scripts/ci-mode.mjs',
+    'scripts/ci-mode.test.mjs',
+    'package.json',
+    'packages/polyfill-connectors/src/stream-evidence-strategy-manifest.test.ts',
+    'packages/polyfill-connectors/src/coverage-policy-manifest-honesty.test.ts',
+    'packages/polyfill-connectors/src/connector-conformance.test.ts',
+  ];
+  assert.deepEqual(CI_GATE_SELF_PATHS, expectedSelfPaths);
+  assert.deepEqual(
+    CONNECTOR_CONFORMANCE_TEST_FILES,
+    expectedSelfPaths.slice(3).map((path) => path.replace('packages/polyfill-connectors/', ''))
+  );
+  for (const path of expectedSelfPaths) {
+    assert.equal(changeTouchesCiGateSelf([path]), true);
+    assert.equal(ciModeSelfTestRequired([path]), true);
+  }
   assert.equal(changeTouchesCiGateSelf(['scripts/other-script.mjs']), false);
   assert.equal(changeTouchesCiGateSelf(['packages/polyfill-connectors/package.json']), false);
   assert.equal(changeTouchesCiGateSelf([]), false);
 });
 
-test('ciModeSelfTestRequired mirrors changeTouchesCiGateSelf', () => {
-  assert.equal(ciModeSelfTestRequired(['scripts/ci-mode.mjs']), true);
+test('ciModeSelfTestRequired does not over-trigger outside the pinned gate paths', () => {
   assert.equal(ciModeSelfTestRequired(['CONTRIBUTING.md']), false);
+});
+
+test('streamEvidenceInventoryGateRequired covers both shipped roots and only the inventory producer/artifact', () => {
+  assert.deepEqual(STREAM_EVIDENCE_INVENTORY_PATHS, [
+    'scripts/stream-evidence-inventory.mjs',
+    'docs/reference/stream-evidence-inventory.md',
+  ]);
+  assert.equal(streamEvidenceInventoryGateRequired(['packages/polyfill-connectors/manifests/gmail.json']), true);
+  assert.equal(streamEvidenceInventoryGateRequired(['reference-implementation/manifests/github.json']), true);
+  for (const path of STREAM_EVIDENCE_INVENTORY_PATHS) {
+    assert.equal(streamEvidenceInventoryGateRequired([path]), true);
+  }
+  assert.equal(streamEvidenceInventoryGateRequired(['reference-implementation/server/ref-control.ts']), false);
+  assert.equal(streamEvidenceInventoryGateRequired([]), false);
 });
 
 /**
@@ -217,7 +251,18 @@ test('ciModeSelfTestRequired mirrors changeTouchesCiGateSelf', () => {
  * resolve honestly instead of faking a ref). Never touches the real repo's
  * git state — no stash, no shared worktree risk.
  */
-function initSignoffFixtureRepo() {
+function copySignoffGateFixtureFiles(dir) {
+  const copy = (from, to) => cpSync(join(REPOSITORY_ROOT, from), join(dir, to), { recursive: true });
+  copy('packages/polyfill-connectors/src', 'packages/polyfill-connectors/src');
+  copy('packages/polyfill-connectors/manifests', 'packages/polyfill-connectors/manifests');
+  copy('packages/polyfill-connectors/connectors', 'packages/polyfill-connectors/connectors');
+  copy('reference-implementation/manifests', 'reference-implementation/manifests');
+  copy('scripts/stream-evidence-inventory.mjs', 'scripts/stream-evidence-inventory.mjs');
+  copy('docs/reference/stream-evidence-inventory.md', 'docs/reference/stream-evidence-inventory.md');
+  symlinkSync(join(REPOSITORY_ROOT, 'node_modules'), join(dir, 'node_modules'), 'dir');
+}
+
+function initSignoffFixtureRepo({ withSignoffGateFiles = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'ci-mode-signoff-test-'));
   const bareDir = join(root, 'origin.git');
   const dir = join(root, 'work');
@@ -227,10 +272,16 @@ function initSignoffFixtureRepo() {
   run(['config', 'user.email', 'test@example.invalid']);
   run(['config', 'user.name', 'ci-mode test']);
   run(['checkout', '-b', 'main', '--quiet']);
+  if (withSignoffGateFiles) {
+    copySignoffGateFixtureFiles(dir);
+    writeFileSync(join(dir, '.gitignore'), 'node_modules\nbin/\ngh-status-posted.txt\n');
+  }
   writeFileSync(join(dir, 'README.md'), 'fixture\n');
-  run(['add', 'README.md']);
+  run(['add', '.']);
   run(['commit', '--quiet', '-m', 'initial']);
   run(['push', '--quiet', '-u', 'origin', 'main']);
+  run(['checkout', '-b', 'feature', '--quiet']);
+  run(['push', '--quiet', '-u', 'origin', 'feature']);
   return { dir, root, run };
 }
 
@@ -238,12 +289,29 @@ function cleanupSignoffFixtureRepo({ root }) {
   rmSync(root, { recursive: true, force: true });
 }
 
-function runSignoffCli(dir, args) {
+function runSignoffCli(dir, args, options = {}) {
   return execFileSync('node', [CI_MODE_SCRIPT, 'signoff', ...args], {
     cwd: dir,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
+    env: options.env,
   });
+}
+
+function createFakeGh(dir) {
+  const binDir = join(dir, 'bin');
+  const marker = join(dir, 'gh-status-posted.txt');
+  const command = join(binDir, 'gh');
+  mkdirSync(binDir, { recursive: true });
+  writeFileSync(
+    command,
+    `#!/usr/bin/env node\nimport { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, process.argv.slice(2).join(' '));\n`
+  );
+  chmodSync(command, 0o755);
+  return {
+    marker,
+    env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ''}` },
+  };
 }
 
 test('signoff CLI rejects a dirty worktree before any gh call', () => {
@@ -274,6 +342,94 @@ test('signoff CLI fails closed when --base cannot be resolved', () => {
   const fixture = initSignoffFixtureRepo();
   try {
     assert.throws(() => runSignoffCli(fixture.dir, ['--base', 'origin/does-not-exist']));
+  } finally {
+    cleanupSignoffFixtureRepo(fixture);
+  }
+});
+
+test('signoff cannot post success for a reference-only required flip while the generated inventory is stale', () => {
+  const fixture = initSignoffFixtureRepo({ withSignoffGateFiles: true });
+  try {
+    const manifestPath = join(fixture.dir, 'reference-implementation/manifests/github.json');
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    manifest.streams[0].required = false;
+    writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+    fixture.run(['add', 'reference-implementation/manifests/github.json']);
+    fixture.run(['commit', '--quiet', '-m', 'flip reference requiredness']);
+    fixture.run(['push', '--quiet']);
+
+    const fakeGh = createFakeGh(fixture.dir);
+    let error;
+    try {
+      runSignoffCli(fixture.dir, [], { env: fakeGh.env });
+    } catch (caught) {
+      error = caught;
+    }
+    assert.ok(error, 'stale inventory must make signoff fail');
+    assert.match(`${error.stdout ?? ''}${error.stderr ?? ''}`, /stream-evidence inventory: FAIL/);
+    assert.equal(existsSync(fakeGh.marker), false, 'inventory failure must prevent the gh status post');
+  } finally {
+    cleanupSignoffFixtureRepo(fixture);
+  }
+});
+
+test('signoff cannot post success when a manifest moves out of either protected root and leaves inventory stale', () => {
+  const moves = [
+    {
+      source: 'packages/polyfill-connectors/manifests/github.json',
+      destination: 'archive/polyfill-github.json',
+    },
+    {
+      source: 'reference-implementation/manifests/github.json',
+      destination: 'archive/reference-github.json',
+    },
+  ];
+
+  for (const { source, destination } of moves) {
+    const fixture = initSignoffFixtureRepo({ withSignoffGateFiles: true });
+    try {
+      mkdirSync(dirname(join(fixture.dir, destination)), { recursive: true });
+      fixture.run(['mv', source, destination]);
+      fixture.run(['commit', '--quiet', '-m', `move ${source} out of protected root`]);
+      fixture.run(['push', '--quiet']);
+
+      const fakeGh = createFakeGh(fixture.dir);
+      let error;
+      try {
+        runSignoffCli(fixture.dir, [], { env: fakeGh.env });
+      } catch (caught) {
+        error = caught;
+      }
+      assert.ok(error, `${source} rename-out must make signoff fail`);
+      assert.match(`${error.stdout ?? ''}${error.stderr ?? ''}`, /stream-evidence inventory: FAIL/);
+      assert.equal(existsSync(fakeGh.marker), false, `${source} rename-out must prevent the gh status post`);
+    } finally {
+      cleanupSignoffFixtureRepo(fixture);
+    }
+  }
+});
+
+test('signoff recognizes Unicode and embedded-newline paths under both protected manifest roots', () => {
+  const fixture = initSignoffFixtureRepo({ withSignoffGateFiles: true });
+  try {
+    const protectedPaths = [
+      'packages/polyfill-connectors/manifests/évidence.txt',
+      'packages/polyfill-connectors/manifests/embedded\nnewline.txt',
+      'reference-implementation/manifests/évidence.txt',
+      'reference-implementation/manifests/embedded\nnewline.txt',
+    ];
+    for (const path of protectedPaths) {
+      writeFileSync(join(fixture.dir, path), 'fixture\n');
+    }
+    fixture.run(['add', '.']);
+    fixture.run(['commit', '--quiet', '-m', 'exercise unusual manifest paths']);
+    fixture.run(['push', '--quiet']);
+
+    const fakeGh = createFakeGh(fixture.dir);
+    const output = runSignoffCli(fixture.dir, [], { env: fakeGh.env });
+    assert.match(output, /shipped manifest root or this gate changed — running the connector-conformance gate/);
+    assert.match(output, /shipped manifest root or stream-evidence inventory input changed — running the inventory check/);
+    assert.equal(existsSync(fakeGh.marker), true, 'fake gh proves the protected paths reached the signoff gate');
   } finally {
     cleanupSignoffFixtureRepo(fixture);
   }

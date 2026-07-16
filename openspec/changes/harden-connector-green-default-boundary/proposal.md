@@ -31,14 +31,27 @@ guardrail, now reachable from `ci:signoff`.
   files (`stream-evidence-strategy-manifest.test.ts`,
   `coverage-policy-manifest-honesty.test.ts`, `connector-conformance.test.ts`)
   before posting a success status, whenever the diff against `--base`
-  (default `origin/main`) touches `packages/polyfill-connectors/` or the
-  gate's own implementation. There is no bypass flag: an undeterminable diff
-  fails signoff outright, a dirty/unpushed worktree fails signoff outright
-  (no `--force`), and `--sha` must equal `HEAD`.
+  (default `origin/main`) touches `packages/polyfill-connectors/`,
+  `reference-implementation/manifests/`, or the gate's own implementation.
+  The suite reads both manifest roots, so a reference-manifest-only change
+  must not bypass its coverage/freshness declaration check. There is no
+  bypass flag: an undeterminable diff fails signoff outright, a
+  dirty/unpushed worktree fails signoff outright (no `--force`), and `--sha`
+  must equal `HEAD`.
+- The same local-signoff path now runs the source-derived
+  `stream-evidence:check` when either shipped manifest root changes, or when
+  the inventory producer/artifact changes. This prevents a reference-manifest
+  `required`/policy edit from posting the required local status while the
+  committed inventory still describes the old evidence contract.
+- Signoff reads changed paths through `git diff --no-renames --name-only -z`,
+  not Git's display-oriented quoted text output, so Unicode and
+  embedded-newline names below either protected root cannot evade the prefix
+  boundary and a rename out of either root still reports the protected
+  deletion.
 - A change to the gate's own files (`scripts/ci-mode.mjs`,
-  `scripts/ci-mode.test.mjs`, `package.json`, or the connector-conformance
-  test files) also runs `ci:mode:test` — the gate cannot weaken itself
-  without exercising its own tests.
+  `scripts/ci-mode.test.mjs`, `package.json`, or any of the three pinned
+  connector-conformance test paths) also runs `ci:mode:test` — the gate
+  cannot weaken itself without exercising its own tests.
 - Write-time manifest validation (`connector-manifest-validation.ts`,
   reached from `registerConnector()`) now rejects a stream that declares an
   accepted-coverage `coverage_policy` (`deferred`/`inventory_only`/
@@ -67,7 +80,8 @@ guardrail, now reachable from `ci:signoff`.
   `tmp/workstreams/connector-green-default-impl-0715.md` for per-connector
   evidence.
 - Docs (`docs/reference/ci-mode.md`) updated to describe the new signoff
-  gate mechanics.
+  gate mechanics, and the generated stream-evidence inventory is refreshed
+  after the Slack optional-stream requiredness correction.
 
 ## Design Notes: rejected approaches
 

@@ -4,8 +4,8 @@
       `changeTouchesConnectorSurface` / `changeTouchesCiGateSelf` (pure,
       exported) to `scripts/ci-mode.mjs`.
 - [x] 1.2 `signoff` diffs `HEAD` against `--base` (default `origin/main`) via
-      `git merge-base` + `git diff --name-only`; throws (fails closed) if the
-      diff cannot be computed.
+      `git merge-base` + `git diff --no-renames --name-only -z`; throws (fails
+      closed) if the diff cannot be computed.
 - [x] 1.3 Run the connector-conformance test files
       (`stream-evidence-strategy-manifest.test.ts`,
       `coverage-policy-manifest-honesty.test.ts`, `connector-conformance.test.ts`)
@@ -28,6 +28,28 @@
       clone, no shared/real repo state, no stash) for: dirty-worktree
       rejection, `--sha` mismatch rejection, unresolvable `--base` failing
       closed.
+- [x] 1.8 Include `reference-implementation/manifests/` in the local-signoff
+      connector surface because `stream-evidence-strategy-manifest.test.ts`
+      audits that root as well as the bundled polyfill manifests. Regression:
+      a reference-manifest-only path makes both `changeTouchesConnectorSurface`
+      and `connectorGateRequired` return true.
+- [x] 1.9 Run `stream-evidence-inventory.mjs --check` before local signoff
+      success whenever either shipped manifest root, the inventory producer,
+      or the generated artifact changes. Subprocess regression: a
+      reference-only `required` flip with a stale inventory fails before the
+      fake `gh` status endpoint is reached.
+- [x] 1.10 Read changed paths from `git diff --no-renames --name-only -z`; do
+      not split Git's quoted/newline-delimited display output. Subprocess
+      regression proves Unicode and embedded-newline paths below both
+      protected manifest roots still run the connector and inventory gates.
+- [x] 1.11 Treat each pinned connector-conformance test path as gate-self
+      input requiring `ci:mode:test`, and pin the exact classification in the
+      pure gate tests.
+- [x] 1.12 Disable Git rename detection for the NUL-delimited signoff diff so
+      a manifest moved out of either protected root remains visible as a
+      protected deletion. End-to-end regressions move a manifest from each
+      root, retain the stale generated inventory, and prove the fake `gh`
+      status endpoint is not reached.
 
 ## 2. Write-time manifest validation
 
@@ -105,7 +127,9 @@
       packages/polyfill-connectors/src/{stream-evidence-strategy-manifest,coverage-policy-manifest-honesty,connector-conformance}.test.ts`
       — 12/12 pass.
 - [x] 5.2 `pnpm --dir packages/polyfill-connectors run typecheck` — clean.
-- [x] 5.3 `node --test scripts/ci-mode.test.mjs` — 13/13 pass.
+- [x] 5.3 `node --test scripts/ci-mode.test.mjs` — 18/18 pass, including
+      stale-inventory, Unicode/newline, and both manifest rename-out
+      subprocess regressions.
 - [x] 5.4 `pnpm --dir reference-implementation run typecheck` — clean.
 - [x] 5.5 `node --test reference-implementation/test/{connector-manifest-validation,connector-instances-acceptance}.test.js`
       — 25/6 pass respectively; the acceptance suite was the one that caught
@@ -113,11 +137,14 @@
 - [x] 5.6 Biome check on every changed TS file (root + both packages) —
       clean; `scripts/*.mjs` confirmed out of Biome's lint scope in this
       repo (pre-existing, unrelated to this change).
-- [ ] 5.7 `openspec validate harden-connector-green-default-boundary --strict`
+- [x] 5.7 `openspec validate harden-connector-green-default-boundary --strict`
       and `openspec validate --all --strict`.
 - [ ] 5.8 Full `pnpm reference-implementation:test` run (deferred to the end
       of the tranche per owner instruction to avoid repeated expensive
       validation loops; one pre-existing unrelated failure noted in the
       report, `ref-connectors-browser-surface-hoist.test.js`, confirmed
       untouched by this diff).
-- [ ] 5.9 `git diff --check` clean.
+- [x] 5.9 `git diff --check` clean.
+- [x] 5.10 Regenerate `docs/reference/stream-evidence-inventory.md` after
+      the Slack optional-stream `required: false` correction, then prove
+      `pnpm stream-evidence:check` is current and debt-free.

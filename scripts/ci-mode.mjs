@@ -17,18 +17,22 @@ export const MANAGED_WORKFLOW_PATHS = [
 ];
 
 // Path prefixes whose change makes the connector-conformance gate (below)
-// part of the local signoff gate. `.github/workflows/polyfill-connectors.yml`
-// runs the full suite these tests belong to on every PR but is explicitly
-// non-blocking (see its file header) — this closes the resulting merge-gate
-// gap for local-mode signoff without touching hosted CI.
+// part of the local signoff gate. The suite audits both the bundled polyfill
+// manifests and reference manifests, so either manifest source must trigger
+// it. `.github/workflows/polyfill-connectors.yml` runs the full suite on
+// every PR but is explicitly non-blocking (see its file header) — this closes
+// the resulting merge-gate gap for local-mode signoff without touching
+// hosted CI.
 //
 // Also includes this gate's OWN implementation (this file, its test file,
 // and the connector-conformance test files it runs) plus package.json (where
 // the gate's scripts are wired) — a change to the gate itself must exercise
 // the gate, so it cannot be weakened without proving the weakened version
 // still passes ci:mode:test and the connector-conformance run.
-export const CONNECTOR_SURFACE_PATH_PREFIXES = ['packages/polyfill-connectors/'];
-export const CI_GATE_SELF_PATHS = ['scripts/ci-mode.mjs', 'scripts/ci-mode.test.mjs', 'package.json'];
+export const CONNECTOR_SURFACE_PATH_PREFIXES = [
+  'packages/polyfill-connectors/',
+  'reference-implementation/manifests/',
+];
 
 // The specific, fast, deterministic tests that catch a scaffolded/dishonest
 // connector manifest — not the full polyfill-connectors package suite (which
@@ -40,12 +44,35 @@ export const CONNECTOR_CONFORMANCE_TEST_FILES = [
   'src/connector-conformance.test.ts',
 ];
 
+export const CI_GATE_SELF_PATHS = [
+  'scripts/ci-mode.mjs',
+  'scripts/ci-mode.test.mjs',
+  'package.json',
+  ...CONNECTOR_CONFORMANCE_TEST_FILES.map((path) => `packages/polyfill-connectors/${path}`),
+];
+
+// The generated inventory is source-derived evidence over both shipped
+// manifest roots. A manifest edit must prove the committed rendering is still
+// current; changing the generator or generated artifact must prove the same
+// fact, otherwise a local signoff could bless an intentionally stale render.
+export const STREAM_EVIDENCE_INVENTORY_PATHS = [
+  'scripts/stream-evidence-inventory.mjs',
+  'docs/reference/stream-evidence-inventory.md',
+];
+
 export function changeTouchesConnectorSurface(changedFiles) {
   return changedFiles.some((path) => CONNECTOR_SURFACE_PATH_PREFIXES.some((prefix) => path.startsWith(prefix)));
 }
 
 export function changeTouchesCiGateSelf(changedFiles) {
   return changedFiles.some((path) => CI_GATE_SELF_PATHS.includes(path));
+}
+
+export function streamEvidenceInventoryGateRequired(changedFiles) {
+  return (
+    changeTouchesConnectorSurface(changedFiles) ||
+    changedFiles.some((path) => STREAM_EVIDENCE_INVENTORY_PATHS.includes(path))
+  );
 }
 
 const modeContexts = {
@@ -72,11 +99,14 @@ signoff always tests the exact commit it signs: the worktree must be clean
 and pushed (there is no --force / dirty-tree override), and --sha, if given,
 must equal HEAD — signoff refuses to post a status for a commit whose code
 it did not just test. It diffs HEAD against --base (default origin/main);
-if that diff touches packages/polyfill-connectors/ or this gate's own
-implementation (${CI_GATE_SELF_PATHS.join(', ')} or the connector-conformance
-test files), it runs the connector-conformance suite
-(${CONNECTOR_CONFORMANCE_TEST_FILES.join(', ')}) and, for a gate-self change,
-also runs ci:mode:test — failing closed if either does not pass. There is no
+it gets changed paths with --no-renames and NUL delimiters; if that diff
+touches either shipped manifest root
+(${CONNECTOR_SURFACE_PATH_PREFIXES.join(', ')}), it runs the connector-conformance
+suite (${CONNECTOR_CONFORMANCE_TEST_FILES.join(', ')}) and the source-derived
+stream-evidence inventory check. Changes to the inventory producer/artifact
+(${STREAM_EVIDENCE_INVENTORY_PATHS.join(', ')}) also run that inventory check.
+For a gate-self change (${CI_GATE_SELF_PATHS.join(', ')}), signoff also runs
+ci:mode:test — failing closed if any required check does not pass. There is no
 opt-out: if the diff cannot be computed (missing base ref, shallow clone),
 signoff fails outright rather than silently skipping the gate.`;
 }
@@ -104,6 +134,13 @@ function ghJson(args, options = {}) {
 
 function git(args) {
   return run('git', args);
+}
+
+function gitBuffer(args) {
+  return execFileSync('git', args, {
+    encoding: 'buffer',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
 }
 
 export function getRequiredStatusContexts(ruleset) {
@@ -304,15 +341,24 @@ function isCleanAndPushed() {
 }
 
 /**
- * List of files changed since `base` diverged from `HEAD`. Throws (fails
- * closed) rather than returning a fallback when the diff cannot be computed
- * — a shallow clone or missing `base` ref must not be silently treated as
+ * List of files changed since `base` diverged from `HEAD`. Git path names may
+ * contain Unicode or newlines, so request and parse its NUL-delimited form.
+ * Disable rename detection so a protected source path cannot disappear when
+ * a file is moved to an unprotected destination. Never parse Git's
+ * display-oriented, potentially quoted text form. Throws (fails closed)
+ * rather than returning a fallback when the diff cannot be computed — a
+ * shallow clone or missing `base` ref must not be silently treated as
  * "nothing changed."
  */
 function changedFilesAgainstBase(base) {
   const mergeBase = git(['merge-base', base, 'HEAD']);
-  const diff = git(['diff', '--name-only', `${mergeBase}..HEAD`]);
-  return diff ? diff.split('\n').filter(Boolean) : [];
+  const diff = gitBuffer(['diff', '--no-renames', '--name-only', '-z', `${mergeBase}..HEAD`]);
+  if (diff.length === 0) {
+    return [];
+  }
+  const paths = diff.toString('utf8').split('\0');
+  paths.pop();
+  return paths;
 }
 
 function parseSignoffArgs(args) {
@@ -371,12 +417,17 @@ export function ciModeSelfTestRequired(changedFiles) {
 }
 
 function runConnectorConformanceGate() {
-  console.log('packages/polyfill-connectors (or this gate) changed — running the connector-conformance gate...');
+  console.log('a shipped manifest root or this gate changed — running the connector-conformance gate...');
   execFileSync(
     'node',
     ['--test', '--test-timeout=30000', '--import', 'tsx', ...CONNECTOR_CONFORMANCE_TEST_FILES],
     { cwd: 'packages/polyfill-connectors', stdio: 'inherit' }
   );
+}
+
+function runStreamEvidenceInventoryGate() {
+  console.log('a shipped manifest root or stream-evidence inventory input changed — running the inventory check...');
+  execFileSync('node', ['scripts/stream-evidence-inventory.mjs', '--check'], { stdio: 'inherit' });
 }
 
 function runCiModeSelfTest() {
@@ -399,6 +450,9 @@ function signoff(args) {
   }
   const sha = headSha;
   const changedFiles = changedFilesAgainstBase(options.base);
+  if (streamEvidenceInventoryGateRequired(changedFiles)) {
+    runStreamEvidenceInventoryGate();
+  }
   if (connectorGateRequired(changedFiles)) {
     runConnectorConformanceGate();
   }
