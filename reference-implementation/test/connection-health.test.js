@@ -1434,6 +1434,41 @@ test('outbox axis: starting/retrying heartbeats are active', () => {
   assert.equal(retrying.axis, 'active');
 });
 
+test('outbox axis: stale starting/retrying heartbeats degrade to stalled, not stuck active forever', () => {
+  // Reproduces the local-collector restart gap: a collector posts
+  // "starting"/"retrying" then the host or process dies before any
+  // follow-up heartbeat. With zero pending work, the pre-fix code
+  // returned `active` unconditionally regardless of heartbeat age -
+  // the connection would show as actively collecting forever with no
+  // self-healing path, even though no live_active_runs-style controller
+  // work backs the claim (local collectors never register there).
+  const starting = deriveOutboxAxisFromHeartbeat(
+    heartbeat({ lastHeartbeatStatus: 'starting', lastHeartbeatAt: OLD, recordsPending: 0 }),
+    { nowIso: NOW, staleHeartbeatThresholdMs: STALE_MS },
+  );
+  assert.equal(starting.axis, 'stalled');
+  assert.equal(starting.cause, 'stale_heartbeat');
+
+  const retrying = deriveOutboxAxisFromHeartbeat(
+    heartbeat({ lastHeartbeatStatus: 'retrying', lastHeartbeatAt: OLD, recordsPending: 0 }),
+    { nowIso: NOW, staleHeartbeatThresholdMs: STALE_MS },
+  );
+  assert.equal(retrying.axis, 'stalled');
+  assert.equal(retrying.cause, 'stale_heartbeat');
+});
+
+test('outbox axis: fresh starting/retrying heartbeats with no pending work stay active (real pending work is not hidden)', () => {
+  // A collector that just started, well within the staleness window,
+  // must still read as active - the fix must not make freshly-started
+  // work disappear or look stalled.
+  const starting = deriveOutboxAxisFromHeartbeat(
+    heartbeat({ lastHeartbeatStatus: 'starting', lastHeartbeatAt: FRESH, recordsPending: 0 }),
+    { nowIso: NOW, staleHeartbeatThresholdMs: STALE_MS },
+  );
+  assert.equal(starting.axis, 'active');
+  assert.equal(starting.cause, null);
+});
+
 test('outbox axis: blocked status with no dead letters is a state-read stall', () => {
   const r = deriveOutboxAxisFromHeartbeat(
     heartbeat({ lastHeartbeatStatus: 'blocked' }),
@@ -1581,6 +1616,24 @@ test('local exporter: stale_pending names the stopped heartbeat, not a backlog',
   const exporter = findCondition(snap, 'LocalExporterAvailable');
   assert.equal(exporter?.reason, CONNECTION_CONDITION_REASONS.LOCAL_EXPORTER_STALE_PENDING);
   assert.match(exporter?.message ?? '', /queued work but stopped checking in/i);
+});
+
+test('local exporter: stale_heartbeat names the stopped starting/retrying check-in', () => {
+  const snap = computeConnectionHealth(
+    input({
+      run: run(),
+      coverage: { axis: 'complete' },
+      freshness: { axis: 'fresh' },
+      outbox: { axis: 'stalled', cause: 'stale_heartbeat' },
+    }),
+  );
+  const exporter = findCondition(snap, 'LocalExporterAvailable');
+  assert.equal(exporter?.reason, CONNECTION_CONDITION_REASONS.LOCAL_EXPORTER_STALE_HEARTBEAT);
+  assert.match(exporter?.message ?? '', /starting or retrying but stopped checking in/i);
+  assert.equal(
+    findCondition(snap, 'BacklogClear')?.reason,
+    CONNECTION_CONDITION_REASONS.OUTBOX_STALE_HEARTBEAT,
+  );
 });
 
 test('local exporter: stalled with no cause falls back to generic copy', () => {

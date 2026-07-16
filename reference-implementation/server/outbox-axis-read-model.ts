@@ -134,9 +134,10 @@ function escalateOutboxAxisSeverity(
 // dead letters need a retry-then-rerun, a failed state read needs a rerun, and
 // stale-pending also needs a rerun. Higher rank wins.
 const STALLED_CAUSE_RANK: Record<OutboxStalledCause, number> = {
-  dead_letter_backlog: 3,
-  state_read_failed: 2,
-  stale_pending: 1,
+  dead_letter_backlog: 4,
+  state_read_failed: 3,
+  stale_pending: 2,
+  stale_heartbeat: 1,
   transient_upload_failure: 0,
 };
 

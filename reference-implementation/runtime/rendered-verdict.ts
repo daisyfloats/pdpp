@@ -128,6 +128,7 @@ export type ActionRemediationKind = "local_collector_recovery";
 
 export type ActionRemediationCause =
   | "dead_letter_backlog"
+  | "stale_heartbeat"
   | "stale_pending"
   | "state_read_failed"
   | "stalled_unknown"
@@ -919,6 +920,12 @@ function stalledOutboxCause(snapshot: ConnectionHealthSnapshot): ActionRemediati
   ) {
     return "stale_pending";
   }
+  if (
+    reasons.has(CONNECTION_CONDITION_REASONS.LOCAL_EXPORTER_STALE_HEARTBEAT) ||
+    reasons.has(CONNECTION_CONDITION_REASONS.OUTBOX_STALE_HEARTBEAT)
+  ) {
+    return "stale_heartbeat";
+  }
   return "stalled_unknown";
 }
 
@@ -960,6 +967,16 @@ function stalledOutboxRemediation(snapshot: ConnectionHealthSnapshot): ActionRem
         cause,
         label: "Run the local collector again",
         summary: "The local collector has queued work that stopped moving. Run it again on that host.",
+        target: LOCAL_COLLECTOR_REMEDIATION_TARGET,
+        commands: [localCollectorRecoverApplyCommand()],
+      };
+    case "stale_heartbeat":
+      return {
+        kind: "local_collector_recovery",
+        cause,
+        label: "Run the local collector again",
+        summary:
+          "The local collector reported starting or retrying but stopped checking in. Run it again on that host.",
         target: LOCAL_COLLECTOR_REMEDIATION_TARGET,
         commands: [localCollectorRecoverApplyCommand()],
       };

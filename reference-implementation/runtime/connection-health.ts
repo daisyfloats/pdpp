@@ -107,6 +107,7 @@ export const CONNECTION_CONDITION_REASONS = Object.freeze({
   LOCAL_EXPORTER_ACTIVE: "local_exporter_active",
   LOCAL_EXPORTER_DEAD_LETTER_BACKLOG: "local_exporter_dead_letter_backlog",
   LOCAL_EXPORTER_IDLE: "local_exporter_idle",
+  LOCAL_EXPORTER_STALE_HEARTBEAT: "local_exporter_stale_heartbeat",
   LOCAL_EXPORTER_STALE_PENDING: "local_exporter_stale_pending",
   LOCAL_EXPORTER_STALLED: "local_exporter_stalled",
   LOCAL_EXPORTER_STATE_READ_FAILED: "local_exporter_state_read_failed",
@@ -118,6 +119,7 @@ export const CONNECTION_CONDITION_REASONS = Object.freeze({
   OUTBOX_ACTIVE: "outbox_active",
   OUTBOX_DEAD_LETTER_BACKLOG: "outbox_dead_letter_backlog",
   OUTBOX_IDLE: "outbox_idle",
+  OUTBOX_STALE_HEARTBEAT: "outbox_stale_heartbeat",
   OUTBOX_STALE_PENDING: "outbox_stale_pending",
   OUTBOX_STALLED: "outbox_stalled",
   OUTBOX_STATE_READ_FAILED: "outbox_state_read_failed",
@@ -334,6 +336,7 @@ export type OutboxAxis = "active" | "idle" | "stalled" | "unknown";
  */
 export type OutboxStalledCause =
   | "dead_letter_backlog"
+  | "stale_heartbeat"
   | "stale_pending"
   | "state_read_failed"
   | "transient_upload_failure";
@@ -2121,6 +2124,17 @@ function stalledCauseCopy(cause: OutboxStalledCause | null): StalledCauseCopy {
         remediationLabel: "Run the local collector again on the host",
         severity: "error",
       };
+    case "stale_heartbeat":
+      return {
+        action: "clear_backlog",
+        exporterMessage:
+          "The local collector reported it was starting or retrying but stopped checking in. Run it again on the host.",
+        exporterReason: CONDITION_REASON.LOCAL_EXPORTER_STALE_HEARTBEAT,
+        backlogMessage: "The local collector has not checked in since it last reported starting or retrying.",
+        backlogReason: CONDITION_REASON.OUTBOX_STALE_HEARTBEAT,
+        remediationLabel: "Run the local collector again on the host",
+        severity: "error",
+      };
     default:
       return {
         action: "clear_backlog",
@@ -2992,8 +3006,14 @@ export interface HeartbeatOutboxEvidence {
  * Stale-heartbeat detection: if pending work is reported and the
  * heartbeat is older than `staleHeartbeatThresholdMs` (an explicit named
  * policy constant passed by the caller), the axis degrades to
- * `stalled`. This prevents a connection from sitting in `active`
- * indefinitely after the collector dies mid-drain.
+ * `stalled`. The same age check applies to a `starting`/`retrying`
+ * heartbeat with no pending work reported: those statuses claim
+ * in-flight work is happening right now, so a stale one is exactly as
+ * dead as a stale `pending` count. Both prevent a connection from
+ * sitting in `active` indefinitely after the collector dies (mid-drain,
+ * or before it ever reports its first `healthy` heartbeat — e.g. the
+ * host or the collector process was killed on restart without a final
+ * heartbeat).
  */
 export function deriveOutboxAxisFromHeartbeat(
   evidence: HeartbeatOutboxEvidence,
@@ -3027,6 +3047,9 @@ export function deriveOutboxAxisFromHeartbeat(
     return { axis: "stalled", cause: "stale_pending", unreliable: false };
   }
   if (evidence.lastHeartbeatStatus === "starting" || evidence.lastHeartbeatStatus === "retrying") {
+    if (heartbeatStale) {
+      return { axis: "stalled", cause: "stale_heartbeat", unreliable: false };
+    }
     return { axis: "active", cause: null, unreliable: false };
   }
   if (pending > 0) {
