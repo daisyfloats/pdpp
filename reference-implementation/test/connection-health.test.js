@@ -312,11 +312,7 @@ test('surface: a rejected stored credential projects the stored_credential surfa
   assert.equal(credentials?.remediation?.surface?.kind, 'stored_credential');
 });
 
-test('surface: session_required on a managed browser surface projects the browser_session surface', () => {
-  // ChatGPT-shape: a static-secret-capable mixed connector whose run failed with a
-  // session-required reason, backed by a managed browser surface, and no stronger
-  // evidence that the stored credential itself was rejected. The repair route is
-  // browser/session, NOT static-secret capture.
+test('surface: a free-form session_required reason cannot authorize browser-session repair', () => {
   const snap = computeConnectionHealth(
     input({
       run: run({ latestStatus: 'failed', lastSuccessAt: null, reasonCode: 'session_required' }),
@@ -332,10 +328,93 @@ test('surface: session_required on a managed browser surface projects the browse
     })
   );
   const credentials = findCondition(snap, 'CredentialsValid');
-  assert.equal(credentials?.status, 'false');
-  assert.equal(credentials?.remediation?.surface?.kind, 'browser_session');
-  // Honesty: a session-required failure does not assert the stored credential was rejected.
-  assert.doesNotMatch(credentials?.message ?? '', /rejected/i);
+  assert.equal(credentials?.status, 'unknown');
+  assert.equal(credentials?.remediation, null);
+  assert.equal(snap.next_action, null);
+});
+
+function providerInvalidationProof(overrides = {}) {
+  return {
+    kind: 'provider_invalidation_proof',
+    provider: 'chatgpt',
+    connection_id: 'connection_chatgpt',
+    evidence_id: 'provider-event-1',
+    observed_at: NOW,
+    verified: true,
+    ...overrides,
+  };
+}
+
+function managedBrowserSessionInput(overrides = {}) {
+  return input({
+    run: run({ latestStatus: 'failed', lastSuccessAt: null, reasonCode: 'session_required' }),
+    remoteSurface: {
+      axis: 'idle',
+      leaseId: null,
+      leaseStatus: null,
+      profileKey: 'chatgpt',
+      surfaceHealth: null,
+      surfaceId: null,
+      waitReason: null,
+    },
+    ...overrides,
+  });
+}
+
+test('surface: only exact verified provider proof authorizes one browser-session repair', () => {
+  const proof = providerInvalidationProof();
+  const valid = computeConnectionHealth(
+    managedBrowserSessionInput({
+      browserSurfaceRepair: {
+        connectionId: proof.connection_id,
+        evidence: proof,
+        provider: proof.provider,
+      },
+    })
+  );
+  assert.equal(findCondition(valid, 'CredentialsValid')?.remediation?.surface?.kind, 'browser_session');
+
+  const deduped = computeConnectionHealth(
+    managedBrowserSessionInput({
+      browserSurfaceRepair: {
+        connectionId: proof.connection_id,
+        evidence: proof,
+        provider: proof.provider,
+        repairedProofKeys: [`${proof.connection_id}\n${proof.provider}\n${proof.evidence_id}`],
+      },
+    })
+  );
+  assert.equal(findCondition(deduped, 'CredentialsValid')?.remediation, null);
+
+  for (const context of [
+    { connectionId: 'other-connection', evidence: proof, provider: proof.provider },
+    { connectionId: proof.connection_id, evidence: proof, provider: 'other-provider' },
+    {
+      connectionId: proof.connection_id,
+      evidence: providerInvalidationProof({ verified: false }),
+      provider: proof.provider,
+    },
+  ]) {
+    const unauthorized = computeConnectionHealth(managedBrowserSessionInput({ browserSurfaceRepair: context }));
+    assert.equal(findCondition(unauthorized, 'CredentialsValid')?.remediation, null);
+    assert.equal(unauthorized.next_action, null);
+  }
+});
+
+test('surface: structured attention remains the owner-action authority', () => {
+  const snap = computeConnectionHealth(
+    managedBrowserSessionInput({
+      attention: {
+        lifecycle: 'open',
+        reasonCode: 'otp_required',
+        actionTarget: 'dashboard',
+        expiresAt: null,
+      },
+    })
+  );
+  assert.equal(snap.next_action?.source, 'structured');
+  assert.equal(snap.next_action?.action_target, 'dashboard');
+  assert.equal(findCondition(snap, 'CredentialsValid')?.remediation, null);
 });
 
 test('surface: session_required yields to stored_credential when durable evidence says the credential was rejected', () => {
@@ -1833,6 +1912,116 @@ test('next_action: null when no attention is open', () => {
   );
   assert.equal(snap.state, 'healthy');
   assert.equal(snap.next_action, null);
+});
+
+test('dynamic browser runtime stays healthy at ordinary scale-to-zero without a replacement boundary', () => {
+  const snap = computeConnectionHealth(
+    input({
+      run: run(),
+      coverage: { axis: 'complete' },
+      freshness: { axis: 'fresh' },
+      ephemeralBrowserRuntime: {
+        connection_kind: 'browser-runtime',
+        surface_mode: 'dynamic-managed',
+        allocator_observation: {
+          status: 'available',
+          observed_at: NOW,
+          expires_at: '2026-05-19T12:05:00.000Z',
+        },
+        demand: 'none',
+        active_lease: null,
+        current_compatible_idle_surfaces: 0,
+        credential_continuity: 'not_applicable',
+        last_successful_runtime_receipt: null,
+        current_replacement_receipt: null,
+        health_eligible: true,
+      },
+    })
+  );
+
+  assert.equal(snap.state, 'healthy');
+  assert.equal(findCondition(snap, 'RuntimeAvailable')?.status, 'true');
+  assert.equal(findCondition(snap, 'RemoteSurfaceAvailable')?.reason, 'remote_surface_not_required');
+});
+
+test('unknown dynamic allocator capability cannot fall through to a healthy headline', () => {
+  const snap = computeConnectionHealth(
+    input({
+      run: run(),
+      coverage: { axis: 'complete' },
+      freshness: { axis: 'fresh' },
+      ephemeralBrowserRuntime: {
+        connection_kind: 'browser-runtime',
+        surface_mode: 'dynamic-managed',
+        allocator_observation: {
+          status: 'unknown',
+          reason: 'expired',
+          observed_at: NOW,
+          expires_at: NOW,
+        },
+        demand: 'none',
+        active_lease: null,
+        current_compatible_idle_surfaces: 0,
+        credential_continuity: 'not_applicable',
+        last_successful_runtime_receipt: null,
+        current_replacement_receipt: null,
+        health_eligible: false,
+      },
+    })
+  );
+
+  assert.equal(snap.state, 'unknown');
+  assert.deepEqual(snap.unknown_reasons, ['runtime']);
+  assert.equal(findCondition(snap, 'RuntimeAvailable')?.status, 'unknown');
+});
+
+test('current replacement continuity overlays allocator availability without inventing an owner action', async () => {
+  const { projectEphemeralBrowserSurfaceHealth } = await import('../runtime/browser-surface/ephemeral-health-projection.ts');
+  const base = {
+    connection_id: 'heb',
+    connection_kind: 'browser-runtime',
+    surface_mode: 'dynamic-managed',
+    allocator_observation: {
+      status: 'available',
+      observed_at: NOW,
+      expires_at: '2026-05-19T12:05:00.000Z',
+    },
+    demand: 'none',
+    active_lease: null,
+    current_compatible_idle_surfaces: 0,
+  };
+  const ordinary = projectEphemeralBrowserSurfaceHealth(base);
+  const replacementPending = projectEphemeralBrowserSurfaceHealth({
+    ...base,
+    current_replacement_receipt: {
+      connection_id: 'heb',
+      surface_subject_id: 'heb',
+      replacement_id: 'replacement_1',
+      phase: 'started',
+    },
+  });
+
+  const healthInput = (ephemeralBrowserRuntime) => input({
+    run: run(),
+    coverage: { axis: 'complete' },
+    freshness: { axis: 'fresh' },
+    ephemeralBrowserRuntime,
+  });
+  const ordinaryHealth = computeConnectionHealth(healthInput(ordinary));
+
+  assert.equal(ordinary.health_eligible, true, 'ordinary no-demand scale-to-zero remains eligible');
+  assert.equal(ordinaryHealth.state, 'healthy');
+  assert.equal(replacementPending.health_eligible, true, 'continuity does not rewrite allocator capability');
+  for (const continuity of ['replacement_pending', 'rehydration_false', 'indeterminate']) {
+    const replacementHealth = computeConnectionHealth(
+      healthInput({ ...replacementPending, credential_continuity: continuity })
+    );
+    assert.equal(replacementHealth.state, 'degraded');
+    assert.equal(findCondition(replacementHealth, 'RuntimeAvailable')?.status, 'true');
+    assert.equal(findCondition(replacementHealth, 'CredentialContinuity')?.status, 'false');
+    assert.equal(replacementHealth.next_action, null, `${continuity} is not repair authority`);
+    assert.equal(findCondition(replacementHealth, 'CredentialContinuity')?.remediation, null);
+  }
 });
 
 test('next_action: idle and degraded headlines do not synthesize a CTA', () => {

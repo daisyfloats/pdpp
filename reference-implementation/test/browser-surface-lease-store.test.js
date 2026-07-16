@@ -87,6 +87,23 @@ test("persists and reloads browser surfaces and leases as domain objects", async
   }
 });
 
+test("preserves a durable browser generation hash across ordinary SQLite surface upserts", async () => {
+  const store = setup();
+  try {
+    const observedHash = "a".repeat(64);
+    await store.upsertSurface(surface({ container_id: "container-1", browser_generation_hash: observedHash }));
+    await store.upsertSurface(surface({ container_id: "container-1", last_used_at: "2026-05-12T12:01:00.000Z" }));
+
+    assert.equal((await store.getSurface("surface_1")).browser_generation_hash, observedHash);
+    await store.updateBrowserGenerationHash("surface_1", "b".repeat(64));
+    assert.equal((await store.getSurface("surface_1")).browser_generation_hash, "b".repeat(64));
+    await store.upsertSurface(surface({ container_id: "container-2" }));
+    assert.equal((await store.getSurface("surface_1")).browser_generation_hash, undefined);
+  } finally {
+    teardown();
+  }
+});
+
 test("persists terminal deferred retained leases with retained_capacity_reserved and excludes them from non-terminal listings", async () => {
   const store = setup();
   try {
@@ -205,6 +222,44 @@ test("SQLite browser surface schema exposes dynamic allocator metadata columns",
     }
   } finally {
     teardown();
+  }
+});
+
+test("SQLite browser surface upgrade adds browser_generation_hash to an existing table", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pdpp-browser-surface-upgrade-"));
+  const dbPath = join(dir, "legacy.sqlite");
+  const legacy = new Database(dbPath);
+  legacy.exec(`
+    CREATE TABLE browser_surfaces (
+      surface_id TEXT PRIMARY KEY,
+      backend TEXT NOT NULL,
+      profile_key TEXT NOT NULL,
+      connector_id TEXT NOT NULL,
+      surface_subject_id TEXT,
+      account_key TEXT,
+      surface_mode TEXT,
+      surface_source TEXT,
+      cdp_url TEXT NOT NULL,
+      stream_base_url TEXT NOT NULL,
+      stream_origin TEXT,
+      health TEXT NOT NULL,
+      container_id TEXT,
+      container_name TEXT,
+      profile_dir TEXT,
+      profile_volume TEXT,
+      active_lease_id TEXT,
+      created_at TEXT NOT NULL,
+      last_used_at TEXT NOT NULL
+    )
+  `);
+  legacy.close();
+  try {
+    initDb(dbPath);
+    const columns = getDb().prepare("PRAGMA table_info(browser_surfaces)").all().map((row) => row.name);
+    assert.ok(columns.includes("browser_generation_hash"));
+  } finally {
+    closeDb();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -586,6 +641,7 @@ test("Postgres store maps dynamic surface metadata with the same persistence sha
     "pdpp-neko-surface-pg",
     "/var/lib/pdpp/neko-profiles/pg-hash",
     "pdpp_neko_profile_pg_hash",
+    null,
     "lease_pg",
     "2026-05-12T12:00:00.000Z",
     "2026-05-12T12:00:00.000Z",
@@ -698,6 +754,13 @@ if (!POSTGRES_URL) {
         ).rows[0];
         assert.equal(legacyRow.surface_subject_id, "subject-sentinel");
         assert.equal(legacyRow.wait_reason, null);
+        const generationColumn = (
+          await postgresQuery(
+            `SELECT 1 FROM information_schema.columns
+             WHERE table_name = 'browser_surfaces' AND column_name = 'browser_generation_hash'`,
+          )
+        ).rows[0];
+        assert.ok(generationColumn, "Postgres upgrade adds browser_generation_hash");
 
         await postgresQuery(`
           INSERT INTO browser_surface_leases(
@@ -743,6 +806,26 @@ if (!POSTGRES_URL) {
     }
   });
 }
+
+test(
+  "Postgres browser generation hash upsert preserves same-container state and clears on container replacement",
+  { skip: !POSTGRES_URL },
+  async () => {
+    await initPostgresStorage({ backend: "postgres", databaseUrl: POSTGRES_URL });
+    const store = createPostgresBrowserSurfaceLeaseStore();
+    const id = `surface_generation_${Date.now()}`;
+    try {
+      await store.upsertSurface(surface({ surface_id: id, container_id: "pg-container-1", browser_generation_hash: "a".repeat(64) }));
+      await store.upsertSurface(surface({ surface_id: id, container_id: "pg-container-1" }));
+      assert.equal((await store.getSurface(id)).browser_generation_hash, "a".repeat(64));
+      await store.upsertSurface(surface({ surface_id: id, container_id: "pg-container-2" }));
+      assert.equal((await store.getSurface(id)).browser_generation_hash, undefined);
+    } finally {
+      await postgresQuery("DELETE FROM browser_surfaces WHERE surface_id = $1", [id]);
+      await closePostgresStorage();
+    }
+  },
+);
 
 test("Postgres repair clears active surface pointers not backed by non-terminal leases", async () => {
   const queries = [];

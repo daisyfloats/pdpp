@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
   decideConnectorSummariesCacheRead,
+  connectorSummariesCacheWindow,
   connectorSummariesCacheKey,
 } from '../server/ref-control.ts';
 import { closeDb, initDb } from '../server/db.js';
@@ -50,6 +51,47 @@ test('staleUntil boundary is strict: stale only while staleUntil > now, equal fa
   // EXACTLY at staleUntil → no longer stale; no in-flight promise → compute.
   assert.equal(decideConnectorSummariesCacheRead(e, 2000), 'compute');
   assert.equal(decideConnectorSummariesCacheRead(e, 2001), 'compute');
+});
+
+test('dynamic allocator observations never use the ordinary stale window after expiry', () => {
+  const dynamicSummary = {
+    connection_health: {
+      ephemeral_browser_runtime: {
+        surface_mode: 'dynamic-managed',
+        allocator_observation: { expires_at: '1970-01-01T00:00:01.000Z' },
+      },
+    },
+  };
+  const e = entry({
+    value: [dynamicSummary],
+    freshUntil: 9_999,
+    staleUntil: 99_999,
+  });
+
+  assert.equal(
+    decideConnectorSummariesCacheRead(e, 1_000),
+    'compute',
+    'the allocator currentness deadline overrides the ordinary stale_until window'
+  );
+});
+
+test('the production cache window retains stale_until for ordinary summaries and removes it for dynamic allocator facts', () => {
+  const ordinary = connectorSummariesCacheWindow(1_000, []);
+  assert.ok(ordinary.freshUntil > 1_000);
+  assert.ok(ordinary.staleUntil > ordinary.freshUntil, 'ordinary summary uses its configured stale_until window');
+
+  const dynamic = connectorSummariesCacheWindow(1_000, [
+    {
+      connection_health: {
+        ephemeral_browser_runtime: {
+          surface_mode: 'dynamic-managed',
+          allocator_observation: { expires_at: '1970-01-01T00:00:01.500Z' },
+        },
+      },
+    },
+  ]);
+  assert.equal(dynamic.freshUntil, 1_500);
+  assert.equal(dynamic.staleUntil, 1_500, 'dynamic allocator availability never extends to stale_until');
 });
 
 // --------------------------------------------------------------------------
@@ -125,6 +167,31 @@ test('cache key encodes controller presence and run-inclusion depth distinctly',
     const shallow = connectorSummariesCacheKey(null, { includeRunSummaries: false });
     const singleton = connectorSummariesCacheKey(null, { includeRunSummaries: 'singleton-active' });
     assert.equal(new Set([deep, shallow, singleton]).size, 3, 'all three run-depths yield distinct keys');
+  } finally {
+    closeDb();
+  }
+});
+
+test('dynamic allocator cache keys are scoped by allocator identity, with legacy controllers isolated', () => {
+  try {
+    initDb(':memory:');
+    const allocatorA = { getBrowserSurfaceRuntimeAllocatorScopeId: () => 'neko-a' };
+    const allocatorAShared = { getBrowserSurfaceRuntimeAllocatorScopeId: () => 'neko-a' };
+    const allocatorB = { getBrowserSurfaceRuntimeAllocatorScopeId: () => 'neko-b' };
+    const legacyOne = {};
+    const legacyTwo = {};
+
+    assert.equal(
+      connectorSummariesCacheKey(allocatorA, {}),
+      connectorSummariesCacheKey(allocatorAShared, {}),
+      'the same declared allocator scope shares its single-flight'
+    );
+    assert.notEqual(connectorSummariesCacheKey(allocatorA, {}), connectorSummariesCacheKey(allocatorB, {}));
+    assert.notEqual(
+      connectorSummariesCacheKey(legacyOne, {}),
+      connectorSummariesCacheKey(legacyTwo, {}),
+      'undeclared scopes fail closed to controller-instance isolation'
+    );
   } finally {
     closeDb();
   }

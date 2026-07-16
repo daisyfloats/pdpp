@@ -49,8 +49,12 @@ distinct boundary from the connection-repair action surface owned by
   a *healthy* surface; it never keeps a poisoned renderer alive.
 - Reconstruct retained surfaces across ordinary reference restart without
   intentionally stopping their containers. A genuinely lost container process
-  (host reboot, image change forcing recreate) becomes one connection-scoped
-  `session_required` browser-session repair — honest, not a false-healthy claim.
+  (host reboot, image change forcing recreate) becomes non-green
+  continuity-indeterminate evidence, not an immediate owner repair. The
+  reference records it through the shared two-phase replacement receipt and its
+  exact closed cause set; only a typed verified provider invalidation proof may
+  create the existing repair action. Portable authenticated-session continuity
+  remains an explicit OPEN / UNSATISFIED handoff.
 
 ## Capabilities
 
@@ -74,3 +78,6 @@ distinct boundary from the connection-repair action surface owned by
 - `PDPP_NEKO_SURFACE_CAP` stays 3 — the explicit operating invariant (two retained
   ChatGPT surfaces + one fair transient slot). A fair-slot invariant is enforced
   fail-closed at config/boot so retained surfaces can never consume all capacity.
+- This revision does not modify the standalone remote-surface repository/package
+  or its public API; the RI joins replacement evidence through its own metadata and
+  projection adapter.

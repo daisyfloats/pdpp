@@ -20,6 +20,7 @@ interface BrowserSurfaceRow {
   account_key: string | null;
   active_lease_id: string | null;
   backend: BrowserSurface["backend"];
+  browser_generation_hash: string | null;
   cdp_url: string;
   connector_id: string;
   container_id: string | null;
@@ -68,6 +69,7 @@ export interface BrowserSurfaceLeaseStore {
   listNonTerminalLeases(): Promise<BrowserSurfaceLease[]>;
   listSurfaces(): Promise<BrowserSurfaceWithPersistenceMetadata[]>;
   repairStaleSurfaceActiveLeases(): Promise<void>;
+  updateBrowserGenerationHash(surfaceId: string, browserGenerationHash: string): Promise<void>;
   updateLeaseTerminal(
     leaseId: string,
     status: Extract<
@@ -84,6 +86,7 @@ export interface BrowserSurfaceLeaseStore {
 const TERMINAL_STATUS_SQL = TERMINAL_BROWSER_SURFACE_LEASE_STATUSES.map((status) => `'${status}'`).join(", ");
 
 export interface BrowserSurfacePersistenceMetadata {
+  readonly browser_generation_hash?: string;
   readonly container_name?: string;
   readonly profile_dir?: string;
   readonly profile_volume?: string;
@@ -92,7 +95,7 @@ export interface BrowserSurfacePersistenceMetadata {
   readonly surface_source?: string;
 }
 
-type BrowserSurfaceWithPersistenceMetadata = BrowserSurface & BrowserSurfacePersistenceMetadata;
+export type BrowserSurfaceWithPersistenceMetadata = BrowserSurface & BrowserSurfacePersistenceMetadata;
 
 function optionalString(value: string | null | undefined): string | undefined {
   return value || undefined;
@@ -106,7 +109,7 @@ function mapSurface(row: BrowserSurfaceRow | null | undefined): BrowserSurfaceWi
   if (!row) {
     return null;
   }
-  return {
+  const surface = {
     surface_id: row.surface_id,
     backend: row.backend,
     profile_key: row.profile_key,
@@ -116,17 +119,25 @@ function mapSurface(row: BrowserSurfaceRow | null | undefined): BrowserSurfaceWi
     health: row.health,
     created_at: row.created_at,
     last_used_at: row.last_used_at,
-    ...(row.account_key ? { account_key: row.account_key } : {}),
-    ...(row.surface_subject_id ? { surface_subject_id: row.surface_subject_id } : {}),
-    ...(row.active_lease_id ? { active_lease_id: row.active_lease_id } : {}),
-    ...(row.container_id ? { container_id: row.container_id } : {}),
-    ...(row.surface_mode ? { surface_mode: row.surface_mode } : {}),
-    ...(row.surface_source ? { surface_source: row.surface_source } : {}),
-    ...(row.container_name ? { container_name: row.container_name } : {}),
-    ...(row.profile_dir ? { profile_dir: row.profile_dir } : {}),
-    ...(row.profile_volume ? { profile_volume: row.profile_volume } : {}),
-    ...(row.stream_origin ? { stream_origin: row.stream_origin } : {}),
   };
+  assignOptionalSurfaceField(surface, "account_key", row.account_key);
+  assignOptionalSurfaceField(surface, "surface_subject_id", row.surface_subject_id);
+  assignOptionalSurfaceField(surface, "active_lease_id", row.active_lease_id);
+  assignOptionalSurfaceField(surface, "container_id", row.container_id);
+  assignOptionalSurfaceField(surface, "browser_generation_hash", row.browser_generation_hash);
+  assignOptionalSurfaceField(surface, "surface_mode", row.surface_mode);
+  assignOptionalSurfaceField(surface, "surface_source", row.surface_source);
+  assignOptionalSurfaceField(surface, "container_name", row.container_name);
+  assignOptionalSurfaceField(surface, "profile_dir", row.profile_dir);
+  assignOptionalSurfaceField(surface, "profile_volume", row.profile_volume);
+  assignOptionalSurfaceField(surface, "stream_origin", row.stream_origin);
+  return surface;
+}
+
+function assignOptionalSurfaceField<T extends object>(target: T, key: string, value: string | null | undefined): void {
+  if (value) {
+    (target as Record<string, unknown>)[key] = value;
+  }
 }
 
 function mapRequiredSurface(row: BrowserSurfaceRow): BrowserSurfaceWithPersistenceMetadata {
@@ -187,6 +198,7 @@ function sqliteSurfaceParams(surface: BrowserSurfaceWithPersistenceMetadata): Bi
     optionalString(metadata.container_name) ?? null,
     optionalString(metadata.profile_dir) ?? null,
     optionalString(metadata.profile_volume) ?? null,
+    metadata.browser_generation_hash ?? null,
     surface.active_lease_id ?? null,
     surface.created_at,
     surface.last_used_at,
@@ -231,9 +243,9 @@ class SqliteBrowserSurfaceLeaseStore implements BrowserSurfaceLeaseStore {
       `INSERT INTO browser_surfaces(
         surface_id, backend, profile_key, connector_id, surface_subject_id, account_key, surface_mode, surface_source,
         cdp_url, stream_base_url, stream_origin, health, container_id, container_name,
-        profile_dir, profile_volume, active_lease_id, created_at, last_used_at
+        profile_dir, profile_volume, browser_generation_hash, active_lease_id, created_at, last_used_at
       )
-      VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(surface_id) DO UPDATE SET
         backend = excluded.backend,
         profile_key = excluded.profile_key,
@@ -250,12 +262,25 @@ class SqliteBrowserSurfaceLeaseStore implements BrowserSurfaceLeaseStore {
         container_name = excluded.container_name,
         profile_dir = excluded.profile_dir,
         profile_volume = excluded.profile_volume,
+        browser_generation_hash = CASE
+          WHEN excluded.container_id IS browser_surfaces.container_id
+            THEN COALESCE(excluded.browser_generation_hash, browser_surfaces.browser_generation_hash)
+          ELSE excluded.browser_generation_hash
+        END,
         active_lease_id = excluded.active_lease_id,
         created_at = excluded.created_at,
         last_used_at = excluded.last_used_at`,
       sqliteSurfaceParams(surface)
     );
     return Promise.resolve(surface);
+  }
+
+  updateBrowserGenerationHash(surfaceId: string, browserGenerationHash: string): Promise<void> {
+    execDynamicSqlAcknowledged("UPDATE browser_surfaces SET browser_generation_hash = ? WHERE surface_id = ?", [
+      browserGenerationHash,
+      surfaceId,
+    ]);
+    return Promise.resolve();
   }
 
   upsertLease(lease: BrowserSurfaceLease): Promise<BrowserSurfaceLease> {
@@ -415,9 +440,9 @@ class PostgresBrowserSurfaceLeaseStore implements BrowserSurfaceLeaseStore {
       `INSERT INTO browser_surfaces(
         surface_id, backend, profile_key, connector_id, surface_subject_id, account_key, surface_mode, surface_source,
         cdp_url, stream_base_url, stream_origin, health, container_id, container_name,
-        profile_dir, profile_volume, active_lease_id, created_at, last_used_at
+        profile_dir, profile_volume, browser_generation_hash, active_lease_id, created_at, last_used_at
       )
-      VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+      VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
       ON CONFLICT(surface_id) DO UPDATE SET
         backend = EXCLUDED.backend,
         profile_key = EXCLUDED.profile_key,
@@ -434,12 +459,24 @@ class PostgresBrowserSurfaceLeaseStore implements BrowserSurfaceLeaseStore {
         container_name = EXCLUDED.container_name,
         profile_dir = EXCLUDED.profile_dir,
         profile_volume = EXCLUDED.profile_volume,
+        browser_generation_hash = CASE
+          WHEN EXCLUDED.container_id IS NOT DISTINCT FROM browser_surfaces.container_id
+            THEN COALESCE(EXCLUDED.browser_generation_hash, browser_surfaces.browser_generation_hash)
+          ELSE EXCLUDED.browser_generation_hash
+        END,
         active_lease_id = EXCLUDED.active_lease_id,
         created_at = EXCLUDED.created_at,
         last_used_at = EXCLUDED.last_used_at`,
       sqliteSurfaceParams(surface)
     );
     return surface;
+  }
+
+  async updateBrowserGenerationHash(surfaceId: string, browserGenerationHash: string): Promise<void> {
+    await this.#query("UPDATE browser_surfaces SET browser_generation_hash = $1 WHERE surface_id = $2", [
+      browserGenerationHash,
+      surfaceId,
+    ]);
   }
 
   async upsertLease(lease: BrowserSurfaceLease): Promise<BrowserSurfaceLease> {

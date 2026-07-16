@@ -48,6 +48,7 @@
  * Connectors that don't need a managed surface skip this entirely.
  */
 
+import { createHash } from "node:crypto";
 import type { BrowserSurface } from "@opendatalabs/remote-surface/leases";
 
 export const BROWSER_SURFACE_READINESS_PROBE_CODES = [
@@ -61,6 +62,7 @@ export const BROWSER_SURFACE_READINESS_PROBE_CODES = [
 export type BrowserSurfaceReadinessProbeCode = (typeof BROWSER_SURFACE_READINESS_PROBE_CODES)[number];
 
 export interface BrowserSurfaceReadinessProbeSuccess {
+  readonly browserGenerationHash?: string;
   readonly browserVersion?: string;
   readonly ok: true;
   readonly pageTargetCount: number;
@@ -137,6 +139,8 @@ export interface CreateDefaultBrowserSurfaceReadinessProbeOptions {
 }
 
 export interface MidWaitSurfaceLossDetectorOptions {
+  /** Generic observation hook; it runs after a successful probe and before the next poll is scheduled. */
+  readonly onProbeResult?: (result: BrowserSurfaceReadinessProbeResult) => Promise<void> | void;
   readonly pollIntervalMs?: number;
 }
 
@@ -180,11 +184,12 @@ export function createMidWaitSurfaceLossDetector(
     resolveFailure(failure);
   }
 
-  function handlePollResult(result: BrowserSurfaceReadinessProbeResult): void {
+  async function handlePollResult(result: BrowserSurfaceReadinessProbeResult): Promise<void> {
     if (cancelled) {
       return;
     }
     if (result.ok) {
+      await options.onProbeResult?.(result);
       scheduleNextPoll();
     } else {
       resolveSurfaceLoss(result);
@@ -325,12 +330,23 @@ export async function probeBrowserSurfaceReadinessOverHttp(
   }
 
   const browserVersion = typeof versionPayload.Browser === "string" ? versionPayload.Browser : undefined;
+  const browserGenerationHash = deriveBrowserGenerationHash(
+    browserVersion,
+    versionPayload.webSocketDebuggerUrl as string
+  );
 
   return {
+    browserGenerationHash,
     ok: true,
     pageTargetCount: targetListProjection.pageTargetCount,
     ...(browserVersion ? { browserVersion } : {}),
   };
+}
+
+function deriveBrowserGenerationHash(browserVersion: string | undefined, webSocketDebuggerUrl: string): string {
+  return createHash("sha256")
+    .update(`browser-cdp-generation\0${browserVersion ?? ""}\0${webSocketDebuggerUrl}`, "utf8")
+    .digest("hex");
 }
 
 function validateSurfaceShape(surface: BrowserSurface): BrowserSurfaceReadinessProbeFailure | null {

@@ -20,6 +20,7 @@ import {
 } from "@opendatalabs/remote-surface/leases";
 import { createTraceContext, emitSpineEvent, type SpineTraceContext } from "../../lib/spine.ts";
 import type { BrowserSurfaceLeaseStore } from "../../server/stores/browser-surface-lease-store.ts";
+import type { BrowserSurfaceReplacementReceiptStore } from "../../server/stores/browser-surface-replacement-ledger-store.ts";
 import { browserSurfaceLeaseEnv } from "../browser-surface-leases.ts";
 import {
   type BrowserSurfaceReadinessProbe,
@@ -28,6 +29,7 @@ import {
 } from "../browser-surface-readiness.ts";
 import type { ConnectorManifest, RunNowOptions, RunNowResult } from "../run-contracts.ts";
 import { readBrowserSurfaceProfileKey } from "./profile-key.ts";
+import { createReplacementLifecycleHooks } from "./replacement-lifecycle-hooks.ts";
 import { connectorRetainsSurfaceProcess } from "./retained-surface-connectors.ts";
 
 // ─── Internal types ──────────────────────────────────────────────────────────
@@ -120,6 +122,7 @@ export interface BrowserSurfaceManagerDeps {
   readonly browserSurfaceReclaimRetryAttempts?: number;
   /** Delay between reclaim retry attempts. Defaults to 250ms. Tests inject 0. */
   readonly browserSurfaceReclaimRetryDelayMs?: number;
+  readonly browserSurfaceReplacementReceiptStore: BrowserSurfaceReplacementReceiptStore | null;
   readonly listPersistedActiveRuns: () => Promise<ReadonlyArray<{ run_id: string }>>;
   readonly log: ControllerLogger;
   readonly pendingBrowserSurfaceLaunches: Map<string, RunNowOptions>;
@@ -215,6 +218,7 @@ export function createBrowserSurfaceManager(deps: BrowserSurfaceManagerDeps): Br
     browserSurfaceAllocator,
     browserSurfaceLeaseManager,
     browserSurfaceLeaseStore,
+    browserSurfaceReplacementReceiptStore,
     browserSurfaceMidWaitPollIntervalMs,
     browserSurfaceReadinessProbe,
     browserSurfaceReadinessTimeoutMs,
@@ -227,6 +231,13 @@ export function createBrowserSurfaceManager(deps: BrowserSurfaceManagerDeps): Br
     scheduleRun,
     startupControllerRunReconciliation,
   } = deps;
+  const replacementHooks = createReplacementLifecycleHooks({
+    allocator: browserSurfaceAllocator,
+    leaseStore: browserSurfaceLeaseStore,
+    receiptStore: browserSurfaceReplacementReceiptStore,
+    log,
+  });
+  const { allocator: replacementAwareAllocator } = replacementHooks;
   let browserSurfaceSweepInFlight = false;
 
   function buildRunSource(connectorId: string): { kind: "connector"; id: string } {
@@ -247,7 +258,7 @@ export function createBrowserSurfaceManager(deps: BrowserSurfaceManagerDeps): Br
 
   function findSurfaceForLease(lease: BrowserSurfaceLease): BrowserSurface | undefined {
     if (!(browserSurfaceLeaseManager && lease.surface_id)) {
-      return undefined;
+      return;
     }
     return browserSurfaceLeaseManager.getSurface(lease.surface_id);
   }
@@ -490,11 +501,11 @@ export function createBrowserSurfaceManager(deps: BrowserSurfaceManagerDeps): Br
   // ─── Allocator operations ─────────────────────────────────────────────────
 
   async function stopAllocatorSurfaceAfterProbeFailure(surfaceId: string, probeCode: string): Promise<void> {
-    if (!browserSurfaceAllocator) {
+    if (!replacementAwareAllocator) {
       return;
     }
     try {
-      await browserSurfaceAllocator.stopSurface({
+      await replacementAwareAllocator.stopSurface({
         surfaceId,
         reason: "surface_failed",
       });
@@ -552,7 +563,7 @@ export function createBrowserSurfaceManager(deps: BrowserSurfaceManagerDeps): Br
     readonly traceContext: SpineTraceContext;
   }): Promise<void> {
     const { connectorId, lease, probeCode, probeDetail, runId, traceContext } = input;
-    if (!(lease && lease.surface_id && shouldRetryReadinessFailure())) {
+    if (!(lease?.surface_id && shouldRetryReadinessFailure())) {
       return;
     }
     await invalidateBrowserSurfaceAfterProbeFailure(lease, probeCode);
@@ -606,6 +617,7 @@ export function createBrowserSurfaceManager(deps: BrowserSurfaceManagerDeps): Br
     }
     const result = await performBrowserSurfaceReadinessProbe(lease, surface);
     if (result.ok) {
+      await replacementHooks.recordBrowserGeneration(lease, surface, connectorId, runId, result);
       await emitBrowserSurfaceReadyEvent(lease, connectorId, runId, traceContext, result);
       return result;
     }
@@ -637,7 +649,7 @@ export function createBrowserSurfaceManager(deps: BrowserSurfaceManagerDeps): Br
     }
 
     let current = lease;
-    const allocator = browserSurfaceAllocator ?? UNCONFIGURED_BROWSER_SURFACE_ALLOCATOR;
+    const allocator = replacementAwareAllocator ?? UNCONFIGURED_BROWSER_SURFACE_ALLOCATOR;
     while (current.status === "starting_surface") {
       const readyResult = await ensureStartingBrowserSurfaceReady(browserSurfaceLeaseManager, current, allocator);
       current = readyResult.lease;
@@ -690,7 +702,7 @@ export function createBrowserSurfaceManager(deps: BrowserSurfaceManagerDeps): Br
   /** One allocator stopSurface attempt. Returns the caught error message, or undefined on success. */
   async function attemptStopSurface(surface: BrowserSurface): Promise<string | undefined> {
     try {
-      await browserSurfaceAllocator?.stopSurface({
+      await replacementAwareAllocator?.stopSurface({
         surfaceId: surface.surface_id,
         reason: "capacity_pressure",
       });
@@ -718,7 +730,7 @@ export function createBrowserSurfaceManager(deps: BrowserSurfaceManagerDeps): Br
   }
 
   async function stopSurfaceWithRetry(surface: BrowserSurface, lease: BrowserSurfaceLease): Promise<{ ok: boolean }> {
-    if (!browserSurfaceAllocator) {
+    if (!replacementAwareAllocator) {
       return { ok: false };
     }
     const attempts = Math.max(1, browserSurfaceReclaimRetryAttempts);
@@ -761,7 +773,7 @@ export function createBrowserSurfaceManager(deps: BrowserSurfaceManagerDeps): Br
   async function reclaimCapacityAndPromoteLease(
     lease: BrowserSurfaceLease
   ): Promise<{ lease: BrowserSurfaceLease; surface?: BrowserSurface; reclaimed: boolean }> {
-    if (!(browserSurfaceLeaseManager && browserSurfaceAllocator)) {
+    if (!(browserSurfaceLeaseManager && replacementAwareAllocator)) {
       return { lease, reclaimed: false };
     }
     const reclaimable = browserSurfaceLeaseManager.planCapacityPressureReclaim(lease.lease_id);
@@ -889,6 +901,7 @@ export function createBrowserSurfaceManager(deps: BrowserSurfaceManagerDeps): Br
     }
     await browserSurfaceLeaseStore.withLeaseTransaction(async (store) => {
       for (const surface of allocatorReconcile.evicted) {
+        await replacementHooks.recordExternalSurfaceLoss(surface);
         await store.upsertSurface({ ...surface, health: "unhealthy" });
       }
       for (const surface of allocatorReconcile.downgraded) {
@@ -903,11 +916,12 @@ export function createBrowserSurfaceManager(deps: BrowserSurfaceManagerDeps): Br
     // boot whose container has been removed must not survive into the new
     // boot's in-memory state, or the next acquire will lease a dead surface
     // and burn an owner OTP cycle.
-    if (!(browserSurfaceLeaseManager && browserSurfaceAllocator)) {
+    if (!(browserSurfaceLeaseManager && replacementAwareAllocator)) {
       return;
     }
     try {
-      const allocatorReconcile = await browserSurfaceLeaseManager.reconcileSurfacesWithAllocator(browserSurfaceAllocator);
+      const allocatorReconcile =
+        await browserSurfaceLeaseManager.reconcileSurfacesWithAllocator(replacementAwareAllocator);
       await persistAllocatorSurfaceReconciliation(allocatorReconcile);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -1184,7 +1198,7 @@ export function createBrowserSurfaceManager(deps: BrowserSurfaceManagerDeps): Br
   }
 
   function shouldRetryReadinessFailure(): boolean {
-    return Boolean(browserSurfaceAllocator && browserSurfaceLeaseManager?.config.surfaceMode === "dynamic");
+    return Boolean(replacementAwareAllocator && browserSurfaceLeaseManager?.config.surfaceMode === "dynamic");
   }
 
   function requireBrowserSurfaceLeaseManager(): BrowserSurfaceLeaseManager {
@@ -1289,10 +1303,10 @@ export function createBrowserSurfaceManager(deps: BrowserSurfaceManagerDeps): Br
   }
 
   async function cleanupIdleBrowserSurfaces(): Promise<BrowserSurfaceProjection[]> {
-    if (!(browserSurfaceLeaseManager && browserSurfaceAllocator)) {
+    if (!(browserSurfaceLeaseManager && replacementAwareAllocator)) {
       return [];
     }
-    const cleanupResult = await browserSurfaceLeaseManager.cleanupIdleSurfaces(browserSurfaceAllocator);
+    const cleanupResult = await browserSurfaceLeaseManager.cleanupIdleSurfaces(replacementAwareAllocator);
     if (browserSurfaceLeaseStore && cleanupResult.stopped.length > 0) {
       await browserSurfaceLeaseStore.withLeaseTransaction(async (store) => {
         for (const surface of cleanupResult.stopped) {
@@ -1440,27 +1454,38 @@ export function createBrowserSurfaceManager(deps: BrowserSurfaceManagerDeps): Br
   function findLeasedSurfaceForInteraction(
     leaseManager: BrowserSurfaceLeaseManager,
     runId: string
-  ): BrowserSurface | null {
+  ): { readonly lease: BrowserSurfaceLease; readonly surface: BrowserSurface } | null {
     const lease = leaseManager
       .listLeases()
       .find((candidate: BrowserSurfaceLease) => candidate.run_id === runId && candidate.status === "leased");
     if (!lease?.surface_id) {
       return null;
     }
-    return leaseManager.getSurface(lease.surface_id) ?? null;
+    const surface = leaseManager.getSurface(lease.surface_id);
+    return surface ? { lease, surface } : null;
   }
 
-  function midWaitSurfaceLossDetectorOptions(): { readonly pollIntervalMs?: number } {
+  function midWaitSurfaceLossDetectorOptions(
+    lease: BrowserSurfaceLease,
+    surface: BrowserSurface,
+    connectorId: string,
+    runId: string
+  ): {
+    readonly onProbeResult: (result: BrowserSurfaceReadinessProbeResult) => Promise<void>;
+    readonly pollIntervalMs?: number;
+  } {
     if (browserSurfaceMidWaitPollIntervalMs === undefined) {
-      return {};
+      return {
+        onProbeResult: (result) => replacementHooks.recordBrowserGeneration(lease, surface, connectorId, runId, result),
+      };
     }
-    return { pollIntervalMs: browserSurfaceMidWaitPollIntervalMs };
+    return {
+      onProbeResult: (result) => replacementHooks.recordBrowserGeneration(lease, surface, connectorId, runId, result),
+      pollIntervalMs: browserSurfaceMidWaitPollIntervalMs,
+    };
   }
 
-  function cancelPendingSurfaceInteraction(
-    runId: string,
-    interaction: RuntimeInteraction
-  ): InteractionResponse {
+  function cancelPendingSurfaceInteraction(runId: string, interaction: RuntimeInteraction): InteractionResponse {
     const currentEntry = activeRunInteractions.get(runId);
     const cancelledResponse: InteractionResponse = {
       type: "INTERACTION_RESPONSE",
@@ -1504,6 +1529,7 @@ export function createBrowserSurfaceManager(deps: BrowserSurfaceManagerDeps): Br
   }
 
   function monitorBrowserSurfaceInteraction(
+    lease: BrowserSurfaceLease,
     surface: BrowserSurface,
     probe: BrowserSurfaceReadinessProbe,
     runId: string,
@@ -1513,7 +1539,11 @@ export function createBrowserSurfaceManager(deps: BrowserSurfaceManagerDeps): Br
     handler: (interaction: unknown) => Promise<unknown>,
     rawInteraction: unknown
   ): Promise<unknown> {
-    const detector = createMidWaitSurfaceLossDetector(surface, probe, midWaitSurfaceLossDetectorOptions());
+    const detector = createMidWaitSurfaceLossDetector(
+      surface,
+      probe,
+      midWaitSurfaceLossDetectorOptions(lease, surface, connectorId, runId)
+    );
     const responsePromise = Promise.resolve(handler(rawInteraction)).finally(() => {
       detector.cancel();
     });
@@ -1544,12 +1574,13 @@ export function createBrowserSurfaceManager(deps: BrowserSurfaceManagerDeps): Br
         return handler(rawInteraction);
       }
 
-      const surface = findLeasedSurfaceForInteraction(leaseManager, runId);
-      if (!surface) {
+      const leasedSurface = findLeasedSurfaceForInteraction(leaseManager, runId);
+      if (!leasedSurface) {
         return handler(rawInteraction);
       }
       return monitorBrowserSurfaceInteraction(
-        surface,
+        leasedSurface.lease,
+        leasedSurface.surface,
         readinessProbe,
         runId,
         connectorId,

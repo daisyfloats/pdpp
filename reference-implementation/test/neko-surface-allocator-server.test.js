@@ -1161,6 +1161,22 @@ test("ensureSurface replaces a RUNNING container that Docker marks unhealthy (we
   assert.equal(surface.health, "ready");
 });
 
+test("getSurfaceStatus advertises the exact RI pre-claim replacement intent", async () => {
+  const docker = new FakeDocker();
+  const service = new NekoSurfaceAllocatorService({ ...BASE_OPTIONS, docker, fetchImpl: readyFetch() });
+  await service.ensureSurface({ surfaceId: "surface_1", connectorId: "chatgpt", profileKey: "profile_1" });
+  const container = docker.containers.get("container_1");
+
+  container.health = "unhealthy";
+  const unhealthy = await service.getSurfaceStatus("surface_1");
+  assert.equal(unhealthy.allocator_metadata.ensure_disposition, "replace");
+
+  container.health = undefined;
+  container.running = false;
+  const stopped = await service.getSurfaceStatus("surface_1");
+  assert.equal(stopped.allocator_metadata.ensure_disposition, "replace");
+});
+
 test("ensureSurface does NOT replace a running container that is cold-starting (no boot loop)", async () => {
   // Boot-loop safety: a freshly launched surface legitimately reports
   // cdp_unready ("starting") while Chromium boots, and Docker reports

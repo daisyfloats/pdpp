@@ -480,10 +480,12 @@ test('acceptance 7.1: expired prompt does not heal unresolved session-readiness 
     schedule: { enabled: true },
   });
 
-  assertHeadline(snap, 'blocked');
+  assertHeadline(snap, 'degraded');
   assert.equal(snap.reason_code, 'session_required');
   assert.equal(snap.axes.attention, 'none');
-  assert.equal(snap.conditions?.find((c) => c.type === 'CredentialsValid')?.remediation?.surface?.kind, 'browser_session');
+  assert.equal(snap.conditions?.find((c) => c.type === 'CredentialsValid')?.status, 'unknown');
+  assert.equal(snap.conditions?.find((c) => c.type === 'CredentialsValid')?.remediation, null);
+  assert.equal(snap.next_action, null);
 });
 
 test('acceptance 7.1: cooling_off when scheduler backoff is delaying a retry below the give-up threshold', () => {
@@ -1145,7 +1147,7 @@ test('§10-C: a failed run whose known_gap is an auth 401 (flattened to a generi
   assert.equal(credentialCondition.remediation?.action, 'refresh_credentials');
 });
 
-test('§10-C: a flattened ChatGPT session-required gap preserves browser-session repair', () => {
+test('§10-C: a flattened ChatGPT session-required gap does not authorize browser repair', () => {
   const run = chatGptSessionRequiredRun();
   const snap = projectConnectorSummaryConnectionHealth({
     freshness: FRESH,
@@ -1155,12 +1157,61 @@ test('§10-C: a flattened ChatGPT session-required gap preserves browser-session
     schedule: { enabled: true },
   });
 
-  const credentialCondition = snap.conditions?.find((c) => c.type === 'CredentialsValid' && c.status === 'false');
-  assert.ok(credentialCondition, 'session-required gap should produce a reconnect condition');
-  assert.equal(credentialCondition.reason, 'session_required');
-  assert.equal(credentialCondition.remediation?.action, 'refresh_credentials');
-  assert.equal(credentialCondition.remediation?.surface?.kind, 'browser_session');
-  assert.equal(credentialCondition.remediation?.target, 'browser_session');
+  const credentialCondition = snap.conditions?.find((c) => c.type === 'CredentialsValid');
+  assert.equal(credentialCondition?.status, 'unknown');
+  assert.equal(credentialCondition?.remediation, null);
+  assert.equal(snap.next_action, null);
+});
+
+test('§10-C: ref-control admits browser repair only from exact typed provider proof', () => {
+  const proof = {
+    kind: 'provider_invalidation_proof',
+    provider: 'chatgpt',
+    connection_id: 'connection_chatgpt',
+    evidence_id: 'provider-event-1',
+    observed_at: NOW,
+    verified: true,
+  };
+  const base = {
+    freshness: FRESH,
+    lastRun: chatGptSessionRequiredRun(),
+    lastSuccessfulRun: null,
+    remoteSurface: readyBrowserSurface(),
+    schedule: { enabled: true },
+  };
+  const authorized = projectConnectorSummaryConnectionHealth({
+    ...base,
+    browserSurfaceRepair: {
+      connectionId: proof.connection_id,
+      evidence: proof,
+      provider: proof.provider,
+    },
+  });
+  assert.equal(
+    authorized.conditions?.find((c) => c.type === 'CredentialsValid')?.remediation?.surface?.kind,
+    'browser_session'
+  );
+
+  const deduped = projectConnectorSummaryConnectionHealth({
+    ...base,
+    browserSurfaceRepair: {
+      connectionId: proof.connection_id,
+      evidence: proof,
+      provider: proof.provider,
+      repairedProofKeys: [`${proof.connection_id}\n${proof.provider}\n${proof.evidence_id}`],
+    },
+  });
+  assert.equal(deduped.conditions?.find((c) => c.type === 'CredentialsValid')?.remediation, null);
+
+  const wrongProvider = projectConnectorSummaryConnectionHealth({
+    ...base,
+    browserSurfaceRepair: {
+      connectionId: proof.connection_id,
+      evidence: proof,
+      provider: 'other-provider',
+    },
+  });
+  assert.equal(wrongProvider.conditions?.find((c) => c.type === 'CredentialsValid')?.remediation, null);
 });
 
 test('§10-C control: a non-auth generic failure does NOT manufacture a credential prompt', () => {

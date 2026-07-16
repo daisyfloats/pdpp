@@ -26,7 +26,19 @@
 ## 5. Restart / reconcile posture
 
 - [x] `reconcileSurfacesWithAllocator` and `reconcileAfterRestart` do not stop a healthy retained container for being idle (they already never stop healthy containers; retained surfaces rehydrate re-marked).
-- [ ] A genuinely lost retained container process flows to the connection as one browser-session `session_required` repair (owned jointly with `complete-connection-repair-action-surfaces`; see that change's tasks).
+- [ ] A genuinely lost retained container process records non-secret two-phase
+  replacement evidence and projects continuity-indeterminate, not an immediate
+  owner repair. Use exactly `capacity_pressure`, `idle_ttl`, `operator_requested`,
+  `restart_reconcile`, `readiness_invalidated`,
+  `allocator_internal_ensure_surface`, `same_container_browser_generation_change`,
+  or `external_or_host_loss`; losslessly map the public `operator`, `reconcile`,
+  and `surface_failed` stop reasons to their named ledger causes and update Luna's
+  provisional fixture. Select current evidence by current process generation;
+  redact generation identity; and preserve SQLite/Postgres parity and
+  two-connection isolation. Only a typed, verified, connection-bound
+  `ProviderInvalidationProof` may create at most one existing repair action.
+  Portable authenticated-session continuity remains owned by the OPEN / UNSATISFIED handoff in
+  `separate-ephemeral-browser-runtime-health`.
 
 ## 6. Capacity — fair-slot invariant enforced fail-closed
 
@@ -64,4 +76,10 @@
 - [ ] Deploy from clean `main`; declare a live-stack window.
 - [ ] Verify both ChatGPT surfaces persist across at least two hourly ticks with no new container `Created` and no `session_required` between successful runs.
 - [ ] Verify Chase/USAA/Amazon/Reddit hourly runs still acquire surfaces; record whether cap=3 produces routine `lease_wait_timeout` (informs the capacity residual).
-- [ ] Force a container-process loss (restart that recreates the retained container) and verify exactly one connection-scoped browser-session repair appears, no retry burst, and that owner repair + one bounded confirmation resumes the prior schedule on the same `connection_id`.
+- [ ] Force a process/container replacement independently for two isolated
+  connections and verify they become continuity-indeterminate and non-green with
+  no false owner action or retry burst. The separately authorized
+  `packages/polyfill-connectors` provider adapter,
+  `reference-implementation/runtime` continuity orchestrator, and encrypted
+  connection-scoped session store remain OPEN / UNSATISFIED until the exact-provider
+  probe gate passes.

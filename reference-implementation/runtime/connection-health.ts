@@ -43,6 +43,8 @@
  * responsible for collecting durable evidence and passing it in.
  */
 
+import type { EphemeralBrowserRuntimeProjection } from "./browser-surface/ephemeral-health-projection.ts";
+import { type BrowserSurfaceRepairEvidence, decideBrowserSurfaceRepair } from "./browser-surface/repair-decision.ts";
 import { BLOCKED_PROMOTION_THRESHOLD } from "./connection-health-policy.ts";
 import { type PendingPressureGap, SOURCE_PRESSURE_GAP_REASONS } from "./scheduler-source-pressure-cooldown.ts";
 
@@ -61,6 +63,7 @@ export type ConnectionConditionType =
   | "AttentionClear"
   | "BacklogClear"
   | "CollectionSucceeded"
+  | "CredentialContinuity"
   | "CredentialsValid"
   | "Fresh"
   | "LocalExporterAvailable"
@@ -96,6 +99,7 @@ export const CONNECTION_CONDITION_REASONS = Object.freeze({
   COLLECTION_NOT_OBSERVED: "collection_not_observed",
   COLLECTION_SUCCEEDED: "collection_succeeded",
   COLLECTION_SUCCEEDED_LOCAL_DEVICE: "collection_succeeded_local_device",
+  CREDENTIAL_CONTINUITY_UNPROVEN: "credential_continuity_unproven",
   COVERAGE_UNKNOWN: "coverage_unknown",
   CREDENTIAL_REJECTED: "credential_rejected",
   CREDENTIAL_REQUIRED: "credential_required",
@@ -787,6 +791,11 @@ export interface ConnectionHealthSnapshot {
   readonly detail_gap_backlog: DetailGapBacklog | null;
   readonly dominant_condition_id: string | null;
   /**
+   * Non-secret current browser-runtime facts. This is owner diagnostic data;
+   * the projection itself owns only the runtime axis, not the headline.
+   */
+  readonly ephemeral_browser_runtime: EphemeralBrowserRuntimeProjection | null;
+  /**
    * Connection-level forward disposition: a single owner-facing answer to
    * "what is the next run expected to do?" derived from the coverage,
    * gap-retryability, open-attention, freshness, and refresh-policy evidence
@@ -1058,6 +1067,7 @@ export interface ComputeConnectionHealthInput {
   readonly activity: ConnectionActivityEvidence | null;
   readonly attention: ConnectionAttentionEvidence | null;
   readonly backoff: ConnectionBackoffEvidence | null;
+  readonly browserSurfaceRepair?: BrowserSurfaceRepairContext | null;
   /**
    * Adaptive collection rate controller snapshot. Passed through verbatim from
    * the caller (the reference derives it from run-trace progress events). Pure
@@ -1082,6 +1092,7 @@ export interface ComputeConnectionHealthInput {
    * headline state or any axis. `null`/absent yields a `null` rollup.
    */
   readonly detailGapBacklog?: ConnectionDetailGapBacklogEvidence | null;
+  readonly ephemeralBrowserRuntime?: EphemeralBrowserRuntimeProjection | null | undefined;
   readonly freshness: ConnectionFreshnessEvidence | null;
   readonly localDeviceCollection?: ConnectionLocalDeviceCollectionEvidence | null;
   readonly observedAt?: string | null;
@@ -1091,6 +1102,13 @@ export interface ComputeConnectionHealthInput {
   readonly remoteSurface?: ConnectionRemoteSurfaceEvidence | null;
   readonly run: ConnectionRunEvidence | null;
   readonly schedule: ConnectionScheduleEvidence | null;
+}
+
+export interface BrowserSurfaceRepairContext {
+  readonly connectionId: string;
+  readonly evidence: BrowserSurfaceRepairEvidence;
+  readonly provider: string;
+  readonly repairedProofKeys?: ReadonlySet<string> | readonly string[];
 }
 
 // ─── Projection ───────────────────────────────────────────────────────────
@@ -1124,6 +1142,7 @@ const HEALTH_CLASSIFICATION_STEPS: readonly ClassificationStep[] = [
   classifyCoolingOff,
   classifyDegradedEvidence,
   classifyCurrentEvidenceWithoutVerdict,
+  classifyCurrentManagedRuntimeUnknown,
   classifyCurrentManagedRemoteSurfaceUnknown,
   classifyManualStaleAdvisory,
   classifyAssistedStaleAdvisory,
@@ -1139,6 +1158,7 @@ export function computeConnectionHealth(input: ComputeConnectionHealthInput): Co
   const forwardDisposition = deriveConnectionForwardDisposition(input, conditionSet);
   const collectionRate = input.collectionRate ?? null;
   const detailGapBacklog = deriveSourcePressureBacklog(input.detailGapBacklog ?? null);
+  const ephemeralBrowserRuntime = input.ephemeralBrowserRuntime;
   const remoteSurface = projectRemoteSurfaceDetail(input.remoteSurface ?? null);
   const lastSuccessAt = input.run?.lastSuccessAt ?? null;
   const nextAttemptAt = conditionExpired(input.backoff?.nextRunAt ?? null, input.observedAt ?? null)
@@ -1163,6 +1183,7 @@ export function computeConnectionHealth(input: ComputeConnectionHealthInput): Co
       collectionRate,
       conditions,
       detailGapBacklog,
+      ephemeralBrowserRuntime,
       dominantConditionId,
       forwardDisposition,
       supportingConditionIds: pickSupportingConditionIds(conditions, dominantConditionId),
@@ -1348,6 +1369,31 @@ function classifyCurrentManagedRemoteSurfaceUnknown(ctx: ClassificationContext):
     remoteSurface: ctx.remoteSurface,
     unknownReasons: ["remote_surface"],
   };
+}
+
+function classifyCurrentManagedRuntimeUnknown(ctx: ClassificationContext): ReturnType<ClassificationStep> {
+  if (!managedRuntimeIsUnknown(ctx)) {
+    return null;
+  }
+  return {
+    state: "unknown",
+    reasonCode: null,
+    lastSuccessAt: ctx.lastSuccessAt,
+    nextAttemptAt: ctx.nextAttemptAt,
+    axes: ctx.axes,
+    badges: ctx.badges,
+    remoteSurface: ctx.remoteSurface,
+    unknownReasons: ["runtime"],
+  };
+}
+
+function managedRuntimeIsUnknown(ctx: ClassificationContext): boolean {
+  const runtime = ctx.input.ephemeralBrowserRuntime;
+  return (
+    runtime?.surface_mode !== undefined &&
+    runtime.surface_mode !== "none" &&
+    ctx.conditionSet.get("RuntimeAvailable")?.status === "unknown"
+  );
 }
 
 /**
@@ -1572,6 +1618,7 @@ function projectConditions(
     attentionClearCondition(input),
     collectionSucceededCondition(input),
     credentialsValidCondition(input),
+    credentialContinuityCondition(input),
     runtimeAvailableCondition(input),
     remoteSurfaceAvailableCondition(input),
     localExporterAvailableCondition(axes, stalledCause),
@@ -1886,6 +1933,17 @@ function browserSessionRequiredCondition(reason: string | null): ConnectionHealt
   });
 }
 
+function credentialsNotProvenCondition(): ConnectionHealthCondition {
+  return condition({
+    type: "CredentialsValid",
+    status: "unknown",
+    severity: "info",
+    reason: CONDITION_REASON.CREDENTIALS_NOT_PROBED,
+    message: "Credential validity has not been proven by current evidence.",
+    origin: "readiness",
+  });
+}
+
 function credentialsValidCondition(input: ComputeConnectionHealthInput): ConnectionHealthCondition {
   const reason = firstReasonCode(input);
   const credential = input.credential ?? null;
@@ -1893,19 +1951,19 @@ function credentialsValidCondition(input: ComputeConnectionHealthInput): Connect
   const credentialRejectedDurably = credential?.capable === true && credential.rejected === true;
   // A credential-shaped run reason is present: classify honestly by durable
   // credential-presence evidence when we have it. No usable stored credential ->
-  // "credential required" (capture one); otherwise -> rejected (prior behavior,
-  // and the default when no credential evidence is supplied).
+  // Stored-credential evidence wins. A managed browser-session repair requires
+  // the typed provider proof below; a transient reason alone is not proof.
   if (reason && isCredentialReason(reason)) {
-    if (
-      isBrowserSessionRepairReason(reason) &&
-      hasManagedBrowserSurfaceEvidence(input.remoteSurface ?? null) &&
-      credentialRejectedDurably !== true &&
-      !isDefinitiveStoredCredentialRejectionReason(reason)
-    ) {
-      return browserSessionRequiredCondition(reason);
+    if (credentialRejectedDurably) {
+      return credentialRejectedCondition(reason);
     }
-    if (credentialAbsent && !credentialRejectedDurably) {
+    if (credentialAbsent) {
       return credentialRequiredCondition();
+    }
+    if (isBrowserSessionRepairReason(reason) && hasManagedBrowserSurfaceEvidence(input.remoteSurface ?? null)) {
+      return browserSessionRepairAuthorized(input)
+        ? browserSessionRequiredCondition(reason)
+        : credentialsNotProvenCondition();
     }
     return credentialRejectedCondition(reason);
   }
@@ -1930,35 +1988,151 @@ function credentialsValidCondition(input: ComputeConnectionHealthInput): Connect
       observedAt: input.run.lastSuccessAt,
     });
   }
+  return credentialsNotProvenCondition();
+}
+
+function browserSessionRepairAuthorized(input: ComputeConnectionHealthInput): boolean {
+  const context = input.browserSurfaceRepair;
+  if (!context || context.evidence.kind !== "provider_invalidation_proof") {
+    return false;
+  }
+  if (context.evidence.provider !== context.provider) {
+    return false;
+  }
+  return (
+    decideBrowserSurfaceRepair({
+      connection_id: context.connectionId,
+      evidence: context.evidence,
+      ...(context.repairedProofKeys ? { repaired_proof_keys: context.repairedProofKeys } : {}),
+    }).action === "repair"
+  );
+}
+
+/**
+ * Process-bound continuity is a diagnostic health overlay, never a repair
+ * authority. A provider-specific authenticated-session probe may later supply
+ * `continuity_proven`; replacement evidence alone cannot.
+ */
+function credentialContinuityCondition(input: ComputeConnectionHealthInput): ConnectionHealthCondition {
+  const continuity = input.ephemeralBrowserRuntime?.credential_continuity;
+  if (continuity === "replacement_pending" || continuity === "rehydration_false" || continuity === "indeterminate") {
+    return condition({
+      type: "CredentialContinuity",
+      status: "false",
+      severity: "warning",
+      reason: CONDITION_REASON.CREDENTIAL_CONTINUITY_UNPROVEN,
+      message: "Browser-session continuity is not currently proven after a process replacement.",
+      origin: "runtime",
+    });
+  }
   return condition({
-    type: "CredentialsValid",
+    type: "CredentialContinuity",
     status: "unknown",
     severity: "info",
     reason: CONDITION_REASON.CREDENTIALS_NOT_PROBED,
-    message: "Credential validity has not been proven by current evidence.",
-    origin: "readiness",
+    message: "No process-bound credential continuity proof is required or available.",
+    origin: "runtime",
   });
 }
 
 function runtimeAvailableCondition(input: ComputeConnectionHealthInput): ConnectionHealthCondition {
+  return (
+    runtimeDependencyUnavailableCondition(input) ??
+    managedRuntimeAvailableCondition(input) ??
+    legacyRuntimeAvailableCondition(input)
+  );
+}
+
+function runtimeDependencyUnavailableCondition(input: ComputeConnectionHealthInput): ConnectionHealthCondition | null {
   const readinessReason = firstReasonCode(input);
   const dependencyReason = readinessReason ? runtimeDependencyReason(readinessReason) : null;
-  if (dependencyReason) {
-    return condition({
-      type: "RuntimeAvailable",
-      status: "false",
-      severity: "blocked",
-      reason: dependencyReason,
-      message: "A required collection runtime dependency is unavailable.",
-      origin: "runtime",
-      remediation: {
-        action: "check_runtime",
-        label: "Configure the required runtime dependency",
-        retryable: false,
-        target: "runtime",
-      },
-    });
+  if (!dependencyReason) {
+    return null;
   }
+  return condition({
+    type: "RuntimeAvailable",
+    status: "false",
+    severity: "blocked",
+    reason: dependencyReason,
+    message: "A required collection runtime dependency is unavailable.",
+    origin: "runtime",
+    remediation: {
+      action: "check_runtime",
+      label: "Configure the required runtime dependency",
+      retryable: false,
+      target: "runtime",
+    },
+  });
+}
+
+function managedRuntimeAvailableCondition(input: ComputeConnectionHealthInput): ConnectionHealthCondition | null {
+  const runtime = input.ephemeralBrowserRuntime;
+  if (!runtime) {
+    return null;
+  }
+  if (runtime.surface_mode === "none") {
+    return unmanagedEphemeralRuntimeCondition();
+  }
+  return runtime.health_eligible
+    ? availableEphemeralRuntimeCondition(runtime)
+    : unavailableEphemeralRuntimeCondition(runtime);
+}
+
+function unmanagedEphemeralRuntimeCondition(): ConnectionHealthCondition {
+  return condition({
+    type: "RuntimeAvailable",
+    status: "unknown",
+    severity: "info",
+    reason: CONDITION_REASON.RUNTIME_NOT_MANAGED,
+    message: "No managed runtime surface is required for this connection.",
+    origin: "runtime",
+  });
+}
+
+function availableEphemeralRuntimeCondition(runtime: EphemeralBrowserRuntimeProjection): ConnectionHealthCondition {
+  return condition({
+    type: "RuntimeAvailable",
+    status: "true",
+    severity: "info",
+    reason: CONDITION_REASON.RUNTIME_AVAILABLE,
+    message: "Current managed browser runtime capability is available.",
+    origin: "runtime",
+    observedAt: runtime.allocator_observation?.observed_at ?? null,
+    expiresAt: runtime.allocator_observation?.expires_at ?? null,
+  });
+}
+
+function unavailableEphemeralRuntimeCondition(runtime: EphemeralBrowserRuntimeProjection): ConnectionHealthCondition {
+  const observation = runtime.allocator_observation;
+  return condition({
+    type: "RuntimeAvailable",
+    status: observation?.status === "unknown" ? "unknown" : "false",
+    severity: observation?.status === "unknown" ? "warning" : "error",
+    reason:
+      observation?.status === "unavailable"
+        ? CONDITION_REASON.RUNTIME_UNAVAILABLE
+        : CONDITION_REASON.RUNTIME_STATE_UNKNOWN,
+    message: "Current managed browser runtime capability is not proven.",
+    origin: "runtime",
+    remediation: unavailableRuntimeRemediation(observation?.status),
+  });
+}
+
+function unavailableRuntimeRemediation(
+  status: "available" | "unavailable" | "unknown" | undefined
+): ConnectionConditionRemediation | null {
+  if (status !== "unavailable") {
+    return null;
+  }
+  return {
+    action: "check_runtime",
+    label: "Check the browser surface runtime",
+    retryable: true,
+    target: "remote_surface",
+  };
+}
+
+function legacyRuntimeAvailableCondition(input: ComputeConnectionHealthInput): ConnectionHealthCondition {
   const remoteSurface = input.remoteSurface;
   if (!remoteSurface || remoteSurface.axis === "none") {
     return condition({
@@ -2010,6 +2184,33 @@ function runtimeAvailableCondition(input: ComputeConnectionHealthInput): Connect
 }
 
 function remoteSurfaceAvailableCondition(input: ComputeConnectionHealthInput): ConnectionHealthCondition {
+  return (
+    idleDynamicRuntimeRemoteSurfaceCondition(input.ephemeralBrowserRuntime) ??
+    legacyRemoteSurfaceAvailableCondition(input)
+  );
+}
+
+function idleDynamicRuntimeRemoteSurfaceCondition(
+  runtime: EphemeralBrowserRuntimeProjection | null | undefined
+): ConnectionHealthCondition | null {
+  if (!isIdleDynamicRuntime(runtime)) {
+    return null;
+  }
+  return condition({
+    type: "RemoteSurfaceAvailable",
+    status: "unknown",
+    severity: "info",
+    reason: CONDITION_REASON.REMOTE_SURFACE_NOT_REQUIRED,
+    message: "No leased remote browser surface is required while the dynamic runtime is idle.",
+    origin: "remote_surface",
+  });
+}
+
+function isIdleDynamicRuntime(runtime: EphemeralBrowserRuntimeProjection | null | undefined): boolean {
+  return runtime?.surface_mode === "dynamic-managed" && runtime.demand === "none" && runtime.active_lease === null;
+}
+
+function legacyRemoteSurfaceAvailableCondition(input: ComputeConnectionHealthInput): ConnectionHealthCondition {
   const remoteSurface = input.remoteSurface;
   if (!remoteSurface || remoteSurface.axis === "none") {
     return condition({
@@ -2665,17 +2866,6 @@ function hasManagedBrowserSurfaceEvidence(remoteSurface: ConnectionRemoteSurface
   return remoteSurface !== null && remoteSurface.axis !== "none";
 }
 
-function isDefinitiveStoredCredentialRejectionReason(reason: string): boolean {
-  const normalized = conditionClassifierText(reason);
-  return (
-    normalized.includes("stored_credential_rejected") ||
-    normalized.includes("bad_credentials") ||
-    normalized.includes("credential_rejected") ||
-    normalized.includes("invalid_password") ||
-    normalized.includes("wrong_password")
-  );
-}
-
 function runtimeDependencyReason(reason: string): string | null {
   const normalized = conditionClassifierText(reason);
   if (normalized.includes("browser_runtime_not_configured")) {
@@ -2885,6 +3075,7 @@ interface SnapshotArgs {
   readonly conditions: readonly ConnectionHealthCondition[];
   readonly detailGapBacklog?: DetailGapBacklog | null;
   readonly dominantConditionId: string | null;
+  readonly ephemeralBrowserRuntime?: EphemeralBrowserRuntimeProjection | null | undefined;
   readonly forwardDisposition: ForwardDisposition;
   readonly lastSuccessAt: string | null;
   readonly nextAction?: NextAction | null;
@@ -2903,6 +3094,7 @@ function snapshot(args: SnapshotArgs): ConnectionHealthSnapshot {
     collection_rate: args.collectionRate ?? null,
     conditions: args.conditions,
     detail_gap_backlog: args.detailGapBacklog ?? null,
+    ephemeral_browser_runtime: runtimeAnnotationForSnapshot(args.ephemeralBrowserRuntime),
     dominant_condition_id: args.dominantConditionId,
     forward_disposition: args.forwardDisposition,
     supporting_condition_ids: args.supportingConditionIds,
@@ -2914,6 +3106,13 @@ function snapshot(args: SnapshotArgs): ConnectionHealthSnapshot {
     remote_surface: args.remoteSurface ?? null,
     unknown_reasons: args.unknownReasons ?? [],
   };
+}
+
+/** The owner wire contract represents absent runtime evidence as `null`, never `undefined`. */
+function runtimeAnnotationForSnapshot(
+  runtime: EphemeralBrowserRuntimeProjection | null | undefined
+): EphemeralBrowserRuntimeProjection | null {
+  return runtime ?? null;
 }
 
 /**

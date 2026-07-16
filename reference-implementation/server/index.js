@@ -5497,6 +5497,9 @@ export async function resolveNekoBrowserSurfaceControllerOptions({
     options.browserSurfaceAllocator = createBrowserSurfaceAllocator({
       baseUrl: runtimeConfig.dynamic.allocatorUrl,
     });
+    // This is a non-secret endpoint identity used only to keep independent
+    // allocator scopes from sharing a health-refresh single-flight.
+    options.browserSurfaceAllocatorScopeId = runtimeConfig.dynamic.allocatorUrl;
     options.browserSurfaceReadinessTimeoutMs = runtimeConfig.dynamic.readinessTimeoutMs;
     options.browserSurfaceLeaseSweepIntervalMs = runtimeConfig.leaseSweepIntervalMs;
   }

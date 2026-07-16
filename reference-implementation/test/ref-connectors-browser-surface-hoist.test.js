@@ -1,14 +1,15 @@
 /**
  * Regression test for the records-dashboard hot-path optimization that hoists
- * the two GLOBAL browser-surface table reads (`listNonTerminalLeases` +
- * `listSurfaces`) out of the per-connector `listConnectorSummaries` loop.
+ * the three GLOBAL browser-surface table reads (`listNonTerminalLeases` +
+ * `listLeases` + `listSurfaces`) out of the per-connector
+ * `listConnectorSummaries` loop.
  *
- * Before the hoist, `getConnectorBrowserSurfaceProjection` read both unscoped
+ * Before the hoist, `getConnectorBrowserSurfaceProjection` read all three unscoped
  * tables once per connector and filtered the rows by `connector_id` in memory,
- * so a dashboard with N connectors issued 2N full-table reads on every load
+ * so a dashboard with N connectors issued 3N full-table reads on every load
  * (and on every records-page poll). The rows do not depend on which connector
  * is asking, so `loadSharedBrowserSurfaceReader` reads them ONCE and replays the
- * snapshot for every connector: 2N -> 2.
+ * snapshot for every connector: 3N -> 3.
  *
  * What this pins
  * --------------
@@ -49,10 +50,14 @@ const SURFACE_ROW = {
 };
 
 function countingStore({ leases = [], surfaces = [] } = {}) {
-  const calls = { listNonTerminalLeases: 0, listSurfaces: 0 };
+  const calls = { listNonTerminalLeases: 0, listLeases: 0, listSurfaces: 0 };
   const store = {
     async listNonTerminalLeases() {
       calls.listNonTerminalLeases += 1;
+      return leases;
+    },
+    async listLeases() {
+      calls.listLeases += 1;
       return leases;
     },
     async listSurfaces() {
@@ -69,6 +74,7 @@ test('shared browser-surface reader reads the store once and replays it for ever
   const reader = await loadSharedBrowserSurfaceReader(store);
   // The snapshot read happens eagerly inside loadSharedBrowserSurfaceReader.
   assert.equal(calls.listNonTerminalLeases, 1, 'underlying lease read happens exactly once');
+  assert.equal(calls.listLeases, 1, 'underlying lease-history read happens exactly once');
   assert.equal(calls.listSurfaces, 1, 'underlying surface read happens exactly once');
 
   // Replay the reader the way 13 connectors would in the summaries loop.
@@ -80,8 +86,9 @@ test('shared browser-surface reader reads the store once and replays it for ever
   }
 
   // The whole point: 13 replays still cost ONE underlying read each, not 13.
-  assert.equal(calls.listNonTerminalLeases, 1, 'no extra lease reads under replay (2N -> 2)');
-  assert.equal(calls.listSurfaces, 1, 'no extra surface reads under replay (2N -> 2)');
+  assert.equal(calls.listNonTerminalLeases, 1, 'no extra lease reads under replay (3N -> 3)');
+  assert.equal(calls.listLeases, 1, 'no extra lease-history reads under replay (3N -> 3)');
+  assert.equal(calls.listSurfaces, 1, 'no extra surface reads under replay (3N -> 3)');
 });
 
 test('shared reader composes with getConnectorBrowserSurfaceProjection without changing its output', async () => {
@@ -108,6 +115,10 @@ test('a failing snapshot read re-throws on every replay so each connector stays 
       underlyingReads += 1;
       throw new Error('simulated lease store outage');
     },
+    async listLeases() {
+      underlyingReads += 1;
+      throw new Error('simulated lease-history store outage');
+    },
     async listSurfaces() {
       underlyingReads += 1;
       throw new Error('simulated surface store outage');
@@ -126,7 +137,7 @@ test('a failing snapshot read re-throws on every replay so each connector stays 
     assert.equal(projection.unreliable, true, 'a snapshot outage keeps every projection unreliable');
   }
 
-  // The outage is read at most twice total (the single Promise.all snapshot),
+  // The outage is read at most three times total (the single Promise.all snapshot),
   // never re-hit per connector.
-  assert.ok(underlyingReads <= 2, `outage read at most once per table, got ${underlyingReads}`);
+  assert.ok(underlyingReads <= 3, `outage read at most once per table, got ${underlyingReads}`);
 });

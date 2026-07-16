@@ -935,6 +935,7 @@ export async function bootstrapPostgresSchema({ log = () => {} } = {}) {
         container_name TEXT,
         profile_dir TEXT,
         profile_volume TEXT,
+        browser_generation_hash TEXT,
         active_lease_id TEXT,
         created_at TEXT NOT NULL,
         last_used_at TEXT NOT NULL
@@ -1004,6 +1005,48 @@ export async function bootstrapPostgresSchema({ log = () => {} } = {}) {
       CREATE INDEX IF NOT EXISTS idx_pg_browser_surface_leases_non_terminal
         ON browser_surface_leases(status, priority_class, requested_at);
 
+      CREATE TABLE IF NOT EXISTS browser_surface_replacement_receipts (
+        event_seq BIGSERIAL PRIMARY KEY,
+        replacement_id TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        connection_id TEXT NOT NULL,
+        connector_id TEXT,
+        profile_key TEXT NOT NULL,
+        surface_subject_id TEXT,
+        run_id TEXT,
+        lease_id TEXT,
+        surface_id TEXT,
+        previous_generation_hash TEXT,
+        next_generation_hash TEXT,
+        cause TEXT NOT NULL CHECK (cause IN (
+          'capacity_pressure',
+          'idle_ttl',
+          'operator_requested',
+          'restart_reconcile',
+          'readiness_invalidated',
+          'allocator_internal_ensure_surface',
+          'same_container_browser_generation_change',
+          'external_or_host_loss'
+        )),
+        phase TEXT NOT NULL CHECK (phase IN ('started', 'completed', 'terminal')),
+        terminal_outcome TEXT CHECK (terminal_outcome IS NULL OR terminal_outcome IN ('failed', 'abandoned')),
+        observed_at TEXT NOT NULL,
+        UNIQUE (idempotency_key, phase),
+        UNIQUE (replacement_id, phase),
+        CHECK ((phase = 'terminal') = (terminal_outcome IS NOT NULL)),
+        CHECK (phase != 'completed' OR next_generation_hash IS NOT NULL)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_pg_browser_surface_replacement_scope_order
+        ON browser_surface_replacement_receipts(connection_id, surface_subject_id, event_seq, idempotency_key);
+
+      CREATE INDEX IF NOT EXISTS idx_pg_browser_surface_replacement_surface_order
+        ON browser_surface_replacement_receipts(surface_id, event_seq, idempotency_key);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_pg_browser_surface_replacement_one_resolution
+        ON browser_surface_replacement_receipts(replacement_id)
+        WHERE phase IN ('completed', 'terminal');
+
       ALTER TABLE browser_surfaces
         ADD COLUMN IF NOT EXISTS surface_subject_id TEXT,
         ADD COLUMN IF NOT EXISTS surface_mode TEXT CHECK (surface_mode IS NULL OR surface_mode IN ('static', 'dynamic')),
@@ -1012,6 +1055,9 @@ export async function bootstrapPostgresSchema({ log = () => {} } = {}) {
         ADD COLUMN IF NOT EXISTS container_name TEXT,
         ADD COLUMN IF NOT EXISTS profile_dir TEXT,
         ADD COLUMN IF NOT EXISTS profile_volume TEXT;
+
+      ALTER TABLE browser_surfaces
+        ADD COLUMN IF NOT EXISTS browser_generation_hash TEXT;
 
       ALTER TABLE browser_surface_leases
         DROP CONSTRAINT IF EXISTS browser_surface_leases_status_check,

@@ -96,7 +96,7 @@ considers first.
 - **THEN** reconciliation SHALL keep the highest-priority (priority-class, then earliest-requested) retained leases up to `surfaceCap - 1` total retained demand
 - **AND** SHALL terminalize the remaining retained leases with the same typed terminal outcome used at creation time, deterministically regardless of rehydration order.
 
-### Requirement: Retained surfaces SHALL be reconstructed across ordinary restart without an intentional process stop, and true process loss SHALL be an honest repair condition
+### Requirement: Retained surfaces SHALL be reconstructed across ordinary restart without an intentional process stop, and true process loss SHALL preserve honest continuity uncertainty
 
 Ordinary reference restart and boot reconciliation SHALL reconstruct retained
 surfaces without intentionally stopping their containers, and SHALL NOT stop a
@@ -104,8 +104,18 @@ healthy retained container merely for being idle. The reference SHALL NOT claim 
 a credential-boundary connector's provider API session survives loss of the live
 browser process. When the container process is genuinely lost — for example a host
 reboot or an image change that forces container recreation — the connection SHALL
-be surfaced as one connection-scoped browser-session repair condition rather than a
-silent failure, a false-healthy state, or a repeated scheduled retry.
+be surfaced as non-green continuity-indeterminate evidence, not an immediate owner
+repair. The RI SHALL emit non-secret two-phase replacement evidence whose exact
+cause is one of `capacity_pressure`, `idle_ttl`, `operator_requested`,
+`restart_reconcile`, `readiness_invalidated`, `allocator_internal_ensure_surface`,
+`same_container_browser_generation_change`, or `external_or_host_loss`. It SHALL
+map `operator` to `operator_requested`, `reconcile` to `restart_reconcile`, and
+`surface_failed` to `readiness_invalidated` without collapsing idle-TTL or
+readiness-invalidated causes into capacity or operator; unknown causality SHALL NOT
+be relabeled as policy. Only a typed, verified, provider-originated,
+connection-bound `ProviderInvalidationProof` may create at most one existing
+connection-scoped repair condition. The portable authenticated-session continuity
+handoff remains OPEN / UNSATISFIED until separately authorized and proven.
 
 #### Scenario: Boot reconcile preserves a healthy retained container
 
@@ -119,9 +129,13 @@ silent failure, a false-healthy state, or a repeated scheduled retry.
 - **THEN** the reference SHALL re-derive that lease as retained before the surface layer can create a surface for it
 - **AND** the surface later materialized for that lease SHALL be retained.
 
-#### Scenario: Lost retained process becomes one browser-session repair
+#### Scenario: Lost retained process creates no false owner repair
 
 - **WHEN** a retained surface's container process is genuinely lost across a restart or host event
-- **AND** the credential-boundary connector's provider API session cannot be re-established from the persistent profile alone
-- **THEN** the connection SHALL present one connection-scoped browser-session repair action
-- **AND** scheduled automation SHALL NOT launch a repeated auth-retry burst for that definitive session-required state.
+- **AND** the credential-boundary connector's provider API session cannot be proved
+  from the persistent profile alone
+- **THEN** the connection SHALL project non-green continuity-indeterminate evidence
+  with no owner action
+- **AND** scheduled automation SHALL NOT launch a repeated auth-retry burst
+- **AND** a browser-session repair action SHALL be created only if a typed verified
+  provider invalidation proof is later observed.

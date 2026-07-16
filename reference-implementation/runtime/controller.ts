@@ -36,6 +36,10 @@ import { canonicalConnectorKey, canonicalConnectorKeyFromManifest } from "../ser
 import { isPostgresStorageBackend, postgresQuery } from "../server/postgres-storage.js";
 import { getSyncState } from "../server/records.js";
 import type { BrowserSurfaceLeaseStore } from "../server/stores/browser-surface-lease-store.ts";
+import {
+  type BrowserSurfaceReplacementReceiptStore,
+  getDefaultBrowserSurfaceReplacementReceiptStore,
+} from "../server/stores/browser-surface-replacement-ledger-store.ts";
 import { getDefaultConnectorAttentionStore } from "../server/stores/connector-attention-store.ts";
 import { getDefaultConnectorDetailGapStore } from "../server/stores/connector-detail-gap-store.js";
 import {
@@ -46,6 +50,10 @@ import {
   type SchedulerRunHistoryRecord,
   type SchedulerStore,
 } from "../server/stores/scheduler-store.ts";
+import {
+  type BrowserSurfaceRuntimeInventorySnapshot,
+  observeDynamicBrowserSurfaceRuntimeInventory,
+} from "./browser-surface/allocator-observation.ts";
 import {
   type BrowserSurfaceManagerDeps,
   type BrowserSurfaceReadinessProbe,
@@ -383,6 +391,10 @@ export interface RunTargetNonceHooks {
 export interface ControllerOptions {
   asPublicUrl?: string;
   browserSurfaceAllocator?: BrowserSurfaceAllocator;
+  /** Stable non-secret identity of the dynamic allocator scope for cache coalescing. */
+  browserSurfaceAllocatorScopeId?: string;
+  /** Freshness budget for one health-only dynamic allocator observation. */
+  browserSurfaceHealthObservationTtlMs?: number;
   browserSurfaceLeaseManager?: BrowserSurfaceLeaseManager;
   browserSurfaceLeaseStore?: BrowserSurfaceLeaseStore;
   /**
@@ -406,6 +418,8 @@ export interface ControllerOptions {
   browserSurfaceReclaimRetryAttempts?: number;
   /** Delay between reclaim retry attempts (ms). Defaults to 250. Tests set 0. */
   browserSurfaceReclaimRetryDelayMs?: number;
+  /** Optional durable non-secret process-replacement evidence store. */
+  browserSurfaceReplacementReceiptStore?: BrowserSurfaceReplacementReceiptStore;
   /** Injectable sleep for the reclaim retry delay. Defaults to setTimeout. Tests inject a synchronous no-op. */
   browserSurfaceSleep?: (ms: number) => Promise<void>;
   connectorPathResolver?: ConnectorPathResolver;
@@ -483,6 +497,19 @@ export interface ControllerOptions {
    */
   streamingTargetNonceHooks?: RunTargetNonceHooks;
 }
+
+export interface BrowserSurfaceRuntimeManagement {
+  readonly managed: boolean;
+  readonly surface_mode: "dynamic-managed" | "none" | "static-managed";
+}
+
+/**
+ * One non-allocating allocator inventory read. `listSurfaces()` may perform
+ * the allocator service's bounded idempotent existing-container network
+ * attachment repair while it derives readiness; it never creates, stops,
+ * restarts, or leases a surface.
+ */
+export type { BrowserSurfaceRuntimeInventorySnapshot } from "./browser-surface/allocator-observation.ts";
 
 /**
  * Resolves the connection-scoped static-secret env fragment for one run.
@@ -578,6 +605,10 @@ export interface Controller {
   expireBrowserSurfaceWaits(): Promise<BrowserSurfaceProjection[]>;
   findActiveRunByRunId(runId: string): ActiveRun | null;
   getActiveRun(connectorId: string, options?: ConnectorInstanceOptions): ActiveRun | null;
+  /** Stable identity for dynamic allocator single-flight; null outside dynamic mode. */
+  getBrowserSurfaceRuntimeAllocatorScopeId(): string | null;
+  /** Classifies connector management without exposing allocator operations. */
+  getBrowserSurfaceRuntimeManagement(connectorId: string): BrowserSurfaceRuntimeManagement;
   getPendingInteraction(runId: string): PendingInteractionProjection | null;
   getSchedule(connectorId: string, options?: ConnectorInstanceOptions): Promise<ScheduleApi | null>;
   isNeedsHuman(connectorId: string, options?: ConnectorInstanceOptions): boolean;
@@ -585,6 +616,12 @@ export interface Controller {
   listBrowserSurfaceRunProjections(): BrowserSurfaceRunProjection[];
   listSchedules(): Promise<ScheduleApi[]>;
   markNeedsHuman(connectorId: string, options?: ConnectorInstanceOptions): void;
+  /**
+   * Reads one current dynamic allocator inventory. Call once per full health
+   * refresh and share its result; static/unmanaged paths make zero allocator
+   * calls.
+   */
+  observeBrowserSurfaceRuntimeInventory(): Promise<BrowserSurfaceRuntimeInventorySnapshot>;
   promoteBrowserSurfaceLeasesAfterBoot(): Promise<void>;
   reconcileBrowserSurfaceLeasesAfterBoot(): Promise<void>;
   respondToInteraction(runId: string, input?: RunInteractionResponseInput): RunInteractionAck;
@@ -2032,6 +2069,28 @@ function browserSurfaceReclaimOverridesFor(
   };
 }
 
+/** Runtime-health settings share one normalization boundary before controller construction. */
+function browserSurfaceHealthOptionsFor(opts: ControllerOptions): {
+  readonly allocatorScopeId: string | null;
+  readonly observationTtlMs: number;
+} {
+  return {
+    allocatorScopeId: opts.browserSurfaceAllocatorScopeId ?? null,
+    observationTtlMs: opts.browserSurfaceHealthObservationTtlMs ?? 5000,
+  };
+}
+
+function browserSurfaceReplacementReceiptStoreFor(
+  opts: ControllerOptions,
+  browserSurfaceAllocator: BrowserSurfaceAllocator | undefined,
+  browserSurfaceLeaseStore: BrowserSurfaceLeaseStore | undefined
+): BrowserSurfaceReplacementReceiptStore | null {
+  return (
+    opts.browserSurfaceReplacementReceiptStore ??
+    (browserSurfaceAllocator || browserSurfaceLeaseStore ? getDefaultBrowserSurfaceReplacementReceiptStore() : null)
+  );
+}
+
 /**
  * Create a new controller instance.
  */
@@ -2043,9 +2102,17 @@ export function createController(opts: ControllerOptions = {}): Controller {
   const schedulerStore = opts.schedulerStore || getDefaultSchedulerStore();
   const detailGapStore: ConnectorDetailGapReadStore = opts.detailGapStore || getDefaultConnectorDetailGapStore();
   const browserSurfaceAllocator = opts.browserSurfaceAllocator;
+  const browserSurfaceHealthOptions = browserSurfaceHealthOptionsFor(opts);
+  const browserSurfaceAllocatorScopeId = browserSurfaceHealthOptions.allocatorScopeId;
   const browserSurfaceLeaseManager = opts.browserSurfaceLeaseManager;
+  const browserSurfaceHealthObservationTtlMs = browserSurfaceHealthOptions.observationTtlMs;
   const browserSurfaceReadinessTimeoutMs = opts.browserSurfaceReadinessTimeoutMs;
   const browserSurfaceLeaseStore = opts.browserSurfaceLeaseStore;
+  const browserSurfaceReplacementReceiptStore = browserSurfaceReplacementReceiptStoreFor(
+    opts,
+    browserSurfaceAllocator,
+    browserSurfaceLeaseStore
+  );
   // Default is `null` — disabled unless explicitly wired. The production
   // path (`resolveNekoBrowserSurfaceControllerOptions` in server/index.ts)
   // installs the default HTTP probe; tests opt in only when they exercise
@@ -2093,6 +2160,31 @@ export function createController(opts: ControllerOptions = {}): Controller {
   // deletes the entry when the run settles. Scoped to a single run so a cancel
   // never touches sibling runs. See add-owner-run-cancellation-control.
   const activeRunCancellations = new Map<string, AbortController>();
+
+  function browserSurfaceRuntimeManagement(connectorId: string): BrowserSurfaceRuntimeManagement {
+    if (!browserSurfaceLeaseManager?.isManagedConnector(connectorId)) {
+      return { managed: false, surface_mode: "none" };
+    }
+    return {
+      managed: true,
+      surface_mode: browserSurfaceLeaseManager.config.surfaceMode === "dynamic" ? "dynamic-managed" : "static-managed",
+    };
+  }
+
+  function browserSurfaceRuntimeAllocatorScopeId(): string | null {
+    return browserSurfaceLeaseManager?.config.surfaceMode === "dynamic" ? browserSurfaceAllocatorScopeId : null;
+  }
+
+  async function observeBrowserSurfaceRuntimeInventory(): Promise<BrowserSurfaceRuntimeInventorySnapshot> {
+    const dynamicManaged = browserSurfaceLeaseManager?.config.surfaceMode === "dynamic";
+    if (!dynamicManaged) {
+      return { allocator_observation: null, surfaces: [] };
+    }
+    return await observeDynamicBrowserSurfaceRuntimeInventory({
+      allocator: browserSurfaceAllocator,
+      ttl_ms: browserSurfaceHealthObservationTtlMs,
+    });
+  }
 
   // `runtime` and `scheduler` are declared in ControllerOptions as hooks
   // for a later slice that will wire runtime state into the schedule
@@ -2268,6 +2360,7 @@ export function createController(opts: ControllerOptions = {}): Controller {
     browserSurfaceAllocator: browserSurfaceAllocator ?? null,
     browserSurfaceLeaseManager: browserSurfaceLeaseManager ?? null,
     browserSurfaceLeaseStore: browserSurfaceLeaseStore ?? null,
+    browserSurfaceReplacementReceiptStore,
     browserSurfaceMidWaitPollIntervalMs,
     browserSurfaceReadinessProbe,
     browserSurfaceReadinessTimeoutMs,
@@ -3687,6 +3780,9 @@ export function createController(opts: ControllerOptions = {}): Controller {
     // is the in-scope const from createController's options; exposing it makes
     // server/index.ts's scheduler seam + isManagedConnector predicate live.
     browserSurfaceLeaseManager,
+    getBrowserSurfaceRuntimeManagement: browserSurfaceRuntimeManagement,
+    getBrowserSurfaceRuntimeAllocatorScopeId: browserSurfaceRuntimeAllocatorScopeId,
+    observeBrowserSurfaceRuntimeInventory,
     // Approval + connector inventory live in `auth.js`
     // (`listPendingApprovals`, `listConnectors`, `getConnectorManifest`).
     // Route handlers call those helpers directly; the controller does not

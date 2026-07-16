@@ -388,7 +388,14 @@ export class NekoSurfaceAllocatorService {
   async getSurfaceStatus(surfaceId: string): Promise<BrowserSurface | null> {
     assertNonEmpty(surfaceId, "surface_id");
     const inspect = await this.#findOwnedContainer(surfaceId);
-    return inspect === null ? null : this.#surfaceFromInspect(inspect);
+    if (inspect === null) {
+      return null;
+    }
+    const surface = await this.#surfaceFromInspect(inspect);
+    if (!advertisesEnsureReplacement(inspect)) {
+      return surface;
+    }
+    return { ...surface, allocator_metadata: { ...surface.allocator_metadata, ensure_disposition: "replace" } };
   }
 
   async stopSurface(request: StopBrowserSurfaceRequest): Promise<BrowserSurface | null> {
@@ -531,7 +538,7 @@ export class NekoSurfaceAllocatorService {
     // this runs — reporting "starting" rather than "unhealthy" keeps the
     // caller's lease alive instead of failing it over a condition the
     // allocator itself can fix.
-    if (await this.#migrateContainerNetworkIfNeeded(input.inspect.Id) === "pending") {
+    if ((await this.#migrateContainerNetworkIfNeeded(input.inspect.Id)) === "pending") {
       return { health: "starting", reason: "legacy_network_migration_pending" };
     }
     const nekoReady = await probeUrl(
@@ -771,10 +778,10 @@ export class NekoSurfaceAllocatorService {
    * response, so a positive result can only mean the expected-network path
    * specifically is working, never the legacy path.
    */
-  async #isReachableOnExpectedNetwork(inspect: DockerContainerInspect): Promise<boolean> {
+  #isReachableOnExpectedNetwork(inspect: DockerContainerInspect): Promise<boolean> {
     const ip = inspect.NetworkSettings?.Networks?.[this.#options.network]?.IPAddress;
     if (ip === undefined || ip.length === 0) {
-      return false;
+      return Promise.resolve(false);
     }
     const url = new URL(this.#options.nekoHealthPath, `http://${ip}:${String(this.#options.containerHttpPort)}`);
     return probeUrl(this.#options.fetchImpl, url);
@@ -1324,6 +1331,10 @@ function parsePositiveInteger(value: unknown): number | null {
  */
 function isInspectUnhealthy(inspect: DockerContainerInspect): boolean {
   return isInspectRunning(inspect) && inspect.State?.Health?.Status === "unhealthy";
+}
+
+function advertisesEnsureReplacement(inspect: DockerContainerInspect): boolean {
+  return isInspectUnhealthy(inspect) || (inspect.State?.Running !== true && inspect.State?.Status !== "running");
 }
 
 function hasNetwork(inspect: DockerContainerInspect, network: string): boolean {

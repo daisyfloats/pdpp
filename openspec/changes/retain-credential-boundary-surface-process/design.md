@@ -31,8 +31,8 @@ The chain, confirmed from current code (`origin/main` 9f13b2490):
      It is defined but currently has no production timer/route caller; capacity
      pressure is the live driver today. This change must neutralize **both** so a
      later wiring of idle cleanup cannot reintroduce the failure.
-   - At the container level, `stopSurface` for `idle_ttl`/`capacity_pressure`
-     stops but does not remove the container
+   - At the container level, the idle-TTL and capacity-pressure `stopSurface`
+     paths stop but do not remove the container
      (`neko-surface-allocator-server.ts:383`) — intending "restart cheaply."
 4. That intent is unreachable. `surface_id = bs_${crypto.randomUUID()}`
    (`surface-lease-manager.ts:537`) is minted fresh on every acquire and is not
@@ -174,11 +174,33 @@ leases while leaving healthy containers in place; retention adds that a reconcil
 pass SHALL NOT stop a retained surface's container for being idle.
 
 Genuine container-process loss (host reboot, image change forcing container
-recreate) cannot be papered over: a fresh container loses ChatGPT API auth. That
-is surfaced honestly as one connection-scoped `session_required` browser-session
-repair — the same lifecycle owned by `complete-connection-repair-action-surfaces` —
-not a silent failure, false-healthy, or retry storm. This change does not attempt to
-persist provider session tokens outside the browser process (rejected below).
+recreate) cannot be papered over: a fresh container may lose ChatGPT API auth, but
+process loss does not itself prove provider invalidation. It is surfaced as
+non-green continuity-indeterminate evidence with no owner action, not a silent
+failure, false-healthy state, retry storm, or immediate browser-session repair.
+
+The RI records this through the shared append-only two-phase replacement ledger.
+The one closed cause enum is exactly `capacity_pressure`, `idle_ttl`,
+`operator_requested`, `restart_reconcile`, `readiness_invalidated`,
+`allocator_internal_ensure_surface`, `same_container_browser_generation_change`,
+and `external_or_host_loss`. It losslessly maps public stop reasons:
+`capacity_pressure`, `idle_ttl`, `operator` -> `operator_requested`, `reconcile` ->
+`restart_reconcile`, and `surface_failed` -> `readiness_invalidated`. Unknown
+causality is `external_or_host_loss`, never a policy label; the current allocator
+does not justify narrower exited/missing claims. Luna's six-literal fixture is
+provisional compatibility input and must be updated to this eight-cause enum. The
+ledger records `started` then `completed` only after the new generation is observed,
+or a truthful terminal outcome. Its one-way generation hashes and correlation
+fields are non-secret and the RI exposes them through its own metadata/projection
+adapter, without changing the remote-surface package API.
+
+Only a typed verified `ProviderInvalidationProof` — provider-originated,
+connection-bound, auditable, and non-secret — may create the existing
+connection-scoped repair action. Replacement receipt, process-loss inference,
+false/indeterminate exact probe, and DOM/URL/profile evidence are not that proof;
+one proof creates at most one repair for its connection. This change does not
+attempt to persist provider session tokens outside the browser process (rejected
+below).
 
 ### Rehydration is reconstructed at boot, not left to the next run
 

@@ -30,6 +30,8 @@ import { makeTemporaryDbPath } from "./helpers/temp-dir.js";
 import { BrowserSurfaceLeaseManager, DEFAULT_NEKO_PRIORITY_RANKS } from "@opendatalabs/remote-surface/leases";
 import { __resetControllerInteractionStateForTests, createController } from "../runtime/controller.ts";
 import { emitSpineEvent } from "../lib/spine.ts";
+import { createSqliteBrowserSurfaceLeaseStore } from "../server/stores/browser-surface-lease-store.ts";
+import { getDefaultBrowserSurfaceReplacementReceiptStore } from "../server/stores/browser-surface-replacement-ledger-store.ts";
 
 const MANIFEST = {
   connector_id: "managed",
@@ -66,10 +68,10 @@ function createSchedulerStore() {
   };
 }
 
-function createManagerWithReadySurface() {
+function createManagerWithReadySurface(surfaceOverrides = {}) {
   let leaseSeq = 0;
   let tokenSeq = 0;
-  return new BrowserSurfaceLeaseManager({
+  const manager = new BrowserSurfaceLeaseManager({
     config: {
       managedConnectors: new Set(["managed"]),
       surfaceCap: 1,
@@ -100,6 +102,14 @@ function createManagerWithReadySurface() {
       },
     ],
   });
+  if (Object.keys(surfaceOverrides).length > 0) {
+    const getSurface = manager.getSurface.bind(manager);
+    manager.getSurface = (surfaceId) => {
+      const surface = getSurface(surfaceId);
+      return surface ? { ...surface, ...surfaceOverrides } : surface;
+    };
+  }
+  return manager;
 }
 
 function createDynamicManagerWithReadySurface() {
@@ -170,7 +180,7 @@ function createReadyDynamicAllocator() {
   };
 }
 
-function setup(t, { browserSurfaceAllocator, probe, leaseManager, runConnectorImpl } = {}) {
+function setup(t, { browserSurfaceAllocator, browserSurfaceLeaseStore, probe, leaseManager, runConnectorImpl } = {}) {
   closeDb();
   initDb(tempDbPath());
   __resetControllerInteractionStateForTests();
@@ -182,6 +192,7 @@ function setup(t, { browserSurfaceAllocator, probe, leaseManager, runConnectorIm
   const runConnectorCalls = [];
   const controller = createController({
     ...(browserSurfaceAllocator ? { browserSurfaceAllocator } : {}),
+    ...(browserSurfaceLeaseStore ? { browserSurfaceLeaseStore } : {}),
     browserSurfaceLeaseManager: leaseManager || createManagerWithReadySurface(),
     browserSurfaceReadinessProbe: probe,
     connectorPathResolver: () => "/tmp/connector.js",
@@ -281,6 +292,68 @@ test("readiness probe success: connector spawned with surface env and run.browse
   assert.equal(ready.data.browser_surface_probe.ok, true);
   assert.equal(ready.data.browser_surface_probe.page_target_count, 1);
   assert.equal(ready.data.browser_surface_probe.browser_version, "Chrome/124.0");
+});
+
+test("static managed readiness defaults the durable replacement store without an allocator", async (t) => {
+  const leaseStore = createSqliteBrowserSurfaceLeaseStore();
+  let resolveRun;
+  const runDone = new Promise((resolve) => {
+    resolveRun = resolve;
+  });
+  const leaseManager = createManagerWithReadySurface({
+    browser_generation_hash: "a".repeat(64),
+    container_id: "static-container",
+  });
+  const upsertSurface = leaseStore.upsertSurface.bind(leaseStore);
+  leaseStore.upsertSurface = (surface) =>
+    upsertSurface({
+      ...surface,
+      browser_generation_hash: surface.browser_generation_hash ?? "a".repeat(64),
+      container_id: surface.container_id ?? "static-container",
+    });
+  const { controller } = setup(t, {
+    browserSurfaceLeaseStore: leaseStore,
+    leaseManager,
+    probe: {
+      probe: async () => ({
+        ok: true,
+        pageTargetCount: 1,
+        browserGenerationHash: "b".repeat(64),
+      }),
+    },
+    runConnectorImpl: () => runDone,
+  });
+  await leaseStore.upsertSurface({
+    surface_id: "neko-static",
+    backend: "neko",
+    profile_key: "managed-profile",
+    connector_id: "managed",
+    cdp_url: "http://127.0.0.1:9222",
+    stream_base_url: "http://127.0.0.1:8080",
+    health: "ready",
+    container_id: "static-container",
+    browser_generation_hash: "a".repeat(64),
+    created_at: "2026-05-12T11:00:00.000Z",
+    last_used_at: "2026-05-12T11:00:00.000Z",
+  });
+  await controller.runNow("managed", {
+    manifest: MANIFEST,
+    ownerToken: "owner-token",
+    runId: "run_static_generation",
+  });
+  const receipts = await getDefaultBrowserSurfaceReplacementReceiptStore().list();
+  assert.deepEqual(
+    receipts.filter((receipt) => receipt.surface_id === "neko-static").map((receipt) => receipt.phase),
+    ["started", "completed"],
+  );
+  assert.equal(
+    receipts.find((receipt) => receipt.surface_id === "neko-static" && receipt.phase === "completed")
+      ?.cause,
+    "same_container_browser_generation_change",
+  );
+  assert.equal((await leaseStore.getSurface("neko-static")).browser_generation_hash, "b".repeat(64));
+  resolveRun({ status: "completed", records_emitted: 0, state: null, checkpoint_summary: null });
+  await controller.drainActiveRuns(1000);
 });
 
 test("readiness probe failure: missing leased surface is typed and does not spawn connector", async (t) => {

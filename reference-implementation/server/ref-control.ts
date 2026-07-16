@@ -13,8 +13,21 @@ import type { BrowserSurface, BrowserSurfaceLease } from "@opendatalabs/remote-s
 import { allowUnboundedReadAcknowledged, getOne, iterateDynamicSqlAcknowledged, referenceQueries } from "../lib/db.ts";
 import { listSpineCorrelations, type SpineSummary } from "../lib/spine.ts";
 import { type AttentionRecord, isHealthRelevant, type OwnerAction } from "../runtime/attention.ts";
+import {
+  type ConnectorSummaryCacheDecision as ConnectorSummariesCacheDecisionForRuntime,
+  type ConnectorSummaryCacheEntry as ConnectorSummaryCacheEntryForRuntime,
+  connectorSummariesCacheWindow as connectorSummariesCacheWindowForRuntime,
+  decideConnectorSummariesCacheRead as decideConnectorSummariesCacheReadForRuntime,
+} from "../runtime/browser-surface/connector-summary-cache-policy.ts";
+import type { EphemeralBrowserRuntimeProjection } from "../runtime/browser-surface/ephemeral-health-projection.ts";
+import {
+  connectionHealthRemoteSurface,
+  projectConnectorHealthSummaryRuntime,
+  readBrowserSurfaceRuntimeInventory,
+} from "../runtime/browser-surface/health-summary-adapter.ts";
 import { readBrowserSurfaceProfileKey } from "../runtime/browser-surface/profile-key.ts";
 import {
+  type BrowserSurfaceRepairContext,
   type CollectionRateSnapshot,
   type ConnectionAttentionEvidence,
   type ConnectionCredentialEvidence,
@@ -39,6 +52,7 @@ import {
   synthesizeConnectorVerdict,
   type ManifestStreamLike as VerdictManifestStreamLike,
 } from "../runtime/connector-verdict-input.ts";
+import type { BrowserSurfaceRuntimeInventorySnapshot, BrowserSurfaceRuntimeManagement } from "../runtime/controller.ts";
 import {
   type ClassifiedRunForOwnerState,
   deriveOwnerState,
@@ -478,7 +492,10 @@ interface ScheduleLike {
 }
 
 interface ControllerLike {
+  getBrowserSurfaceRuntimeAllocatorScopeId?(): string | null;
+  getBrowserSurfaceRuntimeManagement?(connectorId: string): BrowserSurfaceRuntimeManagement;
   getSchedule?(connectorId: string): Promise<unknown>;
+  observeBrowserSurfaceRuntimeInventory?(): Promise<BrowserSurfaceRuntimeInventorySnapshot>;
 }
 
 /**
@@ -3446,6 +3463,9 @@ export function projectConnectorSummaryConnectionHealth(input: {
    * have not been wired to read the store).
    */
   readonly credential?: ConnectionCredentialEvidence | null;
+  /** Typed, provider-originated proof for at most one connection-scoped repair. */
+  readonly browserSurfaceRepair?: BrowserSurfaceRepairContext | null;
+  readonly ephemeralBrowserRuntime?: EphemeralBrowserRuntimeProjection | null;
   readonly freshness: Freshness;
   readonly lastRun: ConnectorRunSummary | null;
   readonly lastSuccessfulRun: ConnectorRunSummary | null;
@@ -3603,10 +3623,12 @@ export function projectConnectorSummaryConnectionHealth(input: {
     activity: { active: scheduleEvidence.activeRunId !== null },
     attention,
     backoff: scheduleEvidence.backoffEvidence.backoff,
+    browserSurfaceRepair: input.browserSurfaceRepair ?? null,
     collectionRate: input.collectionRate ?? null,
     coverage,
     credential: input.credential ?? null,
     detailGapBacklog,
+    ephemeralBrowserRuntime: input.ephemeralBrowserRuntime,
     freshness: { axis: freshnessAxis },
     localDeviceCollection,
     outbox,
@@ -3760,46 +3782,37 @@ type ConnectorRunSummaryInclusion = boolean | "singleton-active";
 const LIST_CONNECTOR_SUMMARIES_CACHE_TTL_MS = Number(process.env.PDPP_REF_CONNECTOR_SUMMARIES_CACHE_MS ?? 5000);
 const LIST_CONNECTOR_SUMMARIES_STALE_MS = Number(process.env.PDPP_REF_CONNECTOR_SUMMARIES_STALE_MS ?? 300_000);
 
-export interface ConnectorSummariesCacheEntry {
-  readonly freshUntil: number;
-  readonly generation: number;
-  readonly promise?: Promise<ConnectorSummary[]>;
-  readonly staleUntil: number;
-  readonly value?: ConnectorSummary[];
-}
+export type ConnectorSummariesCacheEntry = ConnectorSummaryCacheEntryForRuntime<ConnectorSummary>;
 
 const connectorSummariesCache = new Map<string, ConnectorSummariesCacheEntry>();
 let connectorSummariesCacheGeneration = 0;
+const anonymousControllerCacheScopes = new WeakMap<object, string>();
+let nextAnonymousControllerCacheScope = 0;
 
 export function invalidateConnectorSummariesCache(): void {
   connectorSummariesCacheGeneration += 1;
   connectorSummariesCache.clear();
 }
 
-function connectorSummariesCacheWindow(now: number): { freshUntil: number; staleUntil: number } {
-  const freshUntil = now + LIST_CONNECTOR_SUMMARIES_CACHE_TTL_MS;
-  return {
-    freshUntil,
-    staleUntil: freshUntil + Math.max(0, LIST_CONNECTOR_SUMMARIES_STALE_MS),
-  };
+export function connectorSummariesCacheWindow(
+  now: number,
+  value: readonly ConnectorSummary[]
+): { freshUntil: number; staleUntil: number } {
+  return connectorSummariesCacheWindowForRuntime({
+    now,
+    staleMs: LIST_CONNECTOR_SUMMARIES_STALE_MS,
+    ttlMs: LIST_CONNECTOR_SUMMARIES_CACHE_TTL_MS,
+    value,
+  });
 }
 
-export type ConnectorSummariesCacheDecision = "await_refresh" | "compute" | "return_fresh" | "return_stale_refresh";
+export type ConnectorSummariesCacheDecision = ConnectorSummariesCacheDecisionForRuntime;
 
 export function decideConnectorSummariesCacheRead(
   entry: ConnectorSummariesCacheEntry | undefined,
   now: number
 ): ConnectorSummariesCacheDecision {
-  if (!entry?.value) {
-    return entry?.promise ? "await_refresh" : "compute";
-  }
-  if (entry.freshUntil > now) {
-    return "return_fresh";
-  }
-  if (entry.staleUntil > now) {
-    return "return_stale_refresh";
-  }
-  return entry.promise ? "await_refresh" : "compute";
+  return decideConnectorSummariesCacheReadForRuntime(entry, now);
 }
 
 function shouldCacheConnectorSummaries(options: ListConnectorSummariesOptions): boolean {
@@ -3812,12 +3825,30 @@ function connectorSummariesCacheStorageKey(): string {
   return isPostgresStorageBackend() ? "postgres" : getSqliteStoreCacheIdentity();
 }
 
+function controllerCacheScopeIdentity(controller: ControllerLike): string {
+  const declaredScope = controller.getBrowserSurfaceRuntimeAllocatorScopeId?.();
+  if (declaredScope) {
+    return `allocator:${declaredScope}`;
+  }
+  // Legacy and test controllers do not declare an allocator scope. Keep their
+  // cache entries isolated by controller object rather than collapsing all
+  // dynamic readers into one process-global key.
+  const objectController = controller as object;
+  let scope = anonymousControllerCacheScopes.get(objectController);
+  if (!scope) {
+    nextAnonymousControllerCacheScope += 1;
+    scope = `controller-instance:${nextAnonymousControllerCacheScope}`;
+    anonymousControllerCacheScopes.set(objectController, scope);
+  }
+  return scope;
+}
+
 export function connectorSummariesCacheKey(
   controller?: ControllerLike | null,
   options: ListConnectorSummariesOptions = {}
 ): string {
   const storageKey = connectorSummariesCacheStorageKey();
-  const controllerKey = controller == null ? "no-controller" : "controller";
+  const controllerKey = controller == null ? "no-controller" : `controller:${controllerCacheScopeIdentity(controller)}`;
   let runDepth = "deep-runs";
   if (options.includeRunSummaries === false) {
     runDepth = "shallow-runs";
@@ -3855,7 +3886,7 @@ function refreshConnectorSummariesCache(
       if (connectorSummariesCacheGeneration !== generation) {
         return;
       }
-      const window = connectorSummariesCacheWindow(Date.now());
+      const window = connectorSummariesCacheWindow(Date.now(), value);
       connectorSummariesCache.set(key, {
         freshUntil: window.freshUntil,
         generation,
@@ -3908,6 +3939,8 @@ interface ConnectorSummaryProjectionDeps {
   ) => Promise<readonly SpineSummary[]>;
   readonly manifestsByConnectorId: ReadonlyMap<string, ConnectorManifest>;
   readonly retainedSizeSnapshot?: RetainedSizeProjectionSnapshot;
+  /** One dynamic allocator inventory for this entire connection-summary refresh. */
+  readonly runtimeInventory: BrowserSurfaceRuntimeInventorySnapshot | null;
   readonly runtimeOk: boolean;
   readonly sharedBrowserSurfaceReader: BrowserSurfaceLeaseStoreReader;
 }
@@ -4136,6 +4169,7 @@ interface ConnectorSummarySynthesisInput {
    */
   readonly credential: ConnectionCredentialEvidence | null;
   readonly detailGaps: Awaited<ReturnType<typeof getConnectorDetailGapProjection>>;
+  readonly ephemeralBrowserRuntime: EphemeralBrowserRuntimeProjection | null;
   readonly instance: ConnectorInstanceRow;
   readonly lastRun: ConnectorRunSummary | null;
   readonly lastSuccessfulRun: ConnectorRunSummary | null;
@@ -4166,6 +4200,7 @@ function synthesizeConnectorSummary(input: ConnectorSummarySynthesisInput): Conn
     connectorInstanceId,
     credential,
     detailGaps,
+    ephemeralBrowserRuntime,
     instance,
     lastRun,
     lastSuccessfulRun,
@@ -4181,6 +4216,10 @@ function synthesizeConnectorSummary(input: ConnectorSummarySynthesisInput): Conn
     schedule,
   } = input;
   const localDeviceBacked = instance.sourceKind === "local_device";
+  const healthRemoteSurface = connectionHealthRemoteSurface({
+    runtime: ephemeralBrowserRuntime,
+    remoteSurface,
+  });
   const localDeviceProgress = localDeviceBacked ? projectLocalDeviceProgress(outbox.heartbeats) : null;
   // Push-mode freshness is device-progress based. An idle, healthy heartbeat
   // proves current collection; an active outbox proves the collector is checking
@@ -4213,12 +4252,13 @@ function synthesizeConnectorSummary(input: ConnectorSummarySynthesisInput): Conn
     pendingDetailGapsUnreliable: detailGaps.unreliable,
     nowIso,
     refreshPolicy,
-    remoteSurface: remoteSurface.evidence,
+    ephemeralBrowserRuntime,
+    remoteSurface: healthRemoteSurface.evidence,
     unreliableSources: combineUnreliableSources(
       detailGaps.unreliable,
       outbox.unreliable,
       attention.unreliable,
-      remoteSurface.unreliable
+      healthRemoteSurface.unreliable
     ),
     schedule,
   };
@@ -4535,8 +4575,23 @@ async function projectConnectorSummaryForInstance(
   // because `staticSecretBound` is false — so `credential` stays `null` (evidence
   // omitted), unchanged, and no `credential_required` is fabricated for them.
   const credential = deriveCredentialEvidence(staticSecretBound, credentialMetadata);
-  const refreshPolicy = extractRefreshPolicy(manifest);
+  const activeRun = activeRunsByInstanceId.get(connectorInstanceId) ?? null;
   const nowIso = new Date().toISOString();
+  const ephemeralBrowserRuntime = await projectConnectorHealthSummaryRuntime({
+    activeRun,
+    connectionId: connectorInstanceId,
+    connectorId,
+    controller,
+    instance,
+    inventory: deps.runtimeInventory,
+    lastSuccessfulRun,
+    now: nowIso,
+    profileKey: browserSurfaceProfileKey,
+    reader: sharedBrowserSurfaceReader,
+    remoteSurface: remoteSurface.evidence,
+    browserSessionBound: connectionIsBrowserSessionBound(instance),
+  });
+  const refreshPolicy = extractRefreshPolicy(manifest);
   // Adaptive rate controller snapshot: read from the latest run's terminal
   // event (fast path) or its most recent rate-change progress event (in-
   // progress run). `null` when no controller has fired for this connection.
@@ -4548,13 +4603,14 @@ async function projectConnectorSummaryForInstance(
     : null;
   return synthesizeConnectorSummary({
     acquisitionCoverage,
-    activeRun: activeRunsByInstanceId.get(connectorInstanceId) ?? null,
+    activeRun,
     attention,
     collectionRate,
     connectorId,
     connectorInstanceId,
     credential,
     detailGaps,
+    ephemeralBrowserRuntime,
     instance,
     lastRun,
     lastSuccessfulRun,
@@ -4606,10 +4662,13 @@ async function loadConnectorSummaryProjectionDeps(
   // The browser-surface leases/surfaces tables are global, unscoped reads that
   // `getConnectorBrowserSurfaceProjection` filters by `connector_id` in memory.
   // Read them once here and replay the snapshot per connector instead of issuing
-  // two full-table reads inside every loop iteration (2N -> 2). This path runs on
+  // three full-table reads inside every loop iteration (3N -> 3). This path runs on
   // every records-dashboard poll, so the saved reads compound under the active-run
   // poll cadence.
-  const sharedBrowserSurfaceReader = await loadSharedBrowserSurfaceReader();
+  const [sharedBrowserSurfaceReader, runtimeInventory] = await Promise.all([
+    loadSharedBrowserSurfaceReader(),
+    readBrowserSurfaceRuntimeInventory(controller),
+  ]);
   return {
     activeRunsByInstanceId,
     controller,
@@ -4621,6 +4680,7 @@ async function loadConnectorSummaryProjectionDeps(
     manifestsByConnectorId,
     ...(retainedSizeSnapshot ? { retainedSizeSnapshot } : {}),
     runtimeOk: controller != null,
+    runtimeInventory,
     sharedBrowserSurfaceReader,
   };
 }

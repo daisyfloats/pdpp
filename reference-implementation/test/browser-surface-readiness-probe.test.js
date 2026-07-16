@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {
   probeBrowserSurfaceReadinessOverHttp,
   createDefaultBrowserSurfaceReadinessProbe,
+  createMidWaitSurfaceLossDetector,
   BROWSER_SURFACE_READINESS_PROBE_CODES,
 } from '../runtime/browser-surface-readiness.ts';
 
@@ -142,6 +143,39 @@ function happyRoutes(over = {}) {
     ...over,
   };
 }
+
+test('readiness returns a non-secret hash of exact CDP generation evidence', async () => {
+  const first = makeFakeWebSocketCtor();
+  const firstProbePromise = probeBrowserSurfaceReadinessOverHttp(
+    READY_SURFACE,
+    makeFetchSpy(happyRoutes()).fetch,
+    first.FakeWebSocket,
+    TIMEOUT,
+  );
+  const firstSocket = await waitForSocket(first.sockets);
+  const firstMessage = await waitForMessage(firstSocket.peer, 'Page.getFrameTree');
+  firstSocket.peer.deliver({ id: firstMessage.id, result: { frameTree: { frame: { id: 'root' } } } });
+  const firstProbe = await firstProbePromise;
+  const second = makeFakeWebSocketCtor();
+  const secondProbePromise = probeBrowserSurfaceReadinessOverHttp(
+    READY_SURFACE,
+    makeFetchSpy(happyRoutes({
+      'json/version': { json: { Browser: 'Chrome/120', webSocketDebuggerUrl: 'ws://neko/browser-restarted' } },
+    })).fetch,
+    second.FakeWebSocket,
+    TIMEOUT,
+  );
+  const secondSocket = await waitForSocket(second.sockets);
+  const secondMessage = await waitForMessage(secondSocket.peer, 'Page.getFrameTree');
+  secondSocket.peer.deliver({ id: secondMessage.id, result: { frameTree: { frame: { id: 'root' } } } });
+  const secondProbe = await secondProbePromise;
+
+  assert.equal(firstProbe.ok, true);
+  assert.equal(secondProbe.ok, true);
+  assert.notEqual(firstProbe.browserGenerationHash, secondProbe.browserGenerationHash);
+  assert.equal('webSocketDebuggerUrl' in firstProbe, false);
+  assert.match(firstProbe.browserGenerationHash, /^[a-f0-9]{64}$/);
+});
 
 test('surface health other than ready → browser_surface_not_ready without any fetch or ws', async () => {
   const { calls, fetch } = makeFetchSpy({});
@@ -355,4 +389,34 @@ test('BROWSER_SURFACE_READINESS_PROBE_CODES enumerates the documented failure co
     'browser_surface_page_stale',
     'browser_surface_probe_timeout',
   ]);
+});
+
+test('mid-wait successful probe invokes the generic observation hook before the next poll', async () => {
+  let probeCount = 0;
+  let resolveObserved;
+  const observed = new Promise((resolve) => {
+    resolveObserved = resolve;
+  });
+  const detector = createMidWaitSurfaceLossDetector(
+    READY_SURFACE,
+    {
+      probe: async () => {
+        probeCount += 1;
+        return { ok: true, pageTargetCount: 1, browserGenerationHash: 'b'.repeat(64) };
+      },
+    },
+    {
+      pollIntervalMs: 1,
+      onProbeResult: async (result) => {
+        assert.equal(result.ok, true);
+        assert.equal(probeCount, 1, 'the first observation must finish before another poll is scheduled');
+        resolveObserved();
+      },
+    },
+  );
+
+  await observed;
+  detector.cancel();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(probeCount, 1);
 });
