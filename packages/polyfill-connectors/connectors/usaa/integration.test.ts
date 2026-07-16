@@ -41,11 +41,14 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import type { BrowserContext, Page } from "playwright";
 import type { EmittedMessage, StreamScope } from "../../src/connector-runtime.ts";
 import { type EmittedRecord, makeRecordingEmit } from "../../src/test-harness.ts";
 import {
   buildIndexRows,
+  classifyUsaaNoExportRoute,
   DEFERRED_STREAMS,
+  driveExport,
   type EmitDeps,
   emitAccountsStream,
   emitDeferredStreams,
@@ -54,6 +57,7 @@ import {
   type HydrationSummary,
   hydrationSuccess,
   isNoDataExportMessage,
+  runSingleLadderAttempt,
   shouldParseStatementTitle,
   USAA_RETRYABLE_PATTERN,
 } from "./index.ts";
@@ -132,6 +136,38 @@ function makeHydrationOk(overrides: Partial<HydrationResultSuccess> = {}): Hydra
     content: { pdf_text_sha256: null, pdf_page_count: null },
     ...overrides,
   };
+}
+
+function makeNoExportPage(
+  finalUrl: string,
+  counts: {
+    account_detail_marker_count: number;
+    navigation_marker_count: number;
+    target_count: number;
+    transaction_marker_count: number;
+  }
+): Page {
+  return Object.assign({} as Page, {
+    evaluate() {
+      return Promise.resolve(counts);
+    },
+    goto() {
+      return Promise.resolve(null);
+    },
+    locator() {
+      return {
+        count() {
+          return Promise.resolve(0);
+        },
+        filter() {
+          return this;
+        },
+      };
+    },
+    url() {
+      return finalUrl;
+    },
+  });
 }
 
 function requestedWith(names: readonly string[]): Map<string, StreamScope> {
@@ -471,6 +507,13 @@ test("emitExportFailure: a missing export affordance is reported as a structure-
   const { deps, messages } = makeHarness();
   const diag: DiagnosticInfo = {
     phase: "no_export_affordance",
+    no_export_observation: {
+      account_detail_marker_count: 1,
+      navigation_marker_count: 2,
+      route: "expected",
+      target_count: 0,
+      transaction_marker_count: 1,
+    },
     diag: {
       url: "https://www.usaa.com/my/checking?accountId=ACCT-CHK-0001",
       title: "Checking",
@@ -485,16 +528,150 @@ test("emitExportFailure: a missing export affordance is reported as a structure-
   assert.ok(skip, "SKIP_RESULT must emit when the ladder is exhausted");
   assert.equal(skip.stream, "transactions", "export failure is charged to the transactions stream");
   assert.equal(skip.reason, "export_affordance_missing", "a missing affordance/dialog is a structure-changed outcome");
-  assert.match(skip.message, /no_export_affordance/, "message carries the last diagnostic phase");
-  assert.match(skip.message, /source_structure_changed/, "message names the terminal outcome class");
-  assert.match(skip.message, /page=captured/, "message reports whether page diagnostics were captured");
-  assert.doesNotMatch(skip.message, /accountId=|https?:\/\//, "message omits page URLs and URL identifiers");
-  assert.notEqual(skip.diagnostics, diag, "diagnostic context is sanitized before emission");
-  const emittedDiag = skip.diagnostics as DiagnosticInfo & { outcome: string };
-  assert.equal(emittedDiag.outcome, "source_structure_changed", "outcome discriminator rides on diagnostics");
-  assert.equal(emittedDiag.phase, diag.phase, "diagnostic phase threads through as structured context");
-  assert.equal(emittedDiag.diag?.url, "", "diagnostic URL is redacted before emission");
-  assert.equal(emittedDiag.diag?.title, "", "diagnostic page title is redacted before emission");
+  assert.equal(skip.message, "USAA transaction export affordance was not found on the observed browser surface");
+  const emittedDiag = skip.diagnostics as { browser_surface: Record<string, unknown> };
+  assert.deepEqual(emittedDiag, {
+    browser_surface: {
+      account_detail_marker_count: 1,
+      activity_table_marker_count: 0,
+      dashboard_marker_count: 0,
+      managed_surface: "unknown",
+      navigation_marker_count: 2,
+      parser_count: 0,
+      phase: "no_export_affordance",
+      posture: "recognized",
+      read_count: 1,
+      route: "expected",
+      surface: "usaa_transaction_export",
+      target_count: 0,
+      transaction_marker_count: 1,
+      verified_empty_marker_count: 0,
+      wait_outcome: "not_needed",
+    },
+  });
+  const serialized = JSON.stringify({ message: skip.message, diagnostics: skip.diagnostics });
+  assert.doesNotMatch(serialized, /accountId=|https?:\/\/|Checking|BUTTON|ACCT-CHK-0001/);
+});
+
+test("classifyUsaaNoExportRoute requires both a closed account route and structural marker", () => {
+  assert.equal(classifyUsaaNoExportRoute("https://www.usaa.com/my/checking?accountId=private", true), "expected");
+  assert.equal(classifyUsaaNoExportRoute("https://www.usaa.com/my/checking?accountId=private", false), "unknown");
+  assert.equal(classifyUsaaNoExportRoute("https://www.usaa.com/challenge/step", true), "interstitial");
+  assert.equal(classifyUsaaNoExportRoute("https://www.usaa.com/my/logon", true), "interstitial");
+  assert.equal(classifyUsaaNoExportRoute("https://www.usaa.com/my/dashboard", true), "unknown");
+  assert.equal(classifyUsaaNoExportRoute("https://private.example/my/checking", true), "unknown");
+});
+
+test("driveExport records account, challenge, and unrelated routes through the actual no-export path", async () => {
+  for (const { counts, finalUrl, route } of [
+    {
+      counts: {
+        account_detail_marker_count: 1,
+        navigation_marker_count: 1,
+        target_count: 0,
+        transaction_marker_count: 0,
+      },
+      finalUrl: "https://www.usaa.com/my/checking?accountId=private",
+      route: "expected",
+    },
+    {
+      counts: {
+        account_detail_marker_count: 0,
+        navigation_marker_count: 0,
+        target_count: 0,
+        transaction_marker_count: 0,
+      },
+      finalUrl: "https://www.usaa.com/challenge/step",
+      route: "interstitial",
+    },
+    {
+      counts: {
+        account_detail_marker_count: 0,
+        navigation_marker_count: 0,
+        target_count: 0,
+        transaction_marker_count: 0,
+      },
+      finalUrl: "https://www.usaa.com/my/dashboard",
+      route: "unknown",
+    },
+  ]) {
+    const diagnostics: DiagnosticInfo[] = [];
+    const outcome = await driveExport(makeNoExportPage(finalUrl, counts), "https://www.usaa.com/my/checking", {
+      onDiagnostics: (info) => diagnostics.push(info),
+      settleDelayMs: 0,
+      sinceDate: "2026-01-01",
+      untilDate: "2026-07-16",
+    });
+
+    assert.deepEqual(outcome, { kind: "failed" });
+    assert.deepEqual(diagnostics, [
+      {
+        diag: null,
+        no_export_observation: { ...counts, route },
+        phase: "no_export_affordance",
+      },
+    ]);
+  }
+});
+
+test("runSingleLadderAttempt retains a logon interstitial on the existing re-auth failure outcome", async () => {
+  const { deps, messages } = makeHarness();
+  deps.browserSurface = "managed";
+  deps.reauthenticate = () => Promise.reject(new Error("private reauth failure must not persist"));
+  let sessionDead = false;
+  const outcome = await runSingleLadderAttempt({
+    a: makeAccount(),
+    accountOrdinal: 1,
+    accountTotal: 1,
+    attemptOrdinal: 1,
+    attemptTotal: 1,
+    context: {} as BrowserContext,
+    deps,
+    onDiagnostics() {
+      // The logon redirect must reach re-auth, not the ordinary no-export callback.
+    },
+    onSessionDead() {
+      sessionDead = true;
+    },
+    page: makeNoExportPage("https://www.usaa.com/my/logon", {
+      account_detail_marker_count: 0,
+      navigation_marker_count: 0,
+      target_count: 0,
+      transaction_marker_count: 0,
+    }),
+    sendInteraction: async () => ({ request_id: "test", status: "success", type: "INTERACTION_RESPONSE" }),
+    settleDelayMs: 0,
+    sinceDate: "2026-01-01",
+    todayIso: "2026-07-16",
+  });
+
+  assert.deepEqual(outcome, { kind: "session_dead" });
+  assert.equal(sessionDead, true, "the existing session-dead control flow is preserved");
+  const skip = messages.find(
+    (message): message is Extract<EmittedMessage, { type: "SKIP_RESULT" }> =>
+      message.type === "SKIP_RESULT" && message.reason === "session_dead_reauth_failed"
+  );
+  assert.ok(skip);
+  assert.deepEqual(skip.diagnostics, {
+    browser_surface: {
+      account_detail_marker_count: 0,
+      activity_table_marker_count: 0,
+      dashboard_marker_count: 0,
+      managed_surface: "managed",
+      navigation_marker_count: 0,
+      parser_count: 0,
+      phase: "no_export_affordance",
+      posture: "unexpected",
+      read_count: 1,
+      route: "interstitial",
+      surface: "usaa_transaction_export",
+      target_count: 0,
+      transaction_marker_count: 0,
+      verified_empty_marker_count: 0,
+      wait_outcome: "not_needed",
+    },
+  });
+  assert.doesNotMatch(JSON.stringify(skip), /private reauth|https?:\/\/|accountId/i);
 });
 
 test("emitExportFailure: the dialog-unexpected-shape phase is also a structure-changed outcome", async () => {

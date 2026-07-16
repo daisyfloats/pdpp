@@ -4,6 +4,7 @@
 
 import type { Locator } from "playwright";
 import type { BodyResponseDiagnostics } from "../../src/browser-artifact-response.ts";
+import type { BrowserSurfaceDiagnostic, BrowserSurfaceRoute } from "../../src/browser-surface-diagnostic.ts";
 import type { RecordData } from "../../src/connector-runtime.ts";
 import type { CaptureSession } from "../../src/fixture-capture.ts";
 import type { StatementContentFingerprint } from "../../src/statement-content-fingerprint.ts";
@@ -166,10 +167,21 @@ export interface DownloadDiagnostics {
 
 export interface DiagnosticInfo {
   artifact?: BodyResponseDiagnostics | null;
+  browser_surface?: BrowserSurfaceDiagnostic;
   diag: PageDiagnostics | null;
   download?: DownloadDiagnostics | null;
   error?: string;
+  no_export_observation?: NoExportAffordanceObservation;
   phase: string;
+}
+
+/** Closed facts collected only for the no-export terminal diagnostic. */
+export interface NoExportAffordanceObservation {
+  account_detail_marker_count: number;
+  navigation_marker_count: number;
+  route: BrowserSurfaceRoute;
+  target_count: number;
+  transaction_marker_count: number;
 }
 
 // ─── Statements index rows ───────────────────────────────────────────────
@@ -247,6 +259,8 @@ export interface DriveExportOptions {
   capture?: CaptureSession | null;
   captureLabel?: string;
   onDiagnostics?: (info: DiagnosticInfo) => void;
+  /** Test-only override; production uses the verified account-settle delay. */
+  settleDelayMs?: number;
   sinceDate: string;
   untilDate: string;
 }

@@ -45,6 +45,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseHTML } from "linkedom";
+import { buildBrowserSurfaceDiagnostic } from "../../src/browser-surface-diagnostic.ts";
 import type { EmittedMessage, StreamScope } from "../../src/connector-runtime.ts";
 import { savePlaywrightDownload } from "../../src/playwright-download.ts";
 import { type EmittedRecord, makeRecordingEmit } from "../../src/test-harness.ts";
@@ -674,6 +675,41 @@ test("runCurrentActivity: single account + broken-surface HTML → selectors_pen
   );
 });
 
+test("runCurrentActivity: parser-zero diagnostic is persisted without changing selectors_pending", async () => {
+  const { deps, messages } = makeHarness({
+    requestedStreams: [{ name: "current_activity" }],
+    wantsAccounts: false,
+    wantsBalances: false,
+    wantsStatements: false,
+    wantsTransactions: false,
+  });
+  const surfaceDiagnostic = buildBrowserSurfaceDiagnostic({
+    activityTableMarkerCount: 1,
+    dashboardMarkerCount: 1,
+    kind: "chase_current_activity",
+    managedSurface: "unknown",
+    parserCount: 0,
+    readCount: 2,
+    route: "expected",
+    waitOutcome: "timed_out",
+  });
+  assert.ok(surfaceDiagnostic);
+
+  await runCurrentActivity(deps, "<table></table>", [makeAccount()], surfaceDiagnostic);
+
+  const skip = messages.find(
+    (message): message is Extract<EmittedMessage, { type: "SKIP_RESULT" }> =>
+      message.type === "SKIP_RESULT" && message.stream === "current_activity"
+  );
+  assert.ok(skip);
+  assert.equal(skip.reason, "selectors_pending");
+  assert.deepEqual(
+    (skip.diagnostics as { browser_surface?: unknown }).browser_surface,
+    surfaceDiagnostic,
+    "the durable skip keeps only the shared structural diagnostic"
+  );
+});
+
 const REFERENCE_DATE_ISO = "2026-07-10";
 
 test("snapshotDashboardHtmlForCurrentActivity: parseable HTML on first read is accepted without waiting on the locator", async () => {
@@ -698,6 +734,9 @@ test("snapshotDashboardHtmlForCurrentActivity: parseable HTML on first read is a
     },
     content() {
       return Promise.resolve(readFileSync(join(FIXTURE_DIR, "current-activity-dashboard-overview-real.html"), "utf8"));
+    },
+    url() {
+      return "https://secure.chase.com/web/auth/dashboard#/dashboard/overview";
     },
   };
 
@@ -735,6 +774,9 @@ test("snapshotDashboardHtmlForCurrentActivity: empty first read falls back to th
       secondReadRequested = true;
       return Promise.resolve(readFileSync(join(FIXTURE_DIR, "current-activity-dashboard-overview-real.html"), "utf8"));
     },
+    url() {
+      return "https://secure.chase.com/web/auth/dashboard#/dashboard/overview";
+    },
   };
 
   const snapshot = await snapshotDashboardHtmlForCurrentActivity(page, REFERENCE_DATE_ISO);
@@ -770,12 +812,54 @@ test("snapshotDashboardHtmlForCurrentActivity: rowSurfaceReady is false when the
     content() {
       return Promise.resolve(readFileSync(join(FIXTURE_DIR, "current-activity-download-form-no-rows.html"), "utf8"));
     },
+    url() {
+      return "https://secure.chase.com/web/auth/dashboard#/download-account-activity";
+    },
   };
 
   const snapshot = await snapshotDashboardHtmlForCurrentActivity(page, REFERENCE_DATE_ISO);
 
   assert.equal(snapshot.rowSurfaceReady, false);
   assert.match(snapshot.html, /Download account activity/);
+  assert.equal(
+    snapshot.diagnostic.route,
+    "unknown",
+    "the committed QFX download-form fixture is not the overview route"
+  );
+  assert.equal(snapshot.diagnostic.posture, "unexpected");
+  assert.equal(snapshot.diagnostic.verified_empty_marker_count, 0, "no source-verified empty marker is claimed");
+});
+
+test("snapshotDashboardHtmlForCurrentActivity: a known table with changed rows is parser_zero", async () => {
+  const page = {
+    locator(selector: string) {
+      assert.equal(selector, CHASE_CURRENT_ACTIVITY_ROW_SELECTOR);
+      return {
+        count() {
+          return Promise.resolve(0);
+        },
+        first() {
+          return { waitFor: () => Promise.resolve() };
+        },
+      };
+    },
+    content() {
+      return Promise.resolve(readFileSync(join(FIXTURE_DIR, "current-activity-known-table-parser-zero.html"), "utf8"));
+    },
+    url() {
+      return "https://secure.chase.com/web/auth/dashboard#/dashboard/overview";
+    },
+  };
+
+  const snapshot = await snapshotDashboardHtmlForCurrentActivity(page, REFERENCE_DATE_ISO);
+
+  assert.equal(snapshot.rowSurfaceReady, false);
+  assert.equal(snapshot.diagnostic.route, "expected");
+  assert.equal(snapshot.diagnostic.dashboard_marker_count, 1);
+  assert.equal(snapshot.diagnostic.activity_table_marker_count, 1);
+  assert.equal(snapshot.diagnostic.target_count, 0);
+  assert.equal(snapshot.diagnostic.parser_count, 0);
+  assert.equal(snapshot.diagnostic.posture, "parser_zero");
 });
 
 test("snapshotDashboardHtmlForCurrentActivity: falls through when recent-activity rows never appear", async () => {
@@ -794,6 +878,9 @@ test("snapshotDashboardHtmlForCurrentActivity: falls through when recent-activit
     },
     content() {
       return Promise.resolve(readFileSync(join(FIXTURE_DIR, "current-activity-download-form-no-rows.html"), "utf8"));
+    },
+    url() {
+      return "https://secure.chase.com/web/auth/dashboard#/download-account-activity";
     },
   };
 

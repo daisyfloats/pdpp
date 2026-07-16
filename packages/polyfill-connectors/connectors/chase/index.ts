@@ -39,6 +39,13 @@ import {
   isLikelyPdfResponseBody as isLikelyPdfResponseBodyShared,
 } from "../../src/browser-artifact-response.ts";
 import {
+  type BrowserSurfaceDiagnostic,
+  type BrowserSurfaceManagedState,
+  type BrowserSurfaceWaitOutcome,
+  browserSurfaceManagedState,
+  buildBrowserSurfaceDiagnostic,
+} from "../../src/browser-surface-diagnostic.ts";
+import {
   type BrowserCollectContext,
   buildDetailCoverageMessage,
   type DetailGapMessage,
@@ -124,6 +131,10 @@ const DASHBOARD_ACCOUNT_SELECTOR =
   '[id^="accounts-name-link-button-"][id$="-label"], button[id^="accounts-name-link-button-"], button[data-testid^="accounts-name-link-button-"]';
 export const CHASE_CURRENT_ACTIVITY_ROW_SELECTOR =
   'tr.mds-activity-table__row[data-values], tr[id*="activity" i][data-values]';
+const CHASE_CURRENT_ACTIVITY_TABLE_MARKER_RE = /<table\b[^>]*\bclass=["'][^"']*\bmds-activity-table\b[^"']*["']/giu;
+const CHASE_DASHBOARD_MARKER_RE = /\baccounts-name-link-button-[a-z0-9_-]+\b/giu;
+const CHASE_DASHBOARD_OVERVIEW_PATH = "/web/auth/dashboard";
+const CHASE_DASHBOARD_OVERVIEW_HASH = "#/dashboard/overview";
 export const CHASE_QFX_ACTIVITY_SELECT_SELECTORS = [
   "#downloadActivityOptionId",
   "#select-downloadActivityOptionId",
@@ -155,10 +166,40 @@ interface NoActivityConfirmation {
 interface CurrentActivitySnapshotPage {
   content: () => Promise<string>;
   locator: (selector: string) => {
+    count?: () => Promise<number>;
     first: () => {
       waitFor: (options: { state: "attached"; timeout: number }) => Promise<unknown>;
     };
   };
+  url: () => string;
+}
+
+function countStructuralMarker(html: string, marker: RegExp): number {
+  const matches = html.match(marker);
+  return matches?.length ?? 0;
+}
+
+/** Never retain a final URL: classify the known overview route in memory. */
+export function classifyChaseCurrentActivityRoute(value: string): BrowserSurfaceDiagnostic["route"] {
+  try {
+    const url = new URL(value);
+    if (url.hostname !== "secure.chase.com" || url.pathname !== CHASE_DASHBOARD_OVERVIEW_PATH) {
+      return "unknown";
+    }
+    return url.hash === CHASE_DASHBOARD_OVERVIEW_HASH ? "expected" : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+function chaseCurrentActivityDiagnostic(
+  input: Omit<Parameters<typeof buildBrowserSurfaceDiagnostic>[0], "kind">
+): BrowserSurfaceDiagnostic {
+  const diagnostic = buildBrowserSurfaceDiagnostic({ ...input, kind: "chase_current_activity" });
+  if (!diagnostic) {
+    throw new Error("closed Chase browser-surface diagnostic input was invalid");
+  }
+  return diagnostic;
 }
 
 async function discoverAccounts(page: Page): Promise<ChaseAccount[]> {
@@ -210,22 +251,62 @@ async function discoverAccounts(page: Page): Promise<ChaseAccount[]> {
  */
 export async function snapshotDashboardHtmlForCurrentActivity(
   page: CurrentActivitySnapshotPage,
-  referenceDateIso: string
-): Promise<{ html: string; rowSurfaceReady: boolean }> {
+  referenceDateIso: string,
+  managedSurface: BrowserSurfaceManagedState = "unknown"
+): Promise<{ diagnostic: BrowserSurfaceDiagnostic; html: string; rowSurfaceReady: boolean }> {
   const immediateHtml = await page.content().catch((): string => "");
-  if (parseCurrentActivityDom(immediateHtml, referenceDateIso).length > 0) {
-    return { html: immediateHtml, rowSurfaceReady: true };
+  const immediateParserCount = parseCurrentActivityDom(immediateHtml, referenceDateIso).length;
+  const immediateDashboardMarkerCount = countStructuralMarker(immediateHtml, CHASE_DASHBOARD_MARKER_RE);
+  const immediateTableMarkerCount = countStructuralMarker(immediateHtml, CHASE_CURRENT_ACTIVITY_TABLE_MARKER_RE);
+  const route = classifyChaseCurrentActivityRoute(page.url());
+  if (immediateParserCount > 0) {
+    return {
+      diagnostic: chaseCurrentActivityDiagnostic({
+        activityTableMarkerCount: immediateTableMarkerCount,
+        dashboardMarkerCount: immediateDashboardMarkerCount,
+        managedSurface,
+        parserCount: immediateParserCount,
+        readCount: 1,
+        route,
+        targetCount: immediateParserCount,
+        waitOutcome: "not_needed",
+      }),
+      html: immediateHtml,
+      rowSurfaceReady: true,
+    };
   }
 
+  let waitOutcome: BrowserSurfaceWaitOutcome = "resolved";
   await page
     .locator(CHASE_CURRENT_ACTIVITY_ROW_SELECTOR)
     .first()
     .waitFor({ state: "attached", timeout: DOM_WAIT_MS })
-    .catch((): undefined => undefined);
+    .catch(() => {
+      waitOutcome = "timed_out";
+    });
 
   const html = await page.content().catch((): string => "");
-  const rowSurfaceReady = parseCurrentActivityDom(html, referenceDateIso).length > 0;
-  return { html, rowSurfaceReady };
+  const parserCount = parseCurrentActivityDom(html, referenceDateIso).length;
+  const dashboardMarkerCount = countStructuralMarker(html, CHASE_DASHBOARD_MARKER_RE);
+  const activityTableMarkerCount = countStructuralMarker(html, CHASE_CURRENT_ACTIVITY_TABLE_MARKER_RE);
+  const markerCount = await page
+    .locator(CHASE_CURRENT_ACTIVITY_ROW_SELECTOR)
+    .count?.()
+    ?.catch((): number => 0);
+  return {
+    diagnostic: chaseCurrentActivityDiagnostic({
+      activityTableMarkerCount,
+      dashboardMarkerCount,
+      managedSurface,
+      parserCount,
+      readCount: 2,
+      route: classifyChaseCurrentActivityRoute(page.url()),
+      targetCount: markerCount ?? 0,
+      waitOutcome,
+    }),
+    html,
+    rowSurfaceReady: parserCount > 0,
+  };
 }
 
 // ─── QFX download click-path ──────────────────────────────────────────────
@@ -1989,7 +2070,8 @@ export async function runTransactionsAndBalances(
 export async function runCurrentActivity(
   deps: EmitDeps,
   dashboardHtml: string,
-  filteredAccounts: readonly ChaseAccount[]
+  filteredAccounts: readonly ChaseAccount[],
+  surfaceDiagnostic?: BrowserSurfaceDiagnostic
 ): Promise<void> {
   const fingerprintCursor = deps.currentActivityFingerprintCursor;
   // Build the STATE cursor carrying the per-row fingerprints forward.
@@ -2053,7 +2135,7 @@ export async function runCurrentActivity(
       reason: "selectors_pending",
       message:
         "No parseable current_activity rows found in the Chase dashboard overview DOM; either the dashboard rendered without the recent-activity table or the row markup has drifted — see captured fixture for this run",
-      diagnostics: { account_count: 1 },
+      diagnostics: { account_count: 1, ...(surfaceDiagnostic ? { browser_surface: surfaceDiagnostic } : {}) },
     });
   } else {
     await deps.emit({
@@ -2284,7 +2366,17 @@ if (isMainModule(import.meta.url)) {
       });
     },
     async collect(ctx: BrowserCollectContext): Promise<void> {
-      const { state: startState, requested, page, emit, emitRecord, progress, capture, emittedAt } = ctx;
+      const {
+        state: startState,
+        requested,
+        page,
+        emit,
+        emitRecord,
+        progress,
+        capture,
+        emittedAt,
+        browserSurface,
+      } = ctx;
 
       // State is keyed by stream name at the runtime layer:
       //   { transactions: { per_account: {<id>: {max_seen_date, ...}} } }
@@ -2376,8 +2468,20 @@ if (isMainModule(import.meta.url)) {
         // the bytes here so current_activity can be parsed even when later
         // phases (downloads, statements) leave the page elsewhere.
         const dashboardHtmlForCurrentActivity = deps.wantsCurrentActivity
-          ? await snapshotDashboardHtmlForCurrentActivity(page, deps.emittedAt.slice(0, 10))
-          : { html: "", rowSurfaceReady: false };
+          ? await snapshotDashboardHtmlForCurrentActivity(
+              page,
+              deps.emittedAt.slice(0, 10),
+              browserSurfaceManagedState(browserSurface)
+            )
+          : {
+              diagnostic: chaseCurrentActivityDiagnostic({
+                managedSurface: "unknown",
+                route: "unknown",
+                waitOutcome: "not_needed",
+              }),
+              html: "",
+              rowSurfaceReady: false,
+            };
         if (deps.wantsCurrentActivity && !dashboardHtmlForCurrentActivity.rowSurfaceReady) {
           await progress("Chase dashboard recent-activity rows did not appear before snapshot");
         }
@@ -2403,7 +2507,12 @@ if (isMainModule(import.meta.url)) {
         }
 
         if (deps.wantsCurrentActivity) {
-          await runCurrentActivity(deps, dashboardHtmlForCurrentActivity.html, filteredAccounts);
+          await runCurrentActivity(
+            deps,
+            dashboardHtmlForCurrentActivity.html,
+            filteredAccounts,
+            dashboardHtmlForCurrentActivity.diagnostic
+          );
         }
 
         // Statements: navigate to Statements & Documents, enumerate rows,

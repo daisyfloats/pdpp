@@ -21,7 +21,8 @@
 //   GAP_DIAGNOSTICS_DEPTH_MAX, GAP_DIAGNOSTICS_LIST_MAX, inferRecoveryAction.
 //
 // No back-edge: this module must NOT import runtime/index.js.
-// No browser-surface / neko / CDP / playwright terms.
+// No Playwright/CDP/raw-DOM terms. Closed connector evidence is revalidated
+// here before it can enter the durable spine.
 
 import { redactStderrTail } from "./stderr-redact.ts";
 
@@ -35,6 +36,29 @@ const CONNECTOR_ERROR_MESSAGE_MAX = 500;
 const GAP_DIAGNOSTICS_BYTES_MAX = 8 * 1024;
 const GAP_DIAGNOSTICS_DEPTH_MAX = 6;
 const GAP_DIAGNOSTICS_LIST_MAX = 32;
+const BROWSER_SURFACE_COUNT_MAX = 1_000_000;
+const BROWSER_SURFACE_FIELDS = [
+  "account_detail_marker_count",
+  "activity_table_marker_count",
+  "dashboard_marker_count",
+  "managed_surface",
+  "navigation_marker_count",
+  "parser_count",
+  "phase",
+  "posture",
+  "read_count",
+  "route",
+  "surface",
+  "target_count",
+  "transaction_marker_count",
+  "verified_empty_marker_count",
+  "wait_outcome",
+];
+const BROWSER_SURFACE_KINDS = new Set(["chase_current_activity", "usaa_transaction_export"]);
+const BROWSER_SURFACE_MANAGED_STATES = new Set(["isolated", "legacy_remote", "managed", "unknown"]);
+const BROWSER_SURFACE_POSTURES = new Set(["recognized", "verified_empty", "parser_zero", "unexpected"]);
+const BROWSER_SURFACE_ROUTES = new Set(["expected", "interstitial", "unknown"]);
+const BROWSER_SURFACE_WAITS = new Set(["not_needed", "resolved", "timed_out", "unknown"]);
 
 const GAP_SEVERITIES = new Set(["actionable", "informational", "recoverable", "transient"]);
 const INFORMATIONAL_GAP_REASONS = new Set(["not_available_in_mode", "out_of_scope", "user_disabled"]);
@@ -141,6 +165,10 @@ export function boundGapDiagnostics(value: unknown): Record<string, unknown> | n
   if (value == null || typeof value !== "object" || Array.isArray(value)) {
     return null;
   }
+  if (Object.hasOwn(value, "browser_surface")) {
+    const browserSurface = boundBrowserSurfaceDiagnostic((value as Record<string, unknown>).browser_surface);
+    return browserSurface ? { browser_surface: browserSurface } : null;
+  }
   const projected = projectDiagnosticsNode(value as Record<string, unknown>, 0);
   if (projected == null) {
     return { truncated: true, reason: "depth_overflow" };
@@ -155,6 +183,105 @@ export function boundGapDiagnostics(value: unknown): Record<string, unknown> | n
     return { truncated: true, reason: "size_overflow" };
   }
   return projected as Record<string, unknown>;
+}
+
+/**
+ * The only browser-derived evidence admitted to the spine. Build a fresh
+ * object from a closed schema so sibling diagnostics, extra keys, free text,
+ * route URLs, selector strings, and identifiers cannot survive this boundary.
+ */
+function boundBrowserSurfaceDiagnostic(value: unknown): Record<string, unknown> | null {
+  if (value == null || typeof value !== "object" || Array.isArray(value)) {
+    return null;
+  }
+  const input = value as Record<string, unknown>;
+  const validCategories = [
+    BROWSER_SURFACE_KINDS.has(input.surface as string),
+    BROWSER_SURFACE_MANAGED_STATES.has(input.managed_surface as string),
+    BROWSER_SURFACE_POSTURES.has(input.posture as string),
+    BROWSER_SURFACE_ROUTES.has(input.route as string),
+    BROWSER_SURFACE_WAITS.has(input.wait_outcome as string),
+    isBrowserSurfacePhase(input.surface, input.phase),
+  ].every(Boolean);
+  if (!validCategories) {
+    return null;
+  }
+  for (const field of BROWSER_SURFACE_FIELDS) {
+    if (!Object.hasOwn(input, field)) {
+      return null;
+    }
+  }
+  const countFields = BROWSER_SURFACE_FIELDS.filter((field) => field.endsWith("_count"));
+  if (!countFields.every((field) => isBrowserSurfaceCount(input[field]))) {
+    return null;
+  }
+  if (!hasSurfaceSpecificCounts(input)) {
+    return null;
+  }
+  const posture = deriveBrowserSurfacePosture(input);
+  const output: Record<string, unknown> = {};
+  for (const field of BROWSER_SURFACE_FIELDS) {
+    output[field] = input[field];
+  }
+  output.posture = posture;
+  return output;
+}
+
+/** Reject non-zero fields that belong only to the other connector surface. */
+function hasSurfaceSpecificCounts(input: Record<string, unknown>): boolean {
+  if (input.surface === "chase_current_activity") {
+    return (
+      input.account_detail_marker_count === 0 &&
+      input.navigation_marker_count === 0 &&
+      input.transaction_marker_count === 0
+    );
+  }
+  return (
+    input.activity_table_marker_count === 0 &&
+    input.dashboard_marker_count === 0 &&
+    input.parser_count === 0 &&
+    input.verified_empty_marker_count === 0
+  );
+}
+
+/** Derive durable posture from validated counts; caller-authored posture is not trusted. */
+function deriveBrowserSurfacePosture(
+  input: Record<string, unknown>
+): "recognized" | "verified_empty" | "parser_zero" | "unexpected" {
+  const targetCount = input.target_count as number;
+  if (input.surface === "chase_current_activity") {
+    const parserCount = input.parser_count as number;
+    const emptyMarkerCount = input.verified_empty_marker_count as number;
+    const structuralMarkerCount =
+      (input.dashboard_marker_count as number) + (input.activity_table_marker_count as number);
+    if (parserCount > 0 || targetCount > 0) {
+      return "recognized";
+    }
+    if (emptyMarkerCount > 0) {
+      return "verified_empty";
+    }
+    if (structuralMarkerCount > 0) {
+      return "parser_zero";
+    }
+    return "unexpected";
+  }
+
+  const structuralMarkerCount =
+    (input.account_detail_marker_count as number) +
+    (input.navigation_marker_count as number) +
+    (input.transaction_marker_count as number);
+  return targetCount > 0 || structuralMarkerCount > 0 ? "recognized" : "unexpected";
+}
+
+function isBrowserSurfacePhase(surface: unknown, phase: unknown): boolean {
+  return (
+    (surface === "chase_current_activity" && phase === "final_snapshot") ||
+    (surface === "usaa_transaction_export" && phase === "no_export_affordance")
+  );
+}
+
+function isBrowserSurfaceCount(value: unknown): boolean {
+  return Number.isSafeInteger(value) && (value as number) >= 0 && (value as number) <= BROWSER_SURFACE_COUNT_MAX;
 }
 
 function projectDiagnosticsNode(value: unknown, depth: number): unknown {

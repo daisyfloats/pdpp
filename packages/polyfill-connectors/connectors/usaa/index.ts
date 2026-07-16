@@ -30,6 +30,11 @@ import {
   waitForOptionalBodyResponse,
 } from "../../src/browser-artifact-response.ts";
 import {
+  type BrowserSurfaceManagedState,
+  browserSurfaceManagedState,
+  buildBrowserSurfaceDiagnostic,
+} from "../../src/browser-surface-diagnostic.ts";
+import {
   type BrowserCollectContext,
   type DetailGapMessage,
   type EmittedMessage,
@@ -84,6 +89,7 @@ import type {
   InboxRow,
   IndexRow,
   LocatedExportPage,
+  NoExportAffordanceObservation,
   PageDiagnostics,
   StatementRecord,
   TransactionsPriorState,
@@ -108,6 +114,15 @@ const CSV_HEAD_RE = /date|description|amount|transaction/iu;
 const EXPORT_DIALOG_MESSAGE_SELECTOR =
   '[role="dialog"] [class*="errorMessage"]:not(:empty), [role="dialog"] :text-matches("no transactions|nothing to export", "i")';
 const EXPORT_NO_DATA_RE = /no transactions|nothing to export/iu;
+const USAA_ACCOUNT_DETAIL_ROUTE_RE = /^\/my\/(?:checking|savings|credit-card)(?:\/|$)/u;
+const USAA_INTERSTITIAL_ROUTE_RE =
+  /\/(?:my\/logon|access-management\/oauth2\/member\/authorize|security(?:\/|$)|challenge(?:\/|$))/iu;
+const USAA_ACCOUNT_DETAIL_MARKER_SELECTOR = ".ent-as-utility-bar, .as_credit__utility-bar";
+const USAA_TRANSACTION_MARKER_SELECTOR =
+  'table[aria-label*="transaction" i], [data-testid*="transaction" i], [id*="transaction" i]';
+const USAA_NAVIGATION_MARKER_SELECTOR = 'a[href*="/my/credit-card"], a[role="tab"], [role="tab"]';
+const USAA_EXPORT_AFFORDANCE_SELECTOR =
+  "button.ent-as-utility-bar__item.export, button.as_credit__utility-bar-item.as_credit__export";
 
 // ─── Timing + limits ────────────────────────────────────────────────────
 
@@ -148,9 +163,15 @@ const NON_STATEMENT_TITLE_RE = /(TERMS\b|AGREEMENT\b|NOTICE\b|DISCLOSURE\b|CONDI
 
 /** Per-run dependency bag for the emit-path helpers. */
 export interface EmitDeps {
+  browserSurface?: BrowserSurfaceManagedState;
   capture?: BrowserCollectContext["capture"];
   emit: EmitFn;
   emitRecord: EmitRecordFn;
+  reauthenticate?: (input: {
+    context: BrowserContext;
+    page: Page;
+    sendInteraction: BrowserCollectContext["sendInteraction"];
+  }) => Promise<void>;
 }
 
 /** Aggregate shape from the PDF hydration pass. Exposed so the emit-
@@ -450,9 +471,13 @@ export async function emitExportFailure(
 ): Promise<void> {
   const isCreditCard = CREDIT_CARD_TYPE_RE.test(a.account_type);
   const outcome = classifyExportLadderOutcome(lastDiag);
-  const baseMessage = lastDiag
-    ? `Export ladder exhausted (${outcome}): ${formatDiagnosticInfo(lastDiag)}`
-    : "Export dialog didn't produce a download across all ranges and the source never reported an empty account — outcome unknown (transient pressure or shifted selectors)";
+  const isNoExportAffordance = lastDiag?.phase === "no_export_affordance";
+  let baseMessage = "USAA transaction export affordance was not found on the observed browser surface";
+  if (!isNoExportAffordance) {
+    baseMessage = lastDiag
+      ? `Export ladder exhausted (${outcome}): ${formatDiagnosticInfo(lastDiag)}`
+      : "Export dialog didn't produce a download across all ranges and the source never reported an empty account — outcome unknown (transient pressure or shifted selectors)";
+  }
   const ccSuffix = isCreditCard
     ? ' (credit-card export flow not verified live 2026-04-19 — see design-notes/usaa.md "Fallback path: DOM scrape")'
     : "";
@@ -470,13 +495,16 @@ export async function emitExportFailure(
   } else {
     reason = "export_no_download";
   }
-  const baseDiagnostics = lastDiag ? sanitizeDiagnosticInfo(lastDiag) : null;
+  const noExportDiagnostic = isNoExportAffordance
+    ? noExportAffordanceDiagnostic(lastDiag, deps.browserSurface ?? "unknown")
+    : null;
+  const baseDiagnostics = !isNoExportAffordance && lastDiag ? sanitizeDiagnosticInfo(lastDiag) : null;
   await deps.emit({
     type: "SKIP_RESULT",
     stream: "transactions",
     reason,
     message: `${baseMessage}${ccSuffix}`,
-    diagnostics: { outcome, ...(baseDiagnostics ?? {}) },
+    diagnostics: noExportDiagnostic ? { browser_surface: noExportDiagnostic } : { outcome, ...(baseDiagnostics ?? {}) },
   });
 }
 
@@ -903,6 +931,88 @@ async function findExportAffordance(page: Page): Promise<Locator | null> {
   return null;
 }
 
+/** Classify in memory only; no URL or route fragment reaches durable evidence. */
+export function classifyUsaaNoExportRoute(
+  value: string,
+  hasKnownAccountOrTransactionMarker: boolean
+): NoExportAffordanceObservation["route"] {
+  try {
+    const url = new URL(value);
+    if (url.hostname !== "www.usaa.com") {
+      return "unknown";
+    }
+    if (USAA_INTERSTITIAL_ROUTE_RE.test(url.pathname)) {
+      return "interstitial";
+    }
+    return USAA_ACCOUNT_DETAIL_ROUTE_RE.test(url.pathname) && hasKnownAccountOrTransactionMarker
+      ? "expected"
+      : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+async function captureNoExportAffordanceObservation(page: Page): Promise<NoExportAffordanceObservation> {
+  const counts = await page
+    .evaluate(
+      ({ accountDetail, exportAffordance, navigation, transaction }) => ({
+        account_detail_marker_count: document.querySelectorAll(accountDetail).length,
+        navigation_marker_count: document.querySelectorAll(navigation).length,
+        target_count: document.querySelectorAll(exportAffordance).length,
+        transaction_marker_count: document.querySelectorAll(transaction).length,
+      }),
+      {
+        accountDetail: USAA_ACCOUNT_DETAIL_MARKER_SELECTOR,
+        exportAffordance: USAA_EXPORT_AFFORDANCE_SELECTOR,
+        navigation: USAA_NAVIGATION_MARKER_SELECTOR,
+        transaction: USAA_TRANSACTION_MARKER_SELECTOR,
+      }
+    )
+    .catch(() => ({
+      account_detail_marker_count: 0,
+      navigation_marker_count: 0,
+      target_count: 0,
+      transaction_marker_count: 0,
+    }));
+  const hasKnownAccountOrTransactionMarker =
+    counts.account_detail_marker_count > 0 || counts.transaction_marker_count > 0;
+  return {
+    ...counts,
+    route: classifyUsaaNoExportRoute(page.url(), hasKnownAccountOrTransactionMarker),
+  };
+}
+
+function noExportAffordanceDiagnostic(diag: DiagnosticInfo | null, managedSurface: BrowserSurfaceManagedState) {
+  const observation = diag?.no_export_observation;
+  const diagnostic = buildBrowserSurfaceDiagnostic({
+    accountDetailMarkerCount: observation?.account_detail_marker_count,
+    kind: "usaa_transaction_export",
+    managedSurface,
+    navigationMarkerCount: observation?.navigation_marker_count,
+    parserCount: 0,
+    readCount: 1,
+    route: observation?.route ?? "unknown",
+    targetCount: observation?.target_count,
+    transactionMarkerCount: observation?.transaction_marker_count,
+    verifiedEmptyMarkerCount: 0,
+    waitOutcome: "not_needed",
+  });
+  if (!diagnostic) {
+    throw new Error("closed USAA browser-surface diagnostic input was invalid");
+  }
+  return diagnostic;
+}
+
+class SessionDeadRedirectError extends Error {
+  readonly observation: NoExportAffordanceObservation;
+
+  constructor(observation: NoExportAffordanceObservation) {
+    super("session_dead_redirect_to_logon");
+    this.name = "SessionDeadRedirectError";
+    this.observation = observation;
+  }
+}
+
 function capturePageDiagnostics(page: Page): Promise<PageDiagnostics | null> {
   return page
     .evaluate((): PageDiagnostics => {
@@ -932,7 +1042,11 @@ function capturePageDiagnostics(page: Page): Promise<PageDiagnostics | null> {
     .catch((): PageDiagnostics | null => null);
 }
 
-async function locateExportPage(page: Page, accountUrl: string): Promise<LocatedExportPage | null> {
+async function locateExportPage(
+  page: Page,
+  accountUrl: string,
+  settleDelayMs: number
+): Promise<LocatedExportPage | null> {
   const candidates = [accountUrl];
 
   const seen = new Set<string>();
@@ -949,10 +1063,10 @@ async function locateExportPage(page: Page, accountUrl: string): Promise<Located
     } catch {
       continue;
     }
-    await politeDelay(ACCOUNT_SETTLE_DELAY_MS);
+    await politeDelay(settleDelayMs);
     const finalUrl = page.url();
     if (LOGON_REDIRECT_RE.test(finalUrl)) {
-      throw new Error("session_dead_redirect_to_logon");
+      throw new SessionDeadRedirectError(await captureNoExportAffordanceObservation(page));
     }
     const btn = await findExportAffordance(page);
     if (btn) {
@@ -1252,16 +1366,24 @@ async function submitExportAndAwait(page: Page): Promise<ExportSubmitOutcome> {
   }
 }
 
-async function driveExport(page: Page, accountUrl: string, options: DriveExportOptions): Promise<DriveExportResult> {
+async function noExportAffordanceFailure(page: Page, options: DriveExportOptions): Promise<DriveExportResult> {
+  await captureExportCheckpoint(page, options, "no-export-affordance");
+  if (options.onDiagnostics) {
+    const noExportObservation = await captureNoExportAffordanceObservation(page);
+    options.onDiagnostics({ diag: null, no_export_observation: noExportObservation, phase: "no_export_affordance" });
+  }
+  return { kind: "failed" };
+}
+
+export async function driveExport(
+  page: Page,
+  accountUrl: string,
+  options: DriveExportOptions
+): Promise<DriveExportResult> {
   const { sinceDate, untilDate, onDiagnostics } = options;
-  const located = await locateExportPage(page, accountUrl);
+  const located = await locateExportPage(page, accountUrl, options.settleDelayMs ?? ACCOUNT_SETTLE_DELAY_MS);
   if (!located) {
-    await captureExportCheckpoint(page, options, "no-export-affordance");
-    if (onDiagnostics) {
-      const diag = await capturePageDiagnostics(page);
-      onDiagnostics({ phase: "no_export_affordance", diag });
-    }
-    return { kind: "failed" };
+    return noExportAffordanceFailure(page, options);
   }
 
   const dialogOpen = await openExportDialog(page, located, onDiagnostics);
@@ -1329,7 +1451,8 @@ async function reauthAfterSessionLapse(
   context: BrowserContext,
   page: Page,
   sendInteraction: BrowserCollectContext["sendInteraction"],
-  _accountName: string | null
+  _accountName: string | null,
+  observation?: NoExportAffordanceObservation
 ): Promise<boolean> {
   await deps.emit({
     type: "PROGRESS",
@@ -1337,15 +1460,25 @@ async function reauthAfterSessionLapse(
     message: "Session lapsed during transactions; re-authenticating before retry",
   });
   try {
-    await ensureUsaaSession({ capture: deps.capture ?? null, context, page, sendInteraction });
+    if (deps.reauthenticate) {
+      await deps.reauthenticate({ context, page, sendInteraction });
+    } else {
+      await ensureUsaaSession({ capture: deps.capture ?? null, context, page, sendInteraction });
+    }
     return true;
-  } catch (reauthErr) {
-    const reauthMsg = reauthErr instanceof Error ? reauthErr.message : String(reauthErr);
+  } catch {
+    const diagnostic = observation
+      ? noExportAffordanceDiagnostic(
+          { diag: null, no_export_observation: observation, phase: "no_export_affordance" },
+          deps.browserSurface ?? "unknown"
+        )
+      : null;
     await deps.emit({
       type: "SKIP_RESULT",
       stream: "transactions",
       reason: "session_dead_reauth_failed",
-      message: `USAA session expired mid-run and re-auth failed (${reauthMsg.slice(0, 120)}). Remaining accounts and statements skipped.`,
+      message: "USAA session expired mid-run and re-auth failed. Remaining accounts and statements skipped.",
+      ...(diagnostic ? { diagnostics: { browser_surface: diagnostic } } : {}),
     });
     return false;
   }
@@ -1371,11 +1504,12 @@ interface LadderAttemptArgs {
   onSessionDead: () => void;
   page: Page;
   sendInteraction: BrowserCollectContext["sendInteraction"];
+  settleDelayMs?: number;
   sinceDate: string;
   todayIso: string;
 }
 
-type AttemptOutcome =
+export type AttemptOutcome =
   | { kind: "empty" }
   | { kind: "retry" }
   | { kind: "session_dead" }
@@ -1387,7 +1521,7 @@ function exportCaptureLabel(a: DashboardAccount, sinceDate: string, untilDate: s
 }
 
 /** Run one iteration of the backfill ladder: drive export + translate errors. */
-async function runSingleLadderAttempt({
+export async function runSingleLadderAttempt({
   deps,
   context,
   page,
@@ -1401,6 +1535,7 @@ async function runSingleLadderAttempt({
   todayIso,
   onDiagnostics,
   onSessionDead,
+  settleDelayMs,
 }: LadderAttemptArgs): Promise<AttemptOutcome> {
   await deps.emit({
     type: "PROGRESS",
@@ -1415,21 +1550,22 @@ async function runSingleLadderAttempt({
       capture: deps.capture ?? null,
       captureLabel: exportCaptureLabel(a, sinceDate, todayIso),
       onDiagnostics,
+      ...(settleDelayMs === undefined ? {} : { settleDelayMs }),
     });
     if (exportResult.kind === "artifact") {
       return { kind: "success", csvPath: exportResult.path };
     }
     return exportResult.kind === "empty" ? { kind: "empty" } : { kind: "retry" };
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg === "session_dead_redirect_to_logon") {
-      const ok = await reauthAfterSessionLapse(deps, context, page, sendInteraction, a.name);
+    if (err instanceof SessionDeadRedirectError) {
+      const ok = await reauthAfterSessionLapse(deps, context, page, sendInteraction, a.name, err.observation);
       if (ok) {
         return { kind: "retry" };
       }
       onSessionDead();
       return { kind: "session_dead" };
     }
+    const msg = err instanceof Error ? err.message : String(err);
     await deps.emit({
       type: "SKIP_RESULT",
       stream: "transactions",
@@ -2471,8 +2607,25 @@ if (isMainModule(import.meta.url)) {
       });
     },
     async collect(ctx: BrowserCollectContext): Promise<void> {
-      const { state, requested, context, page, emit, emitRecord, progress, capture, sendInteraction, emittedAt } = ctx;
-      const deps: EmitDeps = { capture, emit, emitRecord };
+      const {
+        state,
+        requested,
+        context,
+        page,
+        emit,
+        emitRecord,
+        progress,
+        capture,
+        sendInteraction,
+        emittedAt,
+        browserSurface,
+      } = ctx;
+      const deps: EmitDeps = {
+        browserSurface: browserSurfaceManagedState(browserSurface),
+        capture,
+        emit,
+        emitRecord,
+      };
 
       // ACCOUNTS — extract from dashboard; emit optionally based on requested.
       await progress("Extracting accounts from dashboard");

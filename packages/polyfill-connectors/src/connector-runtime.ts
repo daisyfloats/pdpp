@@ -143,6 +143,7 @@ interface BaseCollectContext {
 export interface CollectContext extends BaseCollectContext {}
 
 export interface BrowserCollectContext extends BaseCollectContext {
+  browserSurface?: BrowserSurfaceRuntimeKind;
   context: BrowserContext;
   page: Page;
 }
@@ -184,6 +185,13 @@ export type BrowserLaunchSource =
       readonly remoteCdpUrl: string;
     }
   | { readonly kind: "isolated_local" };
+
+/**
+ * Reference-runtime-only launch posture exposed to browser connectors for
+ * privacy-safe structural diagnostics. It intentionally excludes URLs, lease
+ * IDs, profile keys, and browser state; Collection Profile is unaffected.
+ */
+export type BrowserSurfaceRuntimeKind = BrowserLaunchSource["kind"];
 
 /**
  * Mark a named session-establishment phase. Calling this updates the run's
@@ -972,6 +980,7 @@ async function runInBrowser(args: {
   } = args;
   const { context: ctx, release } = await acquireBrowser(browser, name);
   const visibility = resolveBrowserRuntimeVisibility(browser, name);
+  const browserSurface = resolveBrowserLaunchSource(visibility).kind;
   // Prevention layer (Layer A): register a SIGTERM/SIGINT handler that
   // awaits release() before exit. Without this, Docker stop / controller
   // restart kills this child process before the `finally` block below
@@ -1048,7 +1057,7 @@ async function runInBrowser(args: {
     );
     await captureBrowserPage(baseCtx.capture, page, "runtime-session-established");
     await captureBrowserPage(baseCtx.capture, page, "runtime-collect-start");
-    await collect({ ...baseCtx, context: ctx, page, sendInteraction: browserSendInteraction });
+    await collect({ ...baseCtx, browserSurface, context: ctx, page, sendInteraction: browserSendInteraction });
     await captureBrowserPage(baseCtx.capture, page, "runtime-collect-complete");
     // Mark success before the finally so tracer.stop() deletes chunks on a
     // clean run, and capture.finalize() can scrub the raw dir in

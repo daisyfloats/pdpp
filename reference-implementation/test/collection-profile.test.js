@@ -2567,6 +2567,201 @@ rl.on('line', (line) => {
     }
   });
 
+  await t.test('runtime persists only truthful closed Chase and USAA browser-surface evidence', async () => {
+    for (const { browserSurface, expectedSurface } of [
+      {
+        browserSurface: {
+        account_detail_marker_count: 0,
+        activity_table_marker_count: 1,
+        dashboard_marker_count: 1,
+        managed_surface: 'managed',
+        navigation_marker_count: 0,
+        parser_count: 0,
+        phase: 'final_snapshot',
+        posture: 'parser_zero',
+        read_count: 2,
+        route: 'expected',
+        surface: 'chase_current_activity',
+        target_count: 0,
+        transaction_marker_count: 0,
+        verified_empty_marker_count: 0,
+        wait_outcome: 'timed_out',
+        },
+        expectedSurface: {
+          account_detail_marker_count: 0,
+          activity_table_marker_count: 1,
+          dashboard_marker_count: 1,
+          managed_surface: 'managed',
+          navigation_marker_count: 0,
+          parser_count: 0,
+          phase: 'final_snapshot',
+          posture: 'parser_zero',
+          read_count: 2,
+          route: 'expected',
+          surface: 'chase_current_activity',
+          target_count: 0,
+          transaction_marker_count: 0,
+          verified_empty_marker_count: 0,
+          wait_outcome: 'timed_out',
+        },
+      },
+      {
+        browserSurface: {
+        account_detail_marker_count: 1,
+        activity_table_marker_count: 0,
+        dashboard_marker_count: 0,
+        managed_surface: 'managed',
+        navigation_marker_count: 1,
+        parser_count: 0,
+        phase: 'no_export_affordance',
+        posture: 'recognized',
+        read_count: 1,
+        route: 'expected',
+        surface: 'usaa_transaction_export',
+        target_count: 0,
+        transaction_marker_count: 1,
+        verified_empty_marker_count: 0,
+        wait_outcome: 'not_needed',
+        },
+        expectedSurface: {
+          account_detail_marker_count: 1,
+          activity_table_marker_count: 0,
+          dashboard_marker_count: 0,
+          managed_surface: 'managed',
+          navigation_marker_count: 1,
+          parser_count: 0,
+          phase: 'no_export_affordance',
+          posture: 'recognized',
+          read_count: 1,
+          route: 'expected',
+          surface: 'usaa_transaction_export',
+          target_count: 0,
+          transaction_marker_count: 1,
+          verified_empty_marker_count: 0,
+          wait_outcome: 'not_needed',
+        },
+      },
+      {
+        // Exact final-gate false-empty attack: the runtime must derive
+        // unexpected from zero evidence instead of trusting this claim.
+        browserSurface: {
+          account_detail_marker_count: 0,
+          activity_table_marker_count: 0,
+          dashboard_marker_count: 0,
+          managed_surface: 'managed',
+          navigation_marker_count: 0,
+          parser_count: 0,
+          phase: 'final_snapshot',
+          posture: 'verified_empty',
+          read_count: 2,
+          route: 'expected',
+          surface: 'chase_current_activity',
+          target_count: 0,
+          transaction_marker_count: 0,
+          verified_empty_marker_count: 0,
+          wait_outcome: 'timed_out',
+        },
+        expectedSurface: {
+          account_detail_marker_count: 0,
+          activity_table_marker_count: 0,
+          dashboard_marker_count: 0,
+          managed_surface: 'managed',
+          navigation_marker_count: 0,
+          parser_count: 0,
+          phase: 'final_snapshot',
+          posture: 'unexpected',
+          read_count: 2,
+          route: 'expected',
+          surface: 'chase_current_activity',
+          target_count: 0,
+          transaction_marker_count: 0,
+          verified_empty_marker_count: 0,
+          wait_outcome: 'timed_out',
+        },
+      },
+      {
+        // USAA cannot persist Chase-only parser_zero even when a valid
+        // account marker exists; runtime derives recognized instead.
+        browserSurface: {
+          account_detail_marker_count: 1,
+          activity_table_marker_count: 0,
+          dashboard_marker_count: 0,
+          managed_surface: 'managed',
+          navigation_marker_count: 0,
+          parser_count: 0,
+          phase: 'no_export_affordance',
+          posture: 'parser_zero',
+          read_count: 1,
+          route: 'expected',
+          surface: 'usaa_transaction_export',
+          target_count: 0,
+          transaction_marker_count: 0,
+          verified_empty_marker_count: 0,
+          wait_outcome: 'not_needed',
+        },
+        expectedSurface: {
+          account_detail_marker_count: 1,
+          activity_table_marker_count: 0,
+          dashboard_marker_count: 0,
+          managed_surface: 'managed',
+          navigation_marker_count: 0,
+          parser_count: 0,
+          phase: 'no_export_affordance',
+          posture: 'recognized',
+          read_count: 1,
+          route: 'expected',
+          surface: 'usaa_transaction_export',
+          target_count: 0,
+          transaction_marker_count: 0,
+          verified_empty_marker_count: 0,
+          wait_outcome: 'not_needed',
+        },
+      },
+    ]) {
+      const server = await startServer({ quiet: true, asPort: 0, rsPort: 0, dbPath: ':memory:' });
+      const { asPort, rsPort } = server;
+      const { ownerToken, connectorId } = await setupConnector(server, asPort);
+      const asUrl = `http://localhost:${asPort}`;
+      const forbidden = 'https://private.example/alice?accountId=123456 token=secret';
+      const diagnostics = {
+        browser_surface: { ...browserSurface, raw_dom: forbidden },
+        error: forbidden,
+        page_title: 'Alice checking',
+      };
+      const { connectorPath, cleanup } = createTestConnector([
+        { type: 'SKIP_RESULT', stream: 'items', reason: 'export_affordance_missing', message: 'safe constant', diagnostics },
+        { type: 'DONE', status: 'succeeded', records_emitted: 0 },
+      ]);
+
+      try {
+        const result = await runConnector({
+          connectorPath,
+          connectorId,
+          ownerToken,
+          manifest: MINIMAL_MANIFEST,
+          state: null,
+          collectionMode: 'full_refresh',
+          persistState: true,
+          rsUrl: `http://localhost:${rsPort}`,
+          onInteraction: async () => ({}),
+        });
+        const { body: runTimeline } = await fetchJson(`${asUrl}/_ref/runs/${encodeURIComponent(result.run_id)}/timeline`);
+        const skippedEvent = (runTimeline.data || []).find((event) => event.event_type === 'run.stream_skipped');
+        assert.ok(skippedEvent);
+        const expected = { browser_surface: expectedSurface };
+        assert.deepEqual(skippedEvent.data.diagnostics, expected);
+        assert.deepEqual(skippedEvent.data.known_gap.diagnostics, expected);
+        const completedEvent = (runTimeline.data || []).find((event) => event.event_type === 'run.completed');
+        assert.deepEqual(completedEvent.data.known_gaps[0].diagnostics, expected);
+        assert.deepEqual(result.known_gaps[0].diagnostics, expected);
+        assert.doesNotMatch(JSON.stringify({ skippedEvent, completedEvent }), /private\.example|alice|accountId|123456|secret|raw_dom/i);
+      } finally {
+        cleanup();
+        await closeServer(server);
+      }
+    }
+  });
+
   await t.test('runtime replaces oversized SKIP_RESULT.diagnostics with a size_overflow sentinel', async () => {
     const server = await startServer({ quiet: true, asPort: 0, rsPort: 0, dbPath: ':memory:' });
     const { asPort, rsPort } = server;
