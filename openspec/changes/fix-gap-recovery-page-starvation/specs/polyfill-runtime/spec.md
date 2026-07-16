@@ -2,13 +2,15 @@
 
 ### Requirement: The Gmail connector SHALL acknowledge recovery of a served attachment detail gap
 
-When the runtime serves the Gmail connector a pending `attachments` detail gap
-at START, and the connector successfully hydrates and emits the matching
-attachment record during the same run, the connector SHALL emit
-`DETAIL_GAP_RECOVERED` for that gap. A served gap whose attachment is not
-reached this run, or whose attachment hydration fails, SHALL NOT be
-acknowledged as recovered — it SHALL remain on the ordinary `DETAIL_GAP`
-re-emit path so the durable row stays pending.
+When the runtime serves the Gmail connector one or more valid pending
+`attachments` detail gaps at START, those served gaps SHALL become the
+connector's current bounded work unit for this run. The connector SHALL
+recover them before advancing the ordinary historical attachment crawl, and
+the historical crawl/cursor advancement SHALL resume only when no valid
+served attachment gaps are handed to the connector. A served gap whose
+attachment is not reached this run, or whose attachment hydration fails,
+SHALL NOT be acknowledged as recovered — it SHALL remain on the ordinary
+`DETAIL_GAP` re-emit path so the durable row stays pending.
 
 #### Scenario: A served attachment gap is recovered when its attachment hydrates successfully
 
@@ -19,6 +21,26 @@ re-emit path so the durable row stays pending.
   during the run
 - **THEN** the connector SHALL emit `DETAIL_GAP_RECOVERED` with the served
   `gap_id`.
+
+#### Scenario: Served attachment gaps preempt historical backfill while present
+
+- **WHEN** the runtime serves one or more valid pending `attachments` gaps at
+  START
+- **AND** the connector probes those gaps by Gmail `X-GM-MSGID` using
+  `search({ emailId })`, fetches the referenced attachment part, and admits a
+  positional byte-budget prefix that may include one oversized candidate
+- **THEN** the connector SHALL treat the served-gap page as the current
+  bounded work unit for the run
+- **AND** it SHALL still attempt the admitted gaps now
+- **AND** it SHALL emit `DETAIL_GAP_RECOVERED` for each admitted gap whose
+  attachment hydrates successfully
+- **AND** it SHALL leave unadmitted served gaps untouched
+- **AND** the ordinary historical attachment crawl/cursor advancement SHALL
+  resume only on runs where no valid served attachment gaps are handed to the
+  connector
+- **AND** if the historical attachment-backfill cursor is already complete,
+  that completed-cursor state is simply one consequence of this rule
+- **AND** the connector SHALL NOT require a mailbox-wide scan to do so
 
 #### Scenario: A near-miss locator is never recovered
 

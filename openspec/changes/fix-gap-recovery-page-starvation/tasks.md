@@ -15,6 +15,12 @@
 - [x] Recover activating historical attachment backfill when a pending
       attachment detail backlog exists (not only on explicit
       `streamsToBackfill`).
+- [x] Add a Gmail-local served-gap recovery pass that treats valid served
+      attachment gaps as the current bounded work unit, probing Gmail
+      `X-GM-MSGID` via `search({ emailId })`, admitting a positional
+      byte-budget prefix, and leaving unadmitted gaps untouched; when no
+      valid served gaps are handed to the connector, the ordinary
+      historical crawl/cursor advancement resumes.
 - [x] Reconcile the recovered diff against current `main` (typecheck + full
       Gmail connector test suite green).
 

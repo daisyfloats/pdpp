@@ -999,22 +999,9 @@ function deriveAllMailSession(mailbox: MailboxObject, state: Record<string, unkn
 
 // ─── Phase A: metadata collection ───────────────────────────────────────
 
-async function collectMetadata(client: ImapFlow, fetchRange: string): Promise<FetchMessageObject[]> {
-  const metaQuery: ExtendedFetchQuery = {
-    uid: true,
-    envelope: true,
-    internalDate: true,
-    flags: true,
-    size: true,
-    bodyStructure: true,
-    headers: ["list-unsubscribe", "auto-submitted", "references"],
-    source: false,
-    labels: true,
-    threadId: true,
-    emailId: true,
-  };
+async function collectMetadata(client: Pick<ImapFlow, "fetch">, fetchRange: string): Promise<FetchMessageObject[]> {
   const metas: FetchMessageObject[] = [];
-  for await (const m of client.fetch(fetchRange, metaQuery, { uid: true })) {
+  for await (const m of client.fetch(fetchRange, GMAIL_METADATA_FETCH_QUERY, { uid: true })) {
     metas.push(m);
     if (metas.length % FETCH_HEADER_BATCH_PROGRESS === 0) {
       await emit({
@@ -1278,6 +1265,20 @@ export function resolveAttachmentBackfillPageByteBudget(env: NodeJS.ProcessEnv =
   return attachmentBackfillPageByteBudget(Number(value));
 }
 
+const GMAIL_METADATA_FETCH_QUERY: ExtendedFetchQuery = {
+  uid: true,
+  envelope: true,
+  internalDate: true,
+  flags: true,
+  size: true,
+  bodyStructure: true,
+  headers: ["list-unsubscribe", "auto-submitted", "references"],
+  source: false,
+  labels: true,
+  threadId: true,
+  emailId: true,
+};
+
 /**
  * One UID's attachment byte cost, for page-size planning. `attachmentBytes`
  * is precomputed by the caller as: 0 for a UID with no attachments (a
@@ -1292,6 +1293,24 @@ export interface AttachmentBackfillCandidate {
   readonly attachmentBytes: number;
   readonly uid: number;
 }
+
+interface ServedAttachmentRecoveryCandidate {
+  readonly attachment: AttachmentRecord;
+  readonly attachmentBytes: number;
+  readonly gap: DetailGapStartEntry;
+  readonly message: FetchMessageObject;
+  // Positional admission key only: the trim helper only inspects
+  // attachmentBytes, but it is typed against UID-shaped candidates.
+  readonly uid: number;
+}
+
+export interface ServedAttachmentRecoverySummary {
+  admitted: number;
+  recovered: number;
+}
+
+type GmailMessageLookupClient = Pick<ImapFlow, "search" | "fetchOne">;
+type GmailAttachmentBackfillClient = GmailMessageLookupClient & Pick<ImapFlow, "fetch">;
 
 /**
  * Trim a candidate list — MUST already be sorted ascending by UID by the
@@ -1323,6 +1342,290 @@ export function trimAttachmentBackfillPageToByteBudget(
     }
   }
   return { admittedCount, estimatedBytesTotal };
+}
+
+function servedAttachmentDetailGaps(
+  detailGaps: readonly DetailGapStartEntry[] | undefined
+): readonly DetailGapStartEntry[] {
+  if (!Array.isArray(detailGaps) || detailGaps.length === 0) {
+    return [];
+  }
+  return detailGaps.filter((gap) => {
+    if (gap.stream !== "attachments" || gap.status !== "pending") {
+      return false;
+    }
+    const locator = gap.detail_locator;
+    if (!locator || typeof locator !== "object" || Array.isArray(locator)) {
+      return false;
+    }
+    const typedLocator = locator as Record<string, unknown>;
+    return (
+      typedLocator.kind === "gmail.attachment_detail" &&
+      typedLocator.message_id != null &&
+      typedLocator.part_index != null
+    );
+  });
+}
+
+function normalizeGmailAttachmentRecoveryLocator(gap: DetailGapStartEntry): {
+  attachmentId: string | null;
+  messageId: string;
+  partIndex: string;
+} | null {
+  const locator = gap.detail_locator;
+  if (!locator || typeof locator !== "object" || Array.isArray(locator)) {
+    return null;
+  }
+  const typedLocator = locator as Record<string, unknown>;
+  if (typedLocator.kind !== "gmail.attachment_detail") {
+    return null;
+  }
+  const messageId = typedLocator.message_id == null ? "" : String(typedLocator.message_id).trim();
+  const partIndex = typedLocator.part_index == null ? "" : String(typedLocator.part_index).trim();
+  if (!(messageId && partIndex)) {
+    return null;
+  }
+  const attachmentId = typedLocator.attachment_id == null ? null : String(typedLocator.attachment_id).trim() || null;
+  return { attachmentId, messageId, partIndex };
+}
+
+async function fetchGmailMessageByMessageId(
+  client: GmailMessageLookupClient,
+  messageId: string
+): Promise<FetchMessageObject | null> {
+  const uids = await client.search({ emailId: messageId }, { uid: true });
+  if (!uids || uids.length === 0) {
+    return null;
+  }
+  const uid = uids[0];
+  if (uid == null) {
+    return null;
+  }
+  const message = await client.fetchOne(String(uid), GMAIL_METADATA_FETCH_QUERY, { uid: true });
+  return message || null;
+}
+
+async function probeServedAttachmentRecoveryCandidates(
+  client: GmailMessageLookupClient,
+  detailGaps: readonly DetailGapStartEntry[] | undefined
+): Promise<ServedAttachmentRecoveryCandidate[]> {
+  const servedGaps = servedAttachmentDetailGaps(detailGaps);
+  if (servedGaps.length === 0) {
+    return [];
+  }
+  const messageCache = new Map<string, FetchMessageObject | null>();
+  const candidates: ServedAttachmentRecoveryCandidate[] = [];
+  for (const gap of servedGaps) {
+    const locator = normalizeGmailAttachmentRecoveryLocator(gap);
+    if (!locator) {
+      continue;
+    }
+    let message = messageCache.get(locator.messageId);
+    if (message === undefined) {
+      message = await fetchGmailMessageByMessageId(client, locator.messageId);
+      messageCache.set(locator.messageId, message);
+    }
+    if (!message) {
+      continue;
+    }
+    const messageKey = String(message.emailId ?? locator.messageId);
+    const receivedAt = perMessageInternalDateToIso(message.internalDate, nowIso);
+    const attachments = decodeBodystructureForAttachments(message.bodyStructure, messageKey, receivedAt);
+    const normalizedAttachmentKey = normalizeAttachmentRecoveryKey(gap.record_key);
+    if (!normalizedAttachmentKey) {
+      continue;
+    }
+    const attachment = attachments.find((candidate) =>
+      attachmentDetailGapMatches(gap, candidate, normalizedAttachmentKey)
+    );
+    if (!attachment) {
+      continue;
+    }
+    candidates.push({
+      attachment,
+      attachmentBytes:
+        typeof attachment.size_bytes === "number"
+          ? attachment.size_bytes
+          : ATTACHMENT_BACKFILL_UNKNOWN_SIZE_FALLBACK_BYTES,
+      gap,
+      message,
+      uid: candidates.length + 1,
+    });
+  }
+  return candidates;
+}
+
+export async function recoverServedAttachmentGaps(
+  client: GmailMessageLookupClient,
+  deps: {
+    attachmentCoverage?: AttachmentDetailCoverage;
+    detailGaps?: readonly DetailGapStartEntry[] | undefined;
+    emitProtocol: (msg: EmittedMessage) => Promise<void>;
+    emitRecord: EmitRecordFn;
+    hydrateAttachment: HydrateAttachmentFn;
+    recoveredAttachmentGapIds?: Set<string>;
+  }
+): Promise<ServedAttachmentRecoverySummary> {
+  const candidates = await probeServedAttachmentRecoveryCandidates(client, deps.detailGaps);
+  if (candidates.length === 0) {
+    return { admitted: 0, recovered: 0 };
+  }
+  const byteBudget = resolveAttachmentBackfillPageByteBudget();
+  const { admittedCount } = trimAttachmentBackfillPageToByteBudget(candidates, byteBudget);
+  const admittedCandidates = candidates.slice(0, admittedCount);
+  const recoveredAttachmentGapIds = deps.recoveredAttachmentGapIds ?? new Set<string>();
+  let recovered = 0;
+  for (const candidate of admittedCandidates) {
+    const hydrated = await deps.hydrateAttachment(candidate.message, candidate.attachment);
+    if (deps.attachmentCoverage) {
+      recordAttachmentCoverage(deps.attachmentCoverage, hydrated);
+    }
+    const emitted = await deps.emitRecord("attachments", { ...hydrated });
+    if (!emitted || hydrated.hydration_status !== "hydrated") {
+      continue;
+    }
+    const recoveredGaps = findRecoveredAttachmentDetailGaps(deps.detailGaps, hydrated, recoveredAttachmentGapIds);
+    for (const gap of recoveredGaps) {
+      recoveredAttachmentGapIds.add(gap.gap_id);
+      await deps.emitProtocol({
+        type: "DETAIL_GAP_RECOVERED",
+        reference_only: true,
+        gap_id: gap.gap_id,
+        record_key: hydrated.id,
+        stream: "attachments",
+      });
+      recovered += 1;
+    }
+  }
+  return { admitted: admittedCandidates.length, recovered };
+}
+
+export async function runAttachmentBackfillAndRecoveryPass(args: {
+  allMail: ListResponse;
+  attachmentBackfillRequested: boolean;
+  attachmentCoverage: AttachmentDetailCoverage | undefined;
+  client: GmailAttachmentBackfillClient;
+  deps: AllMailDeps;
+  fetchBodiesBound: FetchBodiesFn;
+  hydrateAttachment: HydrateAttachmentFn;
+  emit: (msg: EmittedMessage) => Promise<void>;
+  recoveredAttachmentGapIds: Set<string>;
+  session: AllMailSession;
+}): Promise<void> {
+  if (!args.attachmentBackfillRequested) {
+    return;
+  }
+
+  const servedAttachmentRecoveryRequested = servedAttachmentDetailGaps(args.deps.detailGaps).length > 0;
+  if (servedAttachmentRecoveryRequested) {
+    const recoverySummary = await recoverServedAttachmentGaps(args.client, {
+      ...(args.attachmentCoverage ? { attachmentCoverage: args.attachmentCoverage } : {}),
+      detailGaps: args.deps.detailGaps,
+      emitProtocol: args.emit,
+      emitRecord: args.deps.emitRecord,
+      hydrateAttachment: args.hydrateAttachment,
+      recoveredAttachmentGapIds: args.recoveredAttachmentGapIds,
+    });
+    await args.emit({
+      type: "PROGRESS",
+      stream: "attachments",
+      message: `Gmail served attachment-gap recovery summary: admitted=${recoverySummary.admitted} recovered=${recoverySummary.recovered}`,
+      count: recoverySummary.recovered,
+      total: recoverySummary.admitted,
+    });
+    return;
+  }
+
+  const attachmentBackfillRange = selectAttachmentBackfillFetchRange({
+    ...args.session,
+    maxWindowUids: resolveAttachmentBackfillWindowUids(),
+  });
+  if (attachmentBackfillRange) {
+    // Probe metadata (cheap: envelope + BODYSTRUCTURE, no body/attachment
+    // bytes transferred) across the coarse range to learn each UID's known
+    // attachment byte cost, then trim to a byte-cost-bounded page. The
+    // durable cursor below only advances to the trimmed page's end UID,
+    // not the coarse range's end — so a page that stops well short of the
+    // coarse ceiling still commits correctly and the next run picks up
+    // where this page left off.
+    const probeMetas = await collectMetadata(args.client, attachmentBackfillRange);
+    const byteBudget = resolveAttachmentBackfillPageByteBudget();
+    const { backfillMetas, backfillWindowEndUid } = planAttachmentBackfillPage(
+      probeMetas,
+      byteBudget,
+      Number(attachmentBackfillRange.split(":")[1])
+    );
+    await args.emit({
+      type: "PROGRESS",
+      stream: "attachments",
+      message: `Backfilling historical attachment UIDs (${attachmentBackfillRange.split(":")[0]}:${backfillWindowEndUid}) from ${args.allMail.path}, byte budget ${byteBudget}`,
+    });
+    const backfillSummary = createAttachmentBackfillSummary();
+    await emitMessagesPass(
+      {
+        ...(args.attachmentCoverage ? { attachmentCoverage: args.attachmentCoverage } : {}),
+        emitProtocol: emit,
+        emitProgress: (m) => emit({ ...m, stream: "attachments" }),
+        emitRecord: async (stream, data, keyField): Promise<boolean> => {
+          const emitted = await args.deps.emitRecord(stream, data, keyField);
+          if (stream === "attachments" && emitted === true) {
+            addAttachmentBackfillRecordToSummary(backfillSummary, data);
+          }
+          return emitted === true;
+        },
+        fetchBodies: args.fetchBodiesBound,
+        hydrateAttachment: args.hydrateAttachment,
+        recoveredAttachmentGapIds: args.recoveredAttachmentGapIds,
+        nowIso,
+        requested: new Map([["attachments", { name: "attachments" }]]),
+        timeRange: args.deps.requested.get("attachments")?.time_range,
+        wantBodies: false,
+        wantMessages: false,
+      },
+      backfillMetas
+    );
+    await args.emit({
+      type: "PROGRESS",
+      stream: "attachments",
+      message: `Gmail attachment backfill summary: ${formatAttachmentBackfillSummary(backfillSummary)}`,
+      count: backfillSummary.hydrated,
+      total:
+        backfillSummary.hydrated +
+        backfillSummary.too_large +
+        backfillSummary.failed +
+        backfillSummary.unavailable_skipped,
+    });
+    await args.emit({
+      type: "STATE",
+      stream: "attachments",
+      cursor: {
+        all_mail: {
+          uidvalidity: args.session.uidvalidityNum,
+          backfilled_through_uid: backfillWindowEndUid,
+          completed_at: backfillWindowEndUid >= Math.max(0, args.session.priorUidnext - 1) ? nowIso() : null,
+        },
+      },
+    });
+  } else {
+    await args.emit({
+      type: "PROGRESS",
+      stream: "attachments",
+      message: `Gmail attachment backfill summary: ${formatAttachmentBackfillSummary(createAttachmentBackfillSummary())}`,
+      count: 0,
+      total: 0,
+    });
+    await args.emit({
+      type: "STATE",
+      stream: "attachments",
+      cursor: {
+        all_mail: {
+          uidvalidity: args.session.uidvalidityNum,
+          backfilled_through_uid: Math.max(0, args.session.priorUidnext - 1),
+          completed_at: nowIso(),
+        },
+      },
+    });
+  }
 }
 
 /**
@@ -1772,6 +2075,7 @@ async function runAllMailPasses(
     detailGaps: deps.detailGaps,
     streamsToBackfill: deps.streamsToBackfill,
   });
+  const servedAttachmentRecoveryRequested = servedAttachmentDetailGaps(deps.detailGaps).length > 0;
   await emit({
     type: "PROGRESS",
     message: `Fetching ${session.fullResync ? "all" : "new"} messages (${fetchRange}) from ${allMail.path}`,
@@ -1840,7 +2144,8 @@ async function runAllMailPasses(
   // report considered-vs-hydrated for every attachment this run attempted.
   // Only when `attachments` is in scope — otherwise no hydration attempts run
   // and there is no denominator to report.
-  const wantsAttachments = deps.requested.has("attachments") || attachmentBackfillRequested;
+  const wantsAttachments =
+    deps.requested.has("attachments") || attachmentBackfillRequested || servedAttachmentRecoveryRequested;
   const attachmentCoverage = wantsAttachments ? makeAttachmentDetailCoverage() : undefined;
   const recoveredAttachmentGapIds = new Set<string>();
   const perMessageDeps: PerMessageDeps = {
@@ -1859,101 +2164,18 @@ async function runAllMailPasses(
   };
   await emitMessagesPass(perMessageDeps, metas);
 
-  if (attachmentBackfillRequested) {
-    // Coarse UID-range ceiling (a large safety cap, not the unit of
-    // completed work — see trimAttachmentBackfillPageToByteBudget below for
-    // the actual byte-cost-bounded page).
-    const attachmentBackfillRange = selectAttachmentBackfillFetchRange({
-      ...session,
-      maxWindowUids: resolveAttachmentBackfillWindowUids(),
-    });
-    if (attachmentBackfillRange) {
-      // Probe metadata (cheap: envelope + BODYSTRUCTURE, no body/attachment
-      // bytes transferred) across the coarse range to learn each UID's known
-      // attachment byte cost, then trim to a byte-cost-bounded page. The
-      // durable cursor below only advances to the trimmed page's end UID,
-      // not the coarse range's end — so a page that stops well short of the
-      // coarse ceiling still commits correctly and the next run picks up
-      // where this page left off.
-      const probeMetas = await collectMetadata(client, attachmentBackfillRange);
-      const byteBudget = resolveAttachmentBackfillPageByteBudget();
-      const { backfillMetas, backfillWindowEndUid } = planAttachmentBackfillPage(
-        probeMetas,
-        byteBudget,
-        Number(attachmentBackfillRange.split(":")[1])
-      );
-      await emit({
-        type: "PROGRESS",
-        stream: "attachments",
-        message: `Backfilling historical attachment UIDs (${attachmentBackfillRange.split(":")[0]}:${backfillWindowEndUid}) from ${allMail.path}, byte budget ${byteBudget}`,
-      });
-      const backfillSummary = createAttachmentBackfillSummary();
-      await emitMessagesPass(
-        {
-          ...(attachmentCoverage ? { attachmentCoverage } : {}),
-          emitProtocol: emit,
-          emitProgress: (m) => emit({ ...m, stream: "attachments" }),
-          emitRecord: async (stream, data, keyField): Promise<boolean> => {
-            const emitted = await deps.emitRecord(stream, data, keyField);
-            if (stream === "attachments" && emitted === true) {
-              addAttachmentBackfillRecordToSummary(backfillSummary, data);
-            }
-            return emitted === true;
-          },
-          fetchBodies: fetchBodiesBound,
-          hydrateAttachment,
-          recoveredAttachmentGapIds,
-          nowIso,
-          requested: new Map([["attachments", { name: "attachments" }]]),
-          timeRange: deps.requested.get("attachments")?.time_range,
-          wantBodies: false,
-          wantMessages: false,
-        },
-        backfillMetas
-      );
-      await emit({
-        type: "PROGRESS",
-        stream: "attachments",
-        message: `Gmail attachment backfill summary: ${formatAttachmentBackfillSummary(backfillSummary)}`,
-        count: backfillSummary.hydrated,
-        total:
-          backfillSummary.hydrated +
-          backfillSummary.too_large +
-          backfillSummary.failed +
-          backfillSummary.unavailable_skipped,
-      });
-      await emit({
-        type: "STATE",
-        stream: "attachments",
-        cursor: {
-          all_mail: {
-            uidvalidity: session.uidvalidityNum,
-            backfilled_through_uid: backfillWindowEndUid,
-            completed_at: backfillWindowEndUid >= Math.max(0, session.priorUidnext - 1) ? nowIso() : null,
-          },
-        },
-      });
-    } else {
-      await emit({
-        type: "PROGRESS",
-        stream: "attachments",
-        message: `Gmail attachment backfill summary: ${formatAttachmentBackfillSummary(createAttachmentBackfillSummary())}`,
-        count: 0,
-        total: 0,
-      });
-      await emit({
-        type: "STATE",
-        stream: "attachments",
-        cursor: {
-          all_mail: {
-            uidvalidity: session.uidvalidityNum,
-            backfilled_through_uid: Math.max(0, session.priorUidnext - 1),
-            completed_at: nowIso(),
-          },
-        },
-      });
-    }
-  }
+  await runAttachmentBackfillAndRecoveryPass({
+    allMail,
+    attachmentBackfillRequested,
+    attachmentCoverage,
+    client,
+    deps,
+    emit,
+    fetchBodiesBound,
+    hydrateAttachment,
+    recoveredAttachmentGapIds,
+    session,
+  });
 
   // Emit the per-run attachments coverage report after every attachments
   // record (primary pass + historical backfill) has settled and before the

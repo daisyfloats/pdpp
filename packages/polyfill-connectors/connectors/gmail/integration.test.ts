@@ -31,7 +31,13 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
 import { mock, test } from "node:test";
-import type { FetchMessageObject, MessageEnvelopeObject, MessageStructureObject } from "imapflow";
+import type {
+  FetchMessageObject,
+  ImapFlow,
+  ListResponse,
+  MessageEnvelopeObject,
+  MessageStructureObject,
+} from "imapflow";
 import type { DetailGapStartEntry } from "../../src/connector-runtime.ts";
 import { buildDetailCoverageMessage } from "../../src/connector-runtime.ts";
 import { runtimeBlobUploadAvailable } from "../../src/reference-blob-uploader.ts";
@@ -59,12 +65,14 @@ import {
   type PerMessageDeps,
   processMessage,
   recordAttachmentCoverage,
+  recoverServedAttachmentGaps,
   redactEmailForProgress,
   resolveAttachmentBackfillPageByteBudget,
   resolveAttachmentBackfillWindowUids,
   resolveGmailAddressFromEnv,
   resolveGmailPasswordFromEnv,
   resolveMaxAttachmentBytes,
+  runAttachmentBackfillAndRecoveryPass,
   selectAllMailFetchRange,
   selectAttachmentBackfillFetchRange,
   shouldBackfillAttachments,
@@ -75,6 +83,7 @@ import type { AttachmentRecord, ProgressMessage, StreamRequest } from "./types.t
 
 interface RecordingHarness {
   deps: PerMessageDeps;
+  emit: ReturnType<typeof makeRecordingEmit>["emit"];
   emitted: EmittedRecord[];
   events: RecordedEvent[];
   progress: ProgressMessage[];
@@ -138,6 +147,7 @@ function makeHarness(overrides: HarnessOverrides = {}): RecordingHarness {
     wantMessages: overrides.wantMessages ?? true,
   };
   return {
+    emit: harness.emit,
     deps,
     emitted: harness.emitted,
     events: harness.events,
@@ -167,6 +177,49 @@ function makeAttachmentMsg(): FetchMessageObject {
   return makeMsg({
     bodyStructure,
   });
+}
+
+function makeServedRecoveryMsg(): FetchMessageObject {
+  const bodyStructure: MessageStructureObject = {
+    childNodes: [
+      {
+        type: "application/pdf",
+        disposition: "attachment",
+        dispositionParameters: { filename: "oversized.pdf" },
+        encoding: "base64",
+        size: 2 * 1024 * 1024,
+      },
+      {
+        type: "application/pdf",
+        disposition: "attachment",
+        dispositionParameters: { filename: "small.pdf" },
+        encoding: "base64",
+        size: 16,
+      },
+    ],
+    type: "multipart/mixed",
+  };
+  return makeMsg({
+    bodyStructure,
+    emailId: "gmmsgid-recovery",
+    threadId: "gmthrid-recovery",
+    uid: 321,
+  });
+}
+
+function makeAllMailMailbox(): ListResponse {
+  return {
+    delimiter: "/",
+    flags: new Set(["\\All"]),
+    listed: true,
+    name: "All Mail",
+    path: "[Gmail]/All Mail",
+    pathAsListed: "[Gmail]/All Mail",
+    parent: ["[Gmail]"],
+    parentPath: "[Gmail]",
+    specialUse: "\\All",
+    subscribed: true,
+  };
 }
 
 function blobRefBlobId(record: EmittedRecord | undefined): string | null {
@@ -896,6 +949,235 @@ test("selectAttachmentBackfillFetchRange: interrupted windows replay until the d
       attachmentBackfill: { backfilled_through_uid: 150, uidvalidity: 123 },
     }),
     "151:200"
+  );
+});
+
+test("recoverServedAttachmentGaps: a completed historical cursor still drains a served-gap prefix without scanning the mailbox", async () => {
+  assert.equal(
+    selectAttachmentBackfillFetchRange({
+      attachmentBackfill: { backfilled_through_uid: 499, uidvalidity: 123 },
+      priorUidnext: 500,
+    }),
+    null,
+    "the historical attachment cursor is already complete"
+  );
+
+  const oversizedGap: DetailGapStartEntry = {
+    gap_id: "gap-served-oversized",
+    reference_only: true,
+    status: "pending",
+    stream: "attachments",
+    record_key: "gmmsgid-recovery:1",
+    detail_locator: {
+      kind: "gmail.attachment_detail",
+      attachment_id: "gmmsgid-recovery:1",
+      message_id: "gmmsgid-recovery",
+      part_index: "1",
+    },
+  };
+  const admittedGap: DetailGapStartEntry = {
+    gap_id: "gap-served-admitted",
+    reference_only: true,
+    status: "pending",
+    stream: "attachments",
+    record_key: "gmmsgid-recovery:2",
+    detail_locator: {
+      kind: "gmail.attachment_detail",
+      attachment_id: "gmmsgid-recovery:2",
+      message_id: "gmmsgid-recovery",
+      part_index: "2",
+    },
+  };
+  const attachmentCoverage = makeAttachmentDetailCoverage();
+  const recoveryMessage = makeServedRecoveryMsg();
+  const search = mock.fn((query: { emailId?: string }) => {
+    assert.equal(query.emailId, "gmmsgid-recovery");
+    return Promise.resolve([recoveryMessage.uid ?? 321]);
+  });
+  const fetchOne = mock.fn((range: string) => {
+    assert.equal(range, "321");
+    return Promise.resolve(recoveryMessage);
+  });
+  const client: Pick<ImapFlow, "search" | "fetchOne"> = { search, fetchOne };
+  const hydrateAttachmentMock = mock.fn((_msg: FetchMessageObject, attachment: AttachmentRecord) =>
+    Promise.resolve({
+      ...attachment,
+      blob_ref: {
+        blob_id: `blob-${attachment.id}`,
+        mime_type: attachment.content_type ?? "application/octet-stream",
+        sha256: `sha-${attachment.id}`,
+        size_bytes: attachment.size_bytes ?? 0,
+      },
+      content_sha256: `sha-${attachment.id}`,
+      content_type: attachment.content_type,
+      hydration_error: null,
+      hydration_status: "hydrated" as const,
+      size_bytes: attachment.size_bytes,
+    })
+  );
+  const harness = makeHarness({
+    attachmentCoverage,
+    detailGaps: [oversizedGap, admittedGap],
+    hydrateAttachment: hydrateAttachmentMock as HydrateAttachmentFn,
+    requested: makeRequested(["attachments"]),
+    wantBodies: false,
+    wantMessages: false,
+  });
+  const recoveredAttachmentGapIds = harness.deps.recoveredAttachmentGapIds ?? new Set<string>();
+
+  const summary = await recoverServedAttachmentGaps(client, {
+    attachmentCoverage,
+    detailGaps: [oversizedGap, admittedGap],
+    emitProtocol: harness.deps.emitProtocol,
+    emitRecord: harness.deps.emitRecord,
+    hydrateAttachment: hydrateAttachmentMock as HydrateAttachmentFn,
+    recoveredAttachmentGapIds,
+  });
+
+  assert.equal(search.mock.callCount(), 1, "the recovery pass should search the message only once");
+  assert.equal(fetchOne.mock.callCount(), 1, "the recovery pass should fetch the message only once");
+  assert.equal(summary.admitted, 1, "the positional prefix should admit only the oversized first gap");
+  assert.equal(summary.recovered, 1, "the admitted gap should recover");
+  assert.equal(hydrateAttachmentMock.mock.callCount(), 1, "the unadmitted gap must remain untouched");
+
+  const recovered = harness.protocolMessages.filter((msg) => msg.type === "DETAIL_GAP_RECOVERED");
+  assert.deepEqual(
+    recovered.map((msg) => (msg as { gap_id?: string }).gap_id),
+    ["gap-served-oversized"],
+    "only the admitted served gap should be acknowledged as recovered"
+  );
+
+  const coverage = buildAttachmentDetailCoverageMessage(attachmentCoverage);
+  assert.equal(coverage.considered, 1, "only the admitted gap should count toward considered");
+  assert.equal(coverage.covered, 1, "the admitted gap hydrated successfully");
+  assert.deepEqual(coverage.required_keys, ["gmmsgid-recovery:1"]);
+  assert.equal(coverage.gap_keys, undefined, "no retryable gap should be recorded for the recovered attachment");
+
+  const attachments = harness.emitted.filter((record) => record.stream === "attachments");
+  assert.equal(attachments.length, 1, "the unadmitted gap must not emit an attachment record");
+  assert.equal(attachments[0]?.data.id, "gmmsgid-recovery:1");
+});
+
+test("runAttachmentBackfillAndRecoveryPass: served gaps preempt historical attachment backfill and keep the cursor unchanged", async () => {
+  const allMail = makeAllMailMailbox();
+  const recoveryMessage = makeServedRecoveryMsg();
+  const runHarness = makeRecordingEmit();
+  const search = mock.fn((query: { emailId?: string }) => {
+    assert.equal(query.emailId, "gmmsgid-recovery");
+    return Promise.resolve([recoveryMessage.uid ?? 321]);
+  });
+  const fetchOne = mock.fn((range: string) => {
+    assert.equal(range, "321");
+    return Promise.resolve(recoveryMessage);
+  });
+  const fetch = mock.fn(
+    () =>
+      ({
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+        next() {
+          return Promise.reject(new Error("historical backfill must not run when served gaps exist"));
+        },
+        return() {
+          return Promise.resolve({ done: true, value: undefined }) as Promise<IteratorResult<FetchMessageObject>>;
+        },
+        throw(error: unknown) {
+          return Promise.reject(error) as Promise<IteratorResult<FetchMessageObject>>;
+        },
+      }) as AsyncIterableIterator<FetchMessageObject>
+  );
+  const client: Pick<ImapFlow, "fetch" | "fetchOne" | "search"> = { fetch, fetchOne, search };
+  const attachmentCoverage = makeAttachmentDetailCoverage();
+  const hydrateAttachmentMock = mock.fn((_msg: FetchMessageObject, attachment: AttachmentRecord) =>
+    Promise.resolve({
+      ...attachment,
+      blob_ref: {
+        blob_id: `blob-${attachment.id}`,
+        mime_type: attachment.content_type ?? "application/octet-stream",
+        sha256: `sha-${attachment.id}`,
+        size_bytes: attachment.size_bytes ?? 0,
+      },
+      content_sha256: `sha-${attachment.id}`,
+      content_type: attachment.content_type,
+      hydration_error: null,
+      hydration_status: "hydrated" as const,
+      size_bytes: attachment.size_bytes,
+    })
+  );
+  const servedGap: DetailGapStartEntry = {
+    gap_id: "gap-served-old",
+    reference_only: true,
+    status: "pending",
+    stream: "attachments",
+    record_key: "gmmsgid-recovery:1",
+    detail_locator: {
+      kind: "gmail.attachment_detail",
+      attachment_id: "gmmsgid-recovery:1",
+      message_id: "gmmsgid-recovery",
+      part_index: "1",
+    },
+  };
+
+  await runAttachmentBackfillAndRecoveryPass({
+    allMail,
+    attachmentBackfillRequested: true,
+    attachmentCoverage,
+    client,
+    deps: {
+      detailGaps: [servedGap],
+      emitRecord: mock.fn(() => Promise.resolve(true)),
+      emittedAt: FROZEN_NOW,
+      requested: makeRequested(["attachments"]),
+      streamsToBackfill: [],
+    },
+    emit: runHarness.emit,
+    fetchBodiesBound: mock.fn(() => Promise.reject(new Error("historical body fetch must not run"))),
+    hydrateAttachment: hydrateAttachmentMock as HydrateAttachmentFn,
+    recoveredAttachmentGapIds: new Set<string>(),
+    session: {
+      attachmentBackfill: { backfilled_through_uid: 250, uidvalidity: 123 },
+      fullResync: false,
+      highestModseqCursor: null,
+      priorModseq: null,
+      priorUidnext: 500,
+      uidnext: 600,
+      uidvalidityNum: 123,
+    },
+  });
+
+  assert.equal(search.mock.callCount(), 1, "served-gap recovery should use X-GM-MSGID lookup");
+  assert.equal(fetchOne.mock.callCount(), 1, "served-gap recovery should fetch exactly one message");
+  assert.equal(fetch.mock.callCount(), 0, "historical attachment backfill must not run in the served-gap branch");
+  assert.equal(hydrateAttachmentMock.mock.callCount(), 1, "the served attachment should be attempted now");
+
+  const attachmentCoverageMessage = buildAttachmentDetailCoverageMessage(attachmentCoverage);
+  assert.equal(attachmentCoverageMessage.considered, 1);
+  assert.equal(attachmentCoverageMessage.covered, 1);
+  const recovered = runHarness.protocolMessages.filter((msg) => msg.type === "DETAIL_GAP_RECOVERED");
+  assert.deepEqual(
+    recovered.map((msg) => (msg as { gap_id?: string }).gap_id),
+    ["gap-served-old"],
+    "the served gap should recover now"
+  );
+  assert.ok(
+    runHarness.protocolMessages.some((msg) => msg.type === "PROGRESS" && msg.stream === "attachments"),
+    "the served-gap branch should emit its own recovery progress"
+  );
+  assert.equal(
+    runHarness.protocolMessages.some((msg) => msg.type === "STATE" && msg.stream === "attachments"),
+    false,
+    "the served-gap branch must not advance the historical attachment cursor"
+  );
+  assert.equal(
+    runHarness.protocolMessages.some(
+      (msg) =>
+        msg.type === "PROGRESS" &&
+        msg.stream === "attachments" &&
+        msg.message.includes("Backfilling historical attachment UIDs")
+    ),
+    false,
+    "the historical byte-budget page must not run in the served-gap branch"
   );
 });
 
