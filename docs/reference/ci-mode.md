@@ -18,7 +18,11 @@ pnpm ci:mode:local
 pnpm ci:signoff -- --description "Local gate passed; GitHub Actions unavailable"
 ```
 
-`pnpm ci:signoff` posts a successful commit status for the current pushed `HEAD`. It fails if the worktree has uncommitted changes or the branch has unpushed commits unless `--force` is passed.
+`pnpm ci:signoff` posts a successful commit status for the current pushed `HEAD`. It fails if the worktree has uncommitted changes or the branch has unpushed commits — there is no dirty-tree override. If `--sha` is given it must equal `HEAD`; `ci:signoff` refuses to post a status for a commit whose code it did not just test, so a stale or mismatched SHA fails closed instead of silently signing off unverified code.
+
+Before posting, `ci:signoff` diffs `HEAD` against `--base` (default `origin/main`) and, if that diff touches `packages/polyfill-connectors/` OR the gate's own implementation (`scripts/ci-mode.mjs`, `scripts/ci-mode.test.mjs`, `package.json`, or the connector-conformance test files themselves), runs the connector-conformance test files (`stream-evidence-strategy-manifest.test.ts`, `coverage-policy-manifest-honesty.test.ts`, `connector-conformance.test.ts`) itself and fails closed if they do not pass. This is a real gate, not a reminder or an opt-in: it closes the gap left by `.github/workflows/polyfill-connectors.yml` being explicitly non-blocking (see that file's header), so a scaffolded or dishonest connector manifest cannot be skipped by forgetting to run the suite locally. There is no bypass flag — if the diff cannot be computed at all (missing `base` ref, shallow clone), `ci:signoff` fails outright rather than silently skipping the gate.
+
+If the diff touches the gate's own implementation, `ci:signoff` ALSO runs `ci:mode:test` — a change to the gate itself must run both the connector-conformance suite (to prove the gate's own logic still enforces what it claims) and its own unit tests, not just one or the other. A change to the gate cannot weaken its own enforcement without proving the weakened version still passes both.
 
 ## When to use local mode
 

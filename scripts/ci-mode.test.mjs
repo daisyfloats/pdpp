@@ -1,8 +1,17 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import {
+  changeTouchesCiGateSelf,
+  changeTouchesConnectorSurface,
+  ciModeSelfTestRequired,
+  connectorGateRequired,
   detectCiMode,
   getRequiredStatusContexts,
   HOSTED_CONTEXT,
@@ -10,6 +19,8 @@ import {
   rulesetWithRequiredStatusContexts,
   workflowUpdatesForMode,
 } from './ci-mode.mjs';
+
+const CI_MODE_SCRIPT = fileURLToPath(new URL('./ci-mode.mjs', import.meta.url));
 
 function fixtureRuleset() {
   return {
@@ -154,6 +165,118 @@ test('workflowUpdatesForMode enables non-active managed workflows in hosted mode
       },
     ]
   );
+});
+
+test('changeTouchesConnectorSurface flags any packages/polyfill-connectors/ path', () => {
+  assert.equal(changeTouchesConnectorSurface(['packages/polyfill-connectors/manifests/gmail.json']), true);
+  assert.equal(changeTouchesConnectorSurface(['reference-implementation/server/ref-control.ts']), false);
+  assert.equal(changeTouchesConnectorSurface([]), false);
+  assert.equal(
+    changeTouchesConnectorSurface([
+      'docs/reference/ci-mode.md',
+      'packages/polyfill-connectors/src/connector-conformance-roster.ts',
+    ]),
+    true
+  );
+});
+
+test('connectorGateRequired is required when the connector surface is touched', () => {
+  assert.equal(connectorGateRequired(['packages/polyfill-connectors/connectors/gmail/index.ts']), true);
+  assert.equal(connectorGateRequired(['CONTRIBUTING.md']), false);
+  assert.equal(connectorGateRequired([]), false);
+});
+
+test('connectorGateRequired is ALSO required when only the gate itself changed (no connector-surface path)', () => {
+  // scripts/ci-mode.mjs is CI_GATE_SELF_PATHS, not CONNECTOR_SURFACE_PATH_PREFIXES —
+  // a naive `changeTouchesConnectorSurface`-only check would miss this. A change
+  // to the gate must prove the conformance suite it runs still passes, not just
+  // that ci:mode:test passes.
+  assert.equal(connectorGateRequired(['scripts/ci-mode.mjs']), true);
+  assert.equal(connectorGateRequired(['scripts/ci-mode.test.mjs']), true);
+  assert.equal(connectorGateRequired(['package.json']), true);
+});
+
+test('changeTouchesCiGateSelf flags the gate script, its test file, and package.json', () => {
+  assert.equal(changeTouchesCiGateSelf(['scripts/ci-mode.mjs']), true);
+  assert.equal(changeTouchesCiGateSelf(['scripts/ci-mode.test.mjs']), true);
+  assert.equal(changeTouchesCiGateSelf(['package.json']), true);
+  assert.equal(changeTouchesCiGateSelf(['scripts/other-script.mjs']), false);
+  assert.equal(changeTouchesCiGateSelf(['packages/polyfill-connectors/package.json']), false);
+  assert.equal(changeTouchesCiGateSelf([]), false);
+});
+
+test('ciModeSelfTestRequired mirrors changeTouchesCiGateSelf', () => {
+  assert.equal(ciModeSelfTestRequired(['scripts/ci-mode.mjs']), true);
+  assert.equal(ciModeSelfTestRequired(['CONTRIBUTING.md']), false);
+});
+
+/**
+ * Build an isolated temp git repo containing only the files signoff's
+ * pre-flight checks need (this script, so `main` can run; a real bare
+ * "origin" remote so isCleanAndPushed's @{push} + --base origin/main both
+ * resolve honestly instead of faking a ref). Never touches the real repo's
+ * git state — no stash, no shared worktree risk.
+ */
+function initSignoffFixtureRepo() {
+  const root = mkdtempSync(join(tmpdir(), 'ci-mode-signoff-test-'));
+  const bareDir = join(root, 'origin.git');
+  const dir = join(root, 'work');
+  execFileSync('git', ['init', '--bare', '--quiet', bareDir]);
+  const run = (args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' });
+  execFileSync('git', ['clone', '--quiet', bareDir, dir], { stdio: ['ignore', 'ignore', 'ignore'] });
+  run(['config', 'user.email', 'test@example.invalid']);
+  run(['config', 'user.name', 'ci-mode test']);
+  run(['checkout', '-b', 'main', '--quiet']);
+  writeFileSync(join(dir, 'README.md'), 'fixture\n');
+  run(['add', 'README.md']);
+  run(['commit', '--quiet', '-m', 'initial']);
+  run(['push', '--quiet', '-u', 'origin', 'main']);
+  return { dir, root, run };
+}
+
+function cleanupSignoffFixtureRepo({ root }) {
+  rmSync(root, { recursive: true, force: true });
+}
+
+function runSignoffCli(dir, args) {
+  return execFileSync('node', [CI_MODE_SCRIPT, 'signoff', ...args], {
+    cwd: dir,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+}
+
+test('signoff CLI rejects a dirty worktree before any gh call', () => {
+  const fixture = initSignoffFixtureRepo();
+  try {
+    writeFileSync(join(fixture.dir, 'README.md'), 'dirty\n');
+    assert.throws(() => runSignoffCli(fixture.dir, []), /uncommitted or unpushed changes/);
+  } finally {
+    cleanupSignoffFixtureRepo(fixture);
+  }
+});
+
+test('signoff CLI rejects --sha that does not match HEAD', () => {
+  const fixture = initSignoffFixtureRepo();
+  try {
+    const firstSha = fixture.run(['rev-parse', 'HEAD']).trim();
+    writeFileSync(join(fixture.dir, 'other.txt'), 'x\n');
+    fixture.run(['add', 'other.txt']);
+    fixture.run(['commit', '--quiet', '-m', 'second']);
+    fixture.run(['push', '--quiet']);
+    assert.throws(() => runSignoffCli(fixture.dir, ['--sha', firstSha]), /does not match HEAD/);
+  } finally {
+    cleanupSignoffFixtureRepo(fixture);
+  }
+});
+
+test('signoff CLI fails closed when --base cannot be resolved', () => {
+  const fixture = initSignoffFixtureRepo();
+  try {
+    assert.throws(() => runSignoffCli(fixture.dir, ['--base', 'origin/does-not-exist']));
+  } finally {
+    cleanupSignoffFixtureRepo(fixture);
+  }
 });
 
 test('workflowUpdatesForMode reports missing managed workflows', () => {

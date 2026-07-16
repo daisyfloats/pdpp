@@ -187,6 +187,51 @@ test('validateConnectorManifest rejects invalid stream evidence declarations whe
   );
 });
 
+// Presence is a build-time-only guardrail (stream-evidence-strategy-manifest.test.ts,
+// gated by the local ci:signoff connector-conformance run), not a write-time
+// registerConnector() check — an unconditional presence check at registration
+// broke 80+ existing minimal test/legacy manifests that never declared these
+// fields. See docs/reference/ci-mode.md.
+test('validateConnectorManifest accepts a stream missing coverage_strategy or freshness_strategy', () => {
+  assert.doesNotThrow(() => validateConnectorManifest(manifestWithStream({})));
+});
+
+test('validateConnectorManifest rejects a required stream with an accepted-coverage policy', () => {
+  assert.throws(
+    () =>
+      validateConnectorManifest(
+        manifestWithStream({
+          coverage_policy: 'deferred',
+          coverage_strategy: 'full_inventory',
+          freshness_strategy: 'manual_as_of',
+        }),
+      ),
+    /is contradictory with required: absent \(defaults true\)/,
+  );
+  assert.throws(
+    () =>
+      validateConnectorManifest(
+        manifestWithStream({
+          coverage_policy: 'unavailable',
+          coverage_strategy: 'full_inventory',
+          freshness_strategy: 'manual_as_of',
+          required: true,
+        }),
+      ),
+    /is contradictory with required: true/,
+  );
+  assert.doesNotThrow(() =>
+    validateConnectorManifest(
+      manifestWithStream({
+        coverage_policy: 'deferred',
+        coverage_strategy: 'full_inventory',
+        freshness_strategy: 'manual_as_of',
+        required: false,
+      }),
+    ),
+  );
+});
+
 // A parent list stream `items` plus a co-emitted child declaring its checkpoint
 // parent via `state_stream: 'items'` — the Slack reactions / Gmail message_bodies
 // shape. `state_stream` is a checkpoint-parent declaration valid only with the

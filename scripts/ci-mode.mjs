@@ -16,6 +16,38 @@ export const MANAGED_WORKFLOW_PATHS = [
   '.github/workflows/semantic-release.yml',
 ];
 
+// Path prefixes whose change makes the connector-conformance gate (below)
+// part of the local signoff gate. `.github/workflows/polyfill-connectors.yml`
+// runs the full suite these tests belong to on every PR but is explicitly
+// non-blocking (see its file header) — this closes the resulting merge-gate
+// gap for local-mode signoff without touching hosted CI.
+//
+// Also includes this gate's OWN implementation (this file, its test file,
+// and the connector-conformance test files it runs) plus package.json (where
+// the gate's scripts are wired) — a change to the gate itself must exercise
+// the gate, so it cannot be weakened without proving the weakened version
+// still passes ci:mode:test and the connector-conformance run.
+export const CONNECTOR_SURFACE_PATH_PREFIXES = ['packages/polyfill-connectors/'];
+export const CI_GATE_SELF_PATHS = ['scripts/ci-mode.mjs', 'scripts/ci-mode.test.mjs', 'package.json'];
+
+// The specific, fast, deterministic tests that catch a scaffolded/dishonest
+// connector manifest — not the full polyfill-connectors package suite (which
+// also runs slow browser/integration connector tests unrelated to this gate).
+// Paths are relative to packages/polyfill-connectors.
+export const CONNECTOR_CONFORMANCE_TEST_FILES = [
+  'src/stream-evidence-strategy-manifest.test.ts',
+  'src/coverage-policy-manifest-honesty.test.ts',
+  'src/connector-conformance.test.ts',
+];
+
+export function changeTouchesConnectorSurface(changedFiles) {
+  return changedFiles.some((path) => CONNECTOR_SURFACE_PATH_PREFIXES.some((prefix) => path.startsWith(prefix)));
+}
+
+export function changeTouchesCiGateSelf(changedFiles) {
+  return changedFiles.some((path) => CI_GATE_SELF_PATHS.includes(path));
+}
+
 const modeContexts = {
   hosted: [HOSTED_CONTEXT],
   local: [LOCAL_CONTEXT],
@@ -26,7 +58,7 @@ function usage() {
   node scripts/ci-mode.mjs status
   node scripts/ci-mode.mjs hosted
   node scripts/ci-mode.mjs local
-  node scripts/ci-mode.mjs signoff [--sha <sha>] [--description <text>] [--target-url <url>] [--force]
+  node scripts/ci-mode.mjs signoff [--sha <sha>] [--description <text>] [--target-url <url>] [--base <ref>]
 
 Modes:
   hosted   Require the GitHub Actions check: ${HOSTED_CONTEXT}
@@ -34,7 +66,19 @@ Modes:
 
 The script updates only the repository ruleset required-status-check contexts
 and the managed GitHub Actions workflow states. It preserves the existing
-pull-request, deletion, and non-fast-forward rules.`;
+pull-request, deletion, and non-fast-forward rules.
+
+signoff always tests the exact commit it signs: the worktree must be clean
+and pushed (there is no --force / dirty-tree override), and --sha, if given,
+must equal HEAD — signoff refuses to post a status for a commit whose code
+it did not just test. It diffs HEAD against --base (default origin/main);
+if that diff touches packages/polyfill-connectors/ or this gate's own
+implementation (${CI_GATE_SELF_PATHS.join(', ')} or the connector-conformance
+test files), it runs the connector-conformance suite
+(${CONNECTOR_CONFORMANCE_TEST_FILES.join(', ')}) and, for a gate-self change,
+also runs ci:mode:test — failing closed if either does not pass. There is no
+opt-out: if the diff cannot be computed (missing base ref, shallow clone),
+signoff fails outright rather than silently skipping the gate.`;
 }
 
 function run(command, args, options = {}) {
@@ -259,11 +303,23 @@ function isCleanAndPushed() {
   return git(['log', '@{push}..']) === '';
 }
 
+/**
+ * List of files changed since `base` diverged from `HEAD`. Throws (fails
+ * closed) rather than returning a fallback when the diff cannot be computed
+ * — a shallow clone or missing `base` ref must not be silently treated as
+ * "nothing changed."
+ */
+function changedFilesAgainstBase(base) {
+  const mergeBase = git(['merge-base', base, 'HEAD']);
+  const diff = git(['diff', '--name-only', `${mergeBase}..HEAD`]);
+  return diff ? diff.split('\n').filter(Boolean) : [];
+}
+
 function parseSignoffArgs(args) {
   const out = {
+    base: 'origin/main',
     context: LOCAL_CONTEXT,
     description: 'Local reference-implementation gate signed off',
-    force: false,
     sha: null,
     targetUrl: null,
   };
@@ -272,12 +328,12 @@ function parseSignoffArgs(args) {
     if (arg === '--') {
       continue;
     }
-    if (arg === '--context') {
+    if (arg === '--base') {
+      out.base = args[++i];
+    } else if (arg === '--context') {
       out.context = args[++i];
     } else if (arg === '--description') {
       out.description = args[++i];
-    } else if (arg === '--force') {
-      out.force = true;
     } else if (arg === '--sha') {
       out.sha = args[++i];
     } else if (arg === '--target-url') {
@@ -292,12 +348,63 @@ function parseSignoffArgs(args) {
   return out;
 }
 
+/**
+ * Decide whether the connector-conformance gate must pass before this
+ * signoff can post success. Required when the connector surface changed OR
+ * when the gate's own implementation changed — a change to
+ * scripts/ci-mode.mjs itself must prove the conformance suite it runs still
+ * passes, not just that ci:mode:test passes. There is no opt-out: a caller
+ * that cannot determine what changed (e.g. `changedFilesAgainstBase` threw)
+ * must treat the gate as required, not skip it.
+ */
+export function connectorGateRequired(changedFiles) {
+  return changeTouchesConnectorSurface(changedFiles) || changeTouchesCiGateSelf(changedFiles);
+}
+
+/**
+ * Decide whether ci:mode:test must pass before this signoff can post
+ * success — required whenever the gate's own implementation changed, so a
+ * weakened gate cannot sign itself off without exercising its own tests.
+ */
+export function ciModeSelfTestRequired(changedFiles) {
+  return changeTouchesCiGateSelf(changedFiles);
+}
+
+function runConnectorConformanceGate() {
+  console.log('packages/polyfill-connectors (or this gate) changed — running the connector-conformance gate...');
+  execFileSync(
+    'node',
+    ['--test', '--test-timeout=30000', '--import', 'tsx', ...CONNECTOR_CONFORMANCE_TEST_FILES],
+    { cwd: 'packages/polyfill-connectors', stdio: 'inherit' }
+  );
+}
+
+function runCiModeSelfTest() {
+  console.log('this gate changed — running ci:mode:test...');
+  execFileSync('node', ['--test', 'scripts/ci-mode.test.mjs'], { stdio: 'inherit' });
+}
+
 function signoff(args) {
   const options = parseSignoffArgs(args);
-  if (!options.force && !isCleanAndPushed()) {
-    throw new Error('repository has uncommitted or unpushed changes; rerun with --force only for an explicit override');
+  if (!isCleanAndPushed()) {
+    throw new Error(
+      'repository has uncommitted or unpushed changes; signoff always tests and signs the exact pushed HEAD, so there is no dirty-tree override'
+    );
   }
-  const sha = options.sha || git(['rev-parse', 'HEAD']);
+  const headSha = git(['rev-parse', 'HEAD']);
+  if (options.sha && options.sha !== headSha) {
+    throw new Error(
+      `--sha ${options.sha} does not match HEAD ${headSha}; signoff can only post a status for the commit it just tested`
+    );
+  }
+  const sha = headSha;
+  const changedFiles = changedFilesAgainstBase(options.base);
+  if (connectorGateRequired(changedFiles)) {
+    runConnectorConformanceGate();
+  }
+  if (ciModeSelfTestRequired(changedFiles)) {
+    runCiModeSelfTest();
+  }
   const body = {
     context: options.context,
     description: options.description,

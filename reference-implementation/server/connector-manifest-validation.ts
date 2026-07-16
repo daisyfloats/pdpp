@@ -825,6 +825,12 @@ function validateStreamStateStreamDeclaration(
   }
 }
 
+// Coverage policies that declare the manifest author's accepted-absence claim
+// for a stream (anything other than the `collect` default). Mirrors
+// packages/polyfill-connectors/src/coverage-policy-manifest-honesty.test.ts's
+// `ACCEPTED_COVERAGE_POLICIES`.
+const ACCEPTED_COVERAGE_POLICIES = new Set(["deferred", "inventory_only", "unavailable", "unsupported"]);
+
 export function validateStreamEvidenceDeclarations(
   stream: Record<string, unknown>,
   code: string,
@@ -834,6 +840,34 @@ export function validateStreamEvidenceDeclarations(
   if (stream.coverage_policy !== undefined && !STREAM_COVERAGE_POLICIES.has(stream.coverage_policy as string)) {
     throw invalidConnectorManifest(
       `Stream '${streamName}' coverage_policy must be one of: collect, deferred, inventory_only, unavailable, unsupported`,
+      code
+    );
+  }
+  // A required stream (required !== false, the default) combined with an
+  // accepted-absence coverage_policy is a contradictory manifest: the stream
+  // is simultaneously load-bearing and accepted-absent. Mirrors
+  // coverage-policy-manifest-honesty.test.ts's "accepted-coverage policy must
+  // not combine with required: true" build-time check, so a scaffold cannot
+  // register this contradiction merely by skipping that build-time test.
+  // Unconditional and safe for legacy/third-party manifests: no manifest
+  // authored before this check existed could have legitimately depended on
+  // declaring a stream both load-bearing AND accepted-absent — that
+  // combination was always a logical contradiction, not a valid historical
+  // shape. This differs from a presence requirement (see "Design Notes:
+  // rejected approaches" in
+  // openspec/changes/harden-connector-green-default-boundary/proposal.md for
+  // why unconditional coverage_strategy/freshness_strategy presence was
+  // rejected as a write-time check: it broke registration for 80+ existing
+  // minimal test/legacy manifests that never declared those fields).
+  if (
+    typeof stream.coverage_policy === "string" &&
+    ACCEPTED_COVERAGE_POLICIES.has(stream.coverage_policy) &&
+    stream.required !== false
+  ) {
+    throw invalidConnectorManifest(
+      `Stream '${streamName}' coverage_policy "${stream.coverage_policy}" is contradictory with required: ${
+        stream.required === undefined ? "absent (defaults true)" : String(stream.required)
+      } — a stream cannot be both load-bearing and accepted-absent. Add "required": false or change coverage_policy to "collect".`,
       code
     );
   }
