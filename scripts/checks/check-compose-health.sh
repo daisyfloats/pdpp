@@ -48,10 +48,11 @@ reference_block = reference.group(1)
 required = [
     "SLACKDUMP_BIN: ${SLACKDUMP_BIN:-/opt/pdpp-tools/slackdump/slackdump}",
     "${PDPP_DOCKER_SLACKDUMP_DIR:-./packages/polyfill-connectors/.pdpp-tools/slackdump}:/opt/pdpp-tools/slackdump:ro",
+    "PDPP_GMAIL_ATTACHMENT_BACKFILL_PAGE_BYTES: ${PDPP_GMAIL_ATTACHMENT_BACKFILL_PAGE_BYTES:-}",
 ]
 for needle in required:
     if needle not in reference_block:
-        print(f"check-compose-health: missing Slack external-tool Docker wiring: {needle}", file=sys.stderr)
+        print(f"check-compose-health: missing required reference service wiring: {needle}", file=sys.stderr)
         sys.exit(1)
 PY
 
