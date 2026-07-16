@@ -55,8 +55,8 @@ import { runConnector } from "./index.js";
 import {
   classifyRecoveryGap,
   filterFreshPressureRows,
-  resolveRecoveryAdmission,
   type RecoveryAdmissionDenialReason,
+  resolveRecoveryAdmission,
 } from "./recovery-decision.ts";
 import type { RequiredAction } from "./rendered-verdict.ts";
 import {
@@ -586,6 +586,13 @@ export interface Controller {
   markNeedsHuman(connectorId: string, options?: ConnectorInstanceOptions): void;
   promoteBrowserSurfaceLeasesAfterBoot(): Promise<void>;
   reconcileBrowserSurfaceLeasesAfterBoot(): Promise<void>;
+  respondToInteraction(runId: string, input?: RunInteractionResponseInput): RunInteractionAck;
+  runNow(connectorId: string, options?: RunNowOptions): Promise<RunNowResult>;
+  setScheduleEnabled(
+    connectorId: string,
+    enabled: boolean,
+    options?: ConnectorInstanceOptions
+  ): Promise<ScheduleApi | null>;
   /**
    * Independent periodic sweep for the managed browser-surface lease
    * lifecycle: reconciles surfaces against the allocator, expires +
@@ -595,13 +602,6 @@ export interface Controller {
    * `server/index.js`'s owned sweep timer.
    */
   sweepBrowserSurfaceLeases(): Promise<void>;
-  respondToInteraction(runId: string, input?: RunInteractionResponseInput): RunInteractionAck;
-  runNow(connectorId: string, options?: RunNowOptions): Promise<RunNowResult>;
-  setScheduleEnabled(
-    connectorId: string,
-    enabled: boolean,
-    options?: ConnectorInstanceOptions
-  ): Promise<ScheduleApi | null>;
   upsertSchedule(
     connectorId: string,
     input: ConnectorSchedulePatch,
@@ -1137,8 +1137,8 @@ interface PendingDetailGapRow {
   readonly connector_id?: string | null;
   readonly connector_instance_id?: string | null;
   readonly detail_class?: string | null;
-  readonly last_error?: { readonly class?: unknown } | null;
   readonly last_attempt_at?: string | null;
+  readonly last_error?: { readonly class?: unknown } | null;
   readonly next_attempt_after?: string | null;
   readonly reason?: string | null;
   readonly status?: string | null;
@@ -2102,8 +2102,19 @@ export function createController(opts: ControllerOptions = {}): Controller {
     return Promise.resolve(schedulerStore.listActiveRuns());
   }
 
-  async function persistActiveRun(record: PersistedActiveRun): Promise<void> {
-    await schedulerStore.upsertActiveRun(record);
+  function getPersistedActiveRun(connectorInstanceId: string): Promise<PersistedActiveRun | null> {
+    return Promise.resolve(
+      typeof schedulerStore.getActiveRun === "function"
+        ? schedulerStore.getActiveRun(connectorInstanceId)
+        : Promise.resolve(schedulerStore.listActiveRuns()).then((rows) => {
+            const found = rows.find((row) => (row.connector_instance_id ?? row.connector_id) === connectorInstanceId);
+            return found ?? null;
+          })
+    );
+  }
+
+  async function persistActiveRun(record: PersistedActiveRun): Promise<boolean> {
+    return await schedulerStore.upsertActiveRun(record);
   }
 
   async function clearPersistedActiveRun(connectorInstanceId: string, runId: string): Promise<void> {
@@ -2604,7 +2615,6 @@ export function createController(opts: ControllerOptions = {}): Controller {
   }
 
   async function registerActiveRunBookkeeping(input: {
-    readonly browserSurfaceLease: BrowserSurfaceLease | null;
     readonly connectorId: string;
     readonly connectorInstanceId: string;
     readonly key: string;
@@ -2612,47 +2622,40 @@ export function createController(opts: ControllerOptions = {}): Controller {
     readonly startedAt: string;
     readonly traceContext: SpineTraceContext;
   }): Promise<string | null> {
-    try {
-      // Advance the fencing token for this connector_instance. Any previously
-      // admitted run that somehow outlived reclaim (SIGTERM slow-exit, watchdog
-      // mid-write race) is now stale by generation and its commit is refused.
-      const prevGeneration = runGenerations.get(input.key) ?? 0;
-      const newGeneration = prevGeneration + 1;
-      runGenerations.set(input.key, newGeneration);
-      await persistActiveRun({
-        connector_instance_id: input.connectorInstanceId,
-        connector_id: input.connectorId,
-        run_id: input.runId,
-        run_generation: newGeneration,
-        trace_id: input.traceContext.trace_id,
-        scenario_id: input.traceContext.scenario_id,
-        started_at: input.startedAt,
+    // Advance the fencing token only after the durable gate accepts the row.
+    // That keeps a rejected admission from mutating generation state and
+    // ensures a stale runner cannot clear a newer row.
+    const prevGeneration = runGenerations.get(input.key) ?? 0;
+    const newGeneration = prevGeneration + 1;
+    const inserted = await persistActiveRun({
+      connector_instance_id: input.connectorInstanceId,
+      connector_id: input.connectorId,
+      run_id: input.runId,
+      run_generation: newGeneration,
+      trace_id: input.traceContext.trace_id,
+      scenario_id: input.traceContext.scenario_id,
+      started_at: input.startedAt,
+    });
+    if (inserted === false) {
+      throw new ControllerError(`Connector already has an active run: ${input.runId}`, "run_already_active", {
+        runId: input.runId,
       });
-      activeRuns.set(input.key, {
-        connector_id: input.connectorId,
-        connector_instance_id: input.connectorInstanceId,
-        run_id: input.runId,
-        run_generation: newGeneration,
-        trace_id: input.traceContext.trace_id,
-        started_at: input.startedAt,
-      });
-      activeRunTraceContexts.set(input.runId, input.traceContext);
-      activeRunInteractions.set(input.runId, {
-        connector_id: input.connectorId,
-        pending: null,
-      });
-      return mintStreamingRegistrationNonce(input.runId);
-    } catch (err) {
-      if (input.browserSurfaceLease) {
-        await browserSurface.releaseLease(
-          input.browserSurfaceLease,
-          input.connectorId,
-          input.runId,
-          input.traceContext
-        );
-      }
-      throw err;
     }
+    runGenerations.set(input.key, newGeneration);
+    activeRuns.set(input.key, {
+      connector_id: input.connectorId,
+      connector_instance_id: input.connectorInstanceId,
+      run_id: input.runId,
+      run_generation: newGeneration,
+      trace_id: input.traceContext.trace_id,
+      started_at: input.startedAt,
+    });
+    activeRunTraceContexts.set(input.runId, input.traceContext);
+    activeRunInteractions.set(input.runId, {
+      connector_id: input.connectorId,
+      pending: null,
+    });
+    return mintStreamingRegistrationNonce(input.runId);
   }
 
   function clearStreamingNonceForRun(runId: string): void {
@@ -2757,6 +2760,16 @@ export function createController(opts: ControllerOptions = {}): Controller {
     }
   }
 
+  async function assertNoConflictingDurableActiveRun(connectorInstanceId: string): Promise<void> {
+    const existing = await getPersistedActiveRun(connectorInstanceId);
+    if (!existing) {
+      return;
+    }
+    throw new ControllerError(`Connector already has an active run: ${existing.run_id}`, "run_already_active", {
+      runId: existing.run_id,
+    });
+  }
+
   // Collect the connector's pending source-pressure gaps for the requested
   // connection instance, projected into the shape the cooldown computation reads.
   async function collectPendingPressureGaps(
@@ -2769,8 +2782,9 @@ export function createController(opts: ControllerOptions = {}): Controller {
     const pendingPressureRows = pendingGapRows
       .filter((row) => (row.connector_instance_id || connectorId) === connectorInstanceId)
       .filter((row) => typeof row.reason === "string" && SOURCE_PRESSURE_GAP_REASONS.has(row.reason));
-    return filterFreshPressureRows(pendingPressureRows, Date.now())
-      .map((row) => projectPendingPressureGap(row, row.reason as string));
+    return filterFreshPressureRows(pendingPressureRows, Date.now()).map((row) =>
+      projectPendingPressureGap(row, row.reason as string)
+    );
   }
 
   function countResolvedDetailGaps(result: Awaited<ReturnType<RunConnectorFn>> | undefined): number {
@@ -2806,10 +2820,7 @@ export function createController(opts: ControllerOptions = {}): Controller {
         recoveryHint && typeof recoveryHint === "object" && !Array.isArray(recoveryHint)
           ? (recoveryHint as { action?: unknown }).action
           : recoveryHint;
-      return (
-        entry.kind === "detail_gap" &&
-        (entry.reason === "quarantined" || action === "not_retriable")
-      );
+      return entry.kind === "detail_gap" && (entry.reason === "quarantined" || action === "not_retriable");
     }).length;
   }
 
@@ -2952,6 +2963,7 @@ export function createController(opts: ControllerOptions = {}): Controller {
       throw new ControllerError(`Unknown connector: ${connectorId}`, "not_found");
     }
     assertNoConflictingActiveRun(key);
+    await assertNoConflictingDurableActiveRun(key);
 
     await assertNotSourcePressureCoolingOff(connectorId, options);
 
@@ -3088,23 +3100,6 @@ export function createController(opts: ControllerOptions = {}): Controller {
       : null;
     const usedStaticSecret = Boolean(staticSecretEnv && Object.keys(staticSecretEnv).length > 0);
 
-    const acquireResult = browserSurfaceLeaseManager?.isManagedConnector(connectorId)
-      ? await browserSurface.acquireManagedBrowserSurfaceForRun({
-          automationMetadata,
-          connectorId,
-          connectorInstanceId,
-          manifest,
-          options,
-          runId,
-          traceContext,
-        })
-      : { kind: "ready" as const, lease: null, env: null };
-    if (acquireResult.kind === "early_return") {
-      return acquireResult.result;
-    }
-    const browserSurfaceLease = acquireResult.lease;
-    const browserSurfaceEnv = acquireResult.env;
-
     // State must be read from the connection-instance namespace, not by
     // caller convention. `getSyncState` keys storage off the *storage target*
     // (its first argument); a bare `connectorId` string falls back to the
@@ -3129,7 +3124,6 @@ export function createController(opts: ControllerOptions = {}): Controller {
     }
 
     const streamingNonce = await registerActiveRunBookkeeping({
-      browserSurfaceLease,
       connectorId,
       connectorInstanceId,
       key,
@@ -3137,6 +3131,44 @@ export function createController(opts: ControllerOptions = {}): Controller {
       startedAt,
       traceContext,
     });
+    let browserSurfaceLease: BrowserSurfaceLease | null = null;
+    let browserSurfaceEnv: Record<string, string> | null = null;
+    try {
+      const acquireResult = browserSurfaceLeaseManager?.isManagedConnector(connectorId)
+        ? await browserSurface.acquireManagedBrowserSurfaceForRun({
+            automationMetadata,
+            connectorId,
+            connectorInstanceId,
+            manifest,
+            options,
+            runId,
+            traceContext,
+          })
+        : { kind: "ready" as const, lease: null, env: null };
+      if (acquireResult.kind === "early_return") {
+        await finalizeRunCleanup({
+          browserSurfaceLease: null,
+          connectorId,
+          connectorInstanceId,
+          key,
+          runId,
+          traceContext,
+        });
+        return acquireResult.result;
+      }
+      browserSurfaceLease = acquireResult.lease;
+      browserSurfaceEnv = acquireResult.env;
+    } catch (err) {
+      await finalizeRunCleanup({
+        browserSurfaceLease: null,
+        connectorId,
+        connectorInstanceId,
+        key,
+        runId,
+        traceContext,
+      });
+      throw err;
+    }
     // Capture this run's fencing token at admission time. The .catch() path
     // below uses it to refuse terminal writes when a newer generation has
     // already been admitted (zombie double-write guard).

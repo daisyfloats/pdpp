@@ -288,6 +288,37 @@ test('same connector instances keep separate schedules, active runs, and last-ru
   });
 });
 
+test('active-run upsert preserves the incumbent row on duplicate admission', async () => {
+  await withFreshStore((store) => {
+    const first = store.upsertActiveRun({
+      connector_instance_id: SEMANTIC_CONNECTOR,
+      connector_id: SEMANTIC_CONNECTOR,
+      run_id: 'run_semantic_first',
+      trace_id: 'trc_semantic_first',
+      scenario_id: 'scn_semantic_first',
+      started_at: '2026-04-29T03:00:00.000Z',
+      run_generation: 1,
+    });
+    const second = store.upsertActiveRun({
+      connector_instance_id: SEMANTIC_CONNECTOR,
+      connector_id: SEMANTIC_CONNECTOR,
+      run_id: 'run_semantic_second',
+      trace_id: 'trc_semantic_second',
+      scenario_id: 'scn_semantic_second',
+      started_at: '2026-04-29T03:01:00.000Z',
+      run_generation: 2,
+    });
+
+    assert.notEqual(first, false, 'first active-run insert should succeed');
+    assert.equal(second, false, 'duplicate active-run admission should fail closed');
+    assert.equal(store.getActiveRun(SEMANTIC_CONNECTOR)?.run_id, 'run_semantic_first');
+    assert.deepEqual(
+      store.listActiveRuns().map((row) => [row.connector_instance_id, row.run_id]),
+      [[SEMANTIC_CONNECTOR, 'run_semantic_first']],
+    );
+  });
+});
+
 test('scheduler storage migration backfills legacy rows to deterministic default account instance id', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'pdpp-scheduler-store-'));
   const dbPath = join(dir, 'reference.sqlite');

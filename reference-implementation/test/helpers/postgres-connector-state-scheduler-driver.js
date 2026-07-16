@@ -314,26 +314,18 @@ export function createPostgresConnectorStateSchedulerDriver({ connectionString }
     },
 
     async insertActiveRun(connectorId, run) {
-      // Per-connector upsert mirrors the SQLite reference's
-      // ON CONFLICT(connector_id) shape. The cross-connector run_id
-      // uniqueness scenario inserts the same `run_id` under a different
-      // connector; the UNIQUE(run_id) constraint causes Postgres to
-      // raise SQLSTATE 23505. The harness explicitly tolerates either
-      // throw OR no-op as long as the registry never holds the
-      // duplicate, so we let the error surface unchanged.
-      await exec(
+      // Fail closed on duplicate connector-instance admission. The
+      // harness explicitly tolerates either throw OR no-op as long as
+      // the registry never holds the replaced row, so we let the SQL
+      // preserve the incumbent row.
+      const result = await exec(
         `INSERT INTO controller_active_runs
            (connector_instance_id, connector_id, run_id, trace_id, scenario_id, started_at, run_generation)
          VALUES ($1, $1, $2, $3, $4, $5, $6)
-         ON CONFLICT (connector_instance_id) DO UPDATE
-           SET run_id = EXCLUDED.run_id,
-               connector_id = EXCLUDED.connector_id,
-               trace_id = EXCLUDED.trace_id,
-               scenario_id = EXCLUDED.scenario_id,
-               started_at = EXCLUDED.started_at,
-               run_generation = EXCLUDED.run_generation`,
+         ON CONFLICT (connector_instance_id) DO NOTHING`,
         [connectorId, run.runId, run.traceId, run.scenarioId, run.startedAt, run.runGeneration ?? 1],
       );
+      return result.rowCount > 0;
     },
 
     async getActiveRun(connectorId) {

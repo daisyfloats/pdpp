@@ -1,16 +1,10 @@
 -- @terminator: exec
--- Persist the in-flight run for a connector instance. ON
--- CONFLICT(connector_instance_id) DO UPDATE keeps the table at most one
--- row per connector instance — manual
--- runNow already guards against concurrent active runs in memory, but
--- the upsert is the durable enforcement point if a process restarts
--- while a stale row remains.
+-- Persist the in-flight run for a connector instance.
+--
+-- Fail closed on connector_instance_id conflict: a live row already
+-- present for the instance preserves the incumbent row rather than
+-- replacing it. The controller decides whether the conflict is a neutral
+-- defer outcome; the store only guarantees the durable gate.
 INSERT INTO controller_active_runs(connector_instance_id, connector_id, run_id, trace_id, scenario_id, started_at, run_generation)
 VALUES(?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(connector_instance_id) DO UPDATE SET
-  connector_id = excluded.connector_id,
-  run_id = excluded.run_id,
-  trace_id = excluded.trace_id,
-  scenario_id = excluded.scenario_id,
-  started_at = excluded.started_at,
-  run_generation = excluded.run_generation
+ON CONFLICT(connector_instance_id) DO NOTHING

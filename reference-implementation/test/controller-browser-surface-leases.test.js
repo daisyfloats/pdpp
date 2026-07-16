@@ -44,7 +44,8 @@ function tempDbPath() {
 
 function createSchedulerStore(calls) {
   const activeRuns = new Map();
-  return {
+  const store = {
+    activeRuns,
     listActiveRuns: () => [...activeRuns.values()],
     upsertActiveRun: (record) => {
       calls.persistActiveRun += 1;
@@ -59,6 +60,26 @@ function createSchedulerStore(calls) {
     createSchedule: () => {},
     setScheduleEnabled: () => {},
     deleteSchedule: () => {},
+  };
+  return store;
+}
+
+function createDurableConflictSchedulerStore(existingRow) {
+  return {
+    appendRunHistory: () => {},
+    createSchedule: () => {},
+    deleteActiveRun: () => {},
+    deleteSchedule: () => {},
+    getActiveRun: () => (existingRow ? { ...existingRow } : null),
+    getSchedule: () => null,
+    listActiveRuns: () => (existingRow ? [{ ...existingRow }] : []),
+    listLastRunTimes: () => [],
+    listRunHistory: () => [],
+    listSchedules: () => [],
+    setScheduleEnabled: () => {},
+    updateSchedule: () => {},
+    upsertActiveRun: () => false,
+    upsertLastRunTime: () => {},
   };
 }
 
@@ -269,11 +290,13 @@ function setup(
   });
 
   const calls = {
+    clearNonce: 0,
     persistActiveRun: 0,
     registerNonce: 0,
     runConnector: 0,
     runConnectorOpts: [],
   };
+  const schedulerStore = createSchedulerStore(calls);
   const controller = createController({
     browserSurfaceAllocator,
     browserSurfaceLeaseManager: manager,
@@ -283,12 +306,14 @@ function setup(
     browserSurfaceReclaimRetryDelayMs,
     connectorPathResolver,
     logger: { error: () => {}, warn: () => {} },
-    schedulerStore: createSchedulerStore(calls),
+    schedulerStore,
     streamingTargetNonceHooks: {
       registerNonce: () => {
         calls.registerNonce += 1;
       },
-      clearNonce: () => {},
+      clearNonce: () => {
+        calls.clearNonce += 1;
+      },
     },
     runConnectorImpl: (opts) => {
       calls.runConnector += 1;
@@ -298,7 +323,7 @@ function setup(
         : Promise.resolve({ status: "completed", records_emitted: 0, state: null, checkpoint_summary: null });
     },
   });
-  return { calls, controller, manager };
+  return { calls, controller, manager, schedulerStore };
 }
 
 async function waitFor(predicate, message) {
@@ -349,6 +374,60 @@ test("managed free surface leases and spawns with browser-surface env", async (t
   assert.equal(calls.runConnectorOpts[0].browserSurfaceEnv.PDPP_BROWSER_SURFACE_LEASE_ID, "lease_1");
   assert.equal(calls.runConnectorOpts[0].browserSurfaceEnv.PDPP_BROWSER_SURFACE_PROFILE_KEY, "managed-profile");
   assert.equal(manager.getLease("lease_1").status, "released");
+});
+
+test("durable active-run row blocks managed manual and recovery admission before browser-surface acquisition", async (t) => {
+  const allocator = createReadyAllocator();
+  const manager = createManager();
+  const durableRow = {
+    connector_id: "managed",
+    connector_instance_id: "managed",
+    run_generation: 1,
+    run_id: "run_existing_conflict",
+    scenario_id: "scn_existing_conflict",
+    started_at: "2026-05-12T12:00:00.000Z",
+    trace_id: "trc_existing_conflict",
+  };
+  let runConnectorCalled = false;
+  const controller = createController({
+    browserSurfaceAllocator: allocator,
+    browserSurfaceLeaseManager: manager,
+    connectorPathResolver: () => "/tmp/connector.js",
+    logger: { error: () => {}, warn: () => {} },
+    schedulerStore: createDurableConflictSchedulerStore(durableRow),
+    runConnectorImpl: () => {
+      runConnectorCalled = true;
+      return Promise.resolve({ status: "succeeded", records_emitted: 0 });
+    },
+  });
+
+  await assert.rejects(
+    () =>
+      controller.runNow("managed", {
+        manifest: MANIFEST,
+        ownerToken: "owner-token",
+        runId: "run_manual_conflict",
+        triggerKind: "manual",
+      }),
+    (err) => err.code === "run_already_active" && err.runId === "run_existing_conflict",
+  );
+
+  await assert.rejects(
+    () =>
+      controller.runNow("managed", {
+        manifest: MANIFEST,
+        ownerToken: "owner-token",
+        recoveryContinuationDepth: 1,
+        recoveryOnly: true,
+        runId: "run_recovery_conflict",
+        triggerKind: "manual",
+      }),
+    (err) => err.code === "run_already_active" && err.runId === "run_existing_conflict",
+  );
+
+  assert.equal(runConnectorCalled, false, "durable conflict must block connector launch");
+  assert.equal(allocator.ensureRequests.length, 0, "durable conflict must block browser-surface acquisition");
+  assert.equal(manager.listLeases().length, 0, "durable conflict must not create a lease");
 });
 
 test("canonical-url configured managed connector leases short-id run", async (t) => {
@@ -415,7 +494,7 @@ test("managed run emits browser-surface requested before starting before leased"
 test("dynamic starting surface does not spawn connector or emit run.started before readiness", async (t) => {
   const manager = createDynamicManager();
   const blocked = createBlockedAllocator();
-  const { calls, controller } = setup(t, {
+  const { calls, controller, schedulerStore } = setup(t, {
     manager,
     browserSurfaceAllocator: blocked.allocator,
   });
@@ -431,7 +510,8 @@ test("dynamic starting surface does not spawn connector or emit run.started befo
   );
 
   assert.equal(calls.runConnector, 0);
-  assert.equal(calls.persistActiveRun, 0);
+  assert.equal(calls.persistActiveRun, 1);
+  assert.equal(schedulerStore.listActiveRuns().length, 1);
   assert.equal(listRunEventTypes("run_dynamic_blocked").includes("run.started"), false);
   assert.equal(listRunEventTypes("run_dynamic_blocked").includes("run.browser_surface_leased"), false);
 
@@ -442,6 +522,7 @@ test("dynamic starting surface does not spawn connector or emit run.started befo
   assert.equal(result.status, "started");
   assert.equal(calls.runConnector, 1);
   assert.ok(listRunEventTypes("run_dynamic_blocked").includes("run.browser_surface_leased"));
+  assert.equal(schedulerStore.listActiveRuns().length, 0);
 });
 
 test("dynamic immediate-ready allocator leases then starts connector", async (t) => {
@@ -777,7 +858,7 @@ test("persisted stopping dynamic surface does not consume cap after rehydration"
 });
 
 test("dynamic allocator failure emits browser-surface failed without spawning connector", async (t) => {
-  const { calls, controller, manager } = setup(t, {
+  const { calls, controller, manager, schedulerStore } = setup(t, {
     manager: createDynamicManager(),
     browserSurfaceAllocator: createFailingAllocator(),
   });
@@ -792,9 +873,64 @@ test("dynamic allocator failure emits browser-surface failed without spawning co
   assert.equal(result.status, "surface_failed");
   assert.equal(manager.getLease("lease_1").status, "surface_failed");
   assert.equal(calls.runConnector, 0);
-  assert.equal(calls.persistActiveRun, 0);
+  assert.equal(calls.persistActiveRun, 1);
+  assert.equal(calls.clearNonce, 1);
+  assert.equal(schedulerStore.listActiveRuns().length, 0);
   assert.ok(events.some((event) => event.event_type === "run.browser_surface_failed"));
   assert.equal(events.some((event) => event.event_type === "run.started"), false);
+});
+
+test("dynamic allocator failure clears the reservation and admits the next run", async (t) => {
+  const { calls, controller, schedulerStore } = setup(t, {
+    manager: createDynamicManager(),
+    browserSurfaceAllocator: createFailingAllocator(),
+  });
+
+  const failed = await controller.runNow("managed", {
+    manifest: MANIFEST,
+    ownerToken: "owner-token",
+    runId: "run_allocator_failure",
+  });
+
+  assert.equal(failed.status, "surface_failed");
+  assert.equal(calls.persistActiveRun, 1);
+  assert.equal(calls.clearNonce, 1);
+  assert.equal(schedulerStore.listActiveRuns().length, 0);
+  assert.equal(controller.getActiveRun("managed"), null);
+
+  const recoveryController = createController({
+    browserSurfaceAllocator: createReadyAllocator(),
+    browserSurfaceLeaseManager: createDynamicManager(),
+    connectorPathResolver: () => "/tmp/connector.js",
+    logger: { error: () => {}, warn: () => {} },
+    schedulerStore,
+    streamingTargetNonceHooks: {
+      registerNonce: () => {
+        calls.registerNonce += 1;
+      },
+      clearNonce: () => {
+        calls.clearNonce += 1;
+      },
+    },
+    runConnectorImpl: (opts) => {
+      calls.runConnector += 1;
+      calls.runConnectorOpts.push(opts);
+      return Promise.resolve({ status: "completed", records_emitted: 0, state: null, checkpoint_summary: null });
+    },
+  });
+
+  const admitted = await recoveryController.runNow("managed", {
+    manifest: MANIFEST,
+    ownerToken: "owner-token",
+    runId: "run_allocator_recovery",
+  });
+  await recoveryController.drainActiveRuns(1000);
+
+  assert.equal(admitted.status, "started");
+  assert.equal(calls.runConnector, 1);
+  assert.equal(calls.persistActiveRun, 2);
+  assert.equal(calls.clearNonce, 2);
+  assert.equal(schedulerStore.listActiveRuns().length, 0);
 });
 
 test("managed run emits browser-surface cancelled when manual action is cancelled", async (t) => {
@@ -828,7 +964,7 @@ test("managed run emits browser-surface cancelled when manual action is cancelle
   );
 });
 
-test("managed cap-full second connector queues without active-run, nonce, or spawn side effects", async (t) => {
+test("managed cap-full second connector queues and clears its transient reservation", async (t) => {
   let releaseFirst;
   const manager = createManager({ surfaceCap: 1, staticProfileKey: "managed-profile" });
   const runConnectorImpl = (opts) => {
@@ -839,7 +975,7 @@ test("managed cap-full second connector queues without active-run, nonce, or spa
     }
     return Promise.resolve({ status: "completed", records_emitted: 0, state: null, checkpoint_summary: null });
   };
-  const { calls, controller } = setup(t, { manager, runConnectorImpl });
+  const { calls, controller, schedulerStore } = setup(t, { manager, runConnectorImpl });
 
   await controller.runNow("managed", {
     manifest: MANIFEST,
@@ -855,11 +991,16 @@ test("managed cap-full second connector queues without active-run, nonce, or spa
   assert.equal(queued.status, "waiting_for_browser_surface");
   assert.equal(queued.browser_surface.browser_surface_wait_reason, "capacity_full");
   assert.equal(manager.getLease("lease_2").priority_class, "owner_interactive");
-  assert.equal(calls.persistActiveRun, 1);
-  assert.equal(calls.registerNonce, 1);
+  assert.equal(calls.persistActiveRun, 2);
+  assert.equal(calls.registerNonce, 2);
+  assert.equal(calls.clearNonce, 1);
   assert.equal(calls.runConnector, 1);
   assert.equal(controller.getActiveRun("managed").run_id, "run_first");
   assert.equal(controller.getActiveRun("other-managed"), null);
+  assert.deepEqual(
+    schedulerStore.listActiveRuns().map((row) => row.run_id),
+    ["run_first"]
+  );
   assert.deepEqual(controller.listBrowserSurfaceRunProjections().find((run) => run.pending_run_id === "run_second"), {
     connector_id: "other-managed",
     pending_run_id: "run_second",
@@ -1110,6 +1251,7 @@ test("duplicate queued managed connector request reports existing pending run", 
     () =>
       controller.runNow("other-managed", {
         manifest: OTHER_MANAGED_MANIFEST,
+        ownerToken: "owner-token",
         runId: "run_duplicate_wait",
       }),
     (err) => {
@@ -1125,8 +1267,8 @@ test("duplicate queued managed connector request reports existing pending run", 
   await controller.drainActiveRuns(1000);
 });
 
-test("incompatible static profile defers without active-run, nonce, or spawn side effects", async (t) => {
-  const { calls, controller } = setup(t, {
+test("incompatible static profile defers and clears its transient reservation", async (t) => {
+  const { calls, controller, schedulerStore } = setup(t, {
     manager: createManager({ staticProfileKey: "other-profile" }),
   });
 
@@ -1138,10 +1280,12 @@ test("incompatible static profile defers without active-run, nonce, or spawn sid
 
   assert.equal(result.status, "deferred");
   assert.equal(result.browser_surface.browser_surface_wait_reason, "incompatible_static_profile");
-  assert.equal(calls.persistActiveRun, 0);
-  assert.equal(calls.registerNonce, 0);
+  assert.equal(calls.persistActiveRun, 1);
+  assert.equal(calls.registerNonce, 1);
+  assert.equal(calls.clearNonce, 1);
   assert.equal(calls.runConnector, 0);
   assert.equal(controller.getActiveRun("managed"), null);
+  assert.equal(schedulerStore.listActiveRuns().length, 0);
   assert.deepEqual(controller.listBrowserSurfaceRunProjections().find((run) => run.pending_run_id === "run_deferred"), {
     connector_id: "managed",
     pending_run_id: "run_deferred",

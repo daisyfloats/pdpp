@@ -67,8 +67,9 @@
  *     //
  *     // `run` is `{ runId, traceId, scenarioId, startedAt }`. The driver
  *     // MUST enforce one active row per connector and a unique run_id
- *     // across the registry.
- *     async insertActiveRun(connectorId, run): void
+ *     // across the registry. Duplicate admission MUST fail closed and
+ *     // preserve the incumbent row.
+ *     async insertActiveRun(connectorId, run): boolean | void
  *     async getActiveRun(connectorId): ActiveRunSummary | null
  *     async listActiveRuns(): ActiveRunSummary[]
  *     async deleteActiveRun(connectorId, runId): void
@@ -437,26 +438,25 @@ export function runConnectorStateSchedulerConformance({ label, test, makeDriver 
   // Active-run registry
   // ────────────────────────────────────────────────────────────────────────
 
-  // Pins per-connector exclusivity. The current SQLite reference uses a
-  // PRIMARY KEY on `connector_id` plus an upsert ON CONFLICT, so a
-  // second insert *replaces* the prior row rather than throwing. Either
-  // shape is acceptable as long as the registry never holds two
-  // simultaneous rows for the same connector. Drivers MAY throw on
-  // collision; if they upsert, the new run id MUST win.
-  t('active-run registry holds at most one row per connector', async () => {
+  // Pins per-connector exclusivity. Duplicate admission may throw or no-op,
+  // but the incumbent live row must remain intact and the newer row must not
+  // win by overwrite.
+  t('active-run registry preserves the incumbent row on duplicate admission', async () => {
     const driver = await makeDriver();
     await driver.setup();
     try {
-      await driver.insertActiveRun(CONNECTOR_A, {
+      const firstInsert = await driver.insertActiveRun(CONNECTOR_A, {
         runId: 'run_one',
         traceId: 'trc_1',
         scenarioId: 'scn_1',
         startedAt: '2026-04-28T00:00:00.000Z',
       });
+      assert.notEqual(firstInsert, false, 'first insert should succeed or be ignored only by a broken driver');
 
       let collisionThrew = false;
+      let collisionResult;
       try {
-        await driver.insertActiveRun(CONNECTOR_A, {
+        collisionResult = await driver.insertActiveRun(CONNECTOR_A, {
           runId: 'run_two',
           traceId: 'trc_2',
           scenarioId: 'scn_2',
@@ -469,18 +469,13 @@ export function runConnectorStateSchedulerConformance({ label, test, makeDriver 
       const list = await driver.listActiveRuns();
       const forA = list.filter((row) => row.connector_id === CONNECTOR_A);
       assert.equal(forA.length, 1, 'connector A must have exactly one active row');
+      assert.equal(
+        forA[0].run_id,
+        'run_one',
+        'duplicate admission must preserve the incumbent run id',
+      );
       if (!collisionThrew) {
-        assert.equal(
-          forA[0].run_id,
-          'run_two',
-          'when collision is resolved by upsert, the newer run id must win',
-        );
-      } else {
-        assert.equal(
-          forA[0].run_id,
-          'run_one',
-          'when collision throws, the original row must remain intact',
-        );
+        assert.notEqual(collisionResult, true, 'duplicate insert must not report a successful replacement');
       }
     } finally {
       await driver.teardown();

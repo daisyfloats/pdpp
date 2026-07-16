@@ -240,3 +240,65 @@ test("direct scheduled run cancellation registers by run id and terminals as can
   assert.ok(types.includes("run.cancelled"));
   assert.ok(!types.includes("run.failed"));
 });
+
+test("direct scheduled run skips without spawning a child when durable active-run row already exists", async (t) => {
+  const dbPath = join(mkdtempSync(join(tmpdir(), "pdpp-scheduler-conflict-db-")), "pdpp.sqlite");
+  const connector = writePausedConnector();
+  initDb(dbPath);
+  const schedulerStore = createSqliteSchedulerStore();
+  let scheduler = null;
+
+  await schedulerStore.upsertActiveRun({
+    connector_id: CONNECTOR_ID,
+    connector_instance_id: CONNECTOR_INSTANCE_ID,
+    run_id: "run_existing_conflict",
+    trace_id: "trc_existing_conflict",
+    scenario_id: "scn_existing_conflict",
+    started_at: new Date().toISOString(),
+    run_generation: 1,
+  });
+
+  t.after(() => {
+    scheduler?.stop();
+    closeDb();
+    rmSync(connector.dir, { recursive: true, force: true });
+  });
+
+  scheduler = createScheduler({
+    connectors: [
+      {
+        connectorId: CONNECTOR_ID,
+        connectorInstanceId: CONNECTOR_INSTANCE_ID,
+        connectorPath: connector.connectorPath,
+        intervalMs: 60_000,
+        manifest: MANIFEST,
+        ownerToken: "owner-token",
+      },
+    ],
+    getState: async () => null,
+    onInteraction: () => ({ type: "INTERACTION_RESPONSE", status: "cancelled" }),
+    schedulerStore,
+    setState: async () => {},
+  });
+
+  scheduler.start();
+
+  const conflictRecord = await eventually(async () => {
+    const history = scheduler.getHistory();
+    const record = history.find((candidate) => candidate.error?.includes("run_already_active"));
+    assert.ok(record, "scheduler should record a neutral run_already_active skip");
+    return record;
+  }, "scheduler should have recorded the active-run skip");
+
+  assert.equal(
+    existsSync(connector.readyPath),
+    false,
+    "connector child must not start when durable active-run row already exists"
+  );
+  assert.equal(conflictRecord?.status, "skipped");
+  assert.equal(conflictRecord?.connectorInstanceId, CONNECTOR_INSTANCE_ID);
+
+  const rows = await schedulerStore.listActiveRuns();
+  assert.equal(rows.length, 1, "durable incumbent row must remain intact");
+  assert.equal(rows[0].run_id, "run_existing_conflict");
+});

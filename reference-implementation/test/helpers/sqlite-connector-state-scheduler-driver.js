@@ -191,11 +191,10 @@ export function createSqliteConnectorStateSchedulerDriver() {
     },
 
     async insertActiveRun(connectorId, run) {
-      // The reference uses `controllerUpsertActiveRun` (INSERT … ON
-      // CONFLICT DO UPDATE) at runtime. The harness's
-      // "one-row-per-connector" scenario asserts the resulting
-      // invariant regardless of whether collision throws or upserts.
-      exec(referenceQueries.controllerUpsertActiveRun, [
+      // The reference uses `controllerUpsertActiveRun` at runtime. The
+      // harness asserts that a competing run is rejected and the incumbent
+      // row remains intact.
+      const result = exec(referenceQueries.controllerUpsertActiveRun, [
         connectorId,
         connectorId,
         run.runId,
@@ -204,9 +203,10 @@ export function createSqliteConnectorStateSchedulerDriver() {
         run.startedAt,
         run.runGeneration ?? 1,
       ]);
+      return result.changes > 0;
     },
 
-    async getActiveRun(connectorId) {
+    getActiveRun(connectorId) {
       // No registered single-connector lookup query exists; the
       // reference uses an in-memory `activeRuns` map and only uses
       // the persistence layer for restart reconciliation. For the

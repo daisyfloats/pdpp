@@ -75,6 +75,24 @@ function createSchedulerStore() {
   };
 }
 
+function createDurableConflictSchedulerStore(existingRow) {
+  return {
+    appendRunHistory: () => {},
+    deleteActiveRun: () => {},
+    deleteSchedule: () => {},
+    getActiveRun: () => existingRow ? { ...existingRow } : null,
+    getSchedule: () => null,
+    listActiveRuns: () => (existingRow ? [{ ...existingRow }] : []),
+    listLastRunTimes: () => [],
+    listRunHistory: () => [],
+    listSchedules: () => [],
+    setScheduleEnabled: () => {},
+    updateSchedule: () => {},
+    upsertActiveRun: () => false,
+    upsertLastRunTime: () => {},
+  };
+}
+
 function freshDb(t) {
   closeDb();
   initDb(makeTemporaryDbPath("pdpp-phantom-run-"));
@@ -274,6 +292,59 @@ test("stale activeRuns entry (settled promise) is reclaimed and new run-now succ
   });
   assert.equal(handle2.status, "started");
   await controller.drainActiveRuns(1000);
+});
+
+test("durable active-run row blocks manual and recovery admission after restart", async (t) => {
+  freshDb(t);
+
+  const durableRow = {
+    connector_id: CONNECTOR_ID,
+    connector_instance_id: "cin_restart",
+    run_generation: 1,
+    run_id: "run_restart_live",
+    scenario_id: "scn_restart",
+    started_at: "2026-04-28T00:00:00.000Z",
+    trace_id: "trc_restart",
+  };
+  let runConnectorCalled = false;
+  const controller = createController({
+    connectorPathResolver: () => "/tmp/connector.js",
+    logger: { error: () => {}, warn: () => {} },
+    maxRunWallClockMs: Infinity,
+    schedulerStore: createDurableConflictSchedulerStore(durableRow),
+    runConnectorImpl: () => {
+      runConnectorCalled = true;
+      return Promise.resolve({ status: "succeeded", records_emitted: 0 });
+    },
+  });
+
+  await assert.rejects(
+    () =>
+      controller.runNow(CONNECTOR_ID, {
+        connectorInstanceId: "cin_restart",
+        manifest: MANIFEST,
+        ownerToken: "owner-token",
+        runId: "run_manual_conflict",
+        triggerKind: "manual",
+      }),
+    (err) => err.code === "run_already_active" && err.runId === "run_restart_live",
+  );
+
+  await assert.rejects(
+    () =>
+      controller.runNow(CONNECTOR_ID, {
+        connectorInstanceId: "cin_restart",
+        manifest: MANIFEST,
+        ownerToken: "owner-token",
+        runId: "run_recovery_conflict",
+        recoveryContinuationDepth: 1,
+        recoveryOnly: true,
+        triggerKind: "manual",
+      }),
+    (err) => err.code === "run_already_active" && err.runId === "run_restart_live",
+  );
+
+  assert.equal(runConnectorCalled, false, "durable conflict must block connector launch");
 });
 
 // ─── (c) REGRESSION: genuinely live in-flight run still returns 409 ──────────

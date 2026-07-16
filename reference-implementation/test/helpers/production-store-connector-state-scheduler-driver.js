@@ -205,7 +205,7 @@ export function createProductionStoreConnectorStateSchedulerDriver() {
     },
 
     async insertActiveRun(connectorId, run) {
-      schedulerStore.upsertActiveRun({
+      return schedulerStore.upsertActiveRun({
         connector_instance_id: connectorId,
         connector_id: connectorId,
         run_id: run.runId,
@@ -217,8 +217,7 @@ export function createProductionStoreConnectorStateSchedulerDriver() {
     },
 
     async getActiveRun(connectorId) {
-      const records = schedulerStore.listActiveRuns();
-      const found = records.find((record) => (record.connector_instance_id ?? record.connector_id) === connectorId);
+      const found = schedulerStore.getActiveRun(connectorId);
       return found ? activeRunRecordToSummary(found) : null;
     },
 

@@ -13,8 +13,9 @@
 //   - `enabled` round-trips as a boolean across the public surface; the
 //     SQLite-flavored 0/1 conversion lives inside this module.
 //   - Active-run records are one per connector instance with `run_id` unique
-//     across the registry; `upsertActiveRun` resolves connector-instance
-//     collisions, while a duplicate `run_id` raises a unique-constraint error.
+//     across the registry; `upsertActiveRun` fails closed on
+//     connector-instance collisions and preserves the incumbent row rather
+//     than replacing it.
 //
 // Spine reconciliation, in-memory `activeRuns` projections, and the
 // `wasRunMarkedFailed` accessor stay in the controller. The store is
@@ -101,6 +102,7 @@ export interface SchedulerStore {
   // Active-run registry — semantic lifecycle verbs.
   deleteActiveRun(connectorInstanceId: string, runId: string): Promise<void> | void;
   deleteSchedule(connectorInstanceId: string): Promise<void> | void;
+  getActiveRun(connectorInstanceId: string): Promise<ActiveRunRecord | null> | ActiveRunRecord | null;
   getLatestRunHistoryForConnection(
     connectorInstanceId: string,
     status?: string | null
@@ -112,7 +114,7 @@ export interface SchedulerStore {
   listSchedules(): Promise<readonly ScheduleRecord[]> | readonly ScheduleRecord[];
   setScheduleEnabled(connectorInstanceId: string, enabled: boolean, updatedAt: string): Promise<void> | void;
   updateSchedule(connectorInstanceId: string, patch: ScheduleUpdate): Promise<void> | void;
-  upsertActiveRun(record: ActiveRunRecord): Promise<void> | void;
+  upsertActiveRun(record: ActiveRunRecord): Promise<boolean> | boolean;
   upsertLastRunTime(
     connectorInstanceId: string,
     lastRunTimeMs: number,
@@ -316,11 +318,9 @@ export function createSqliteSchedulerStore(): SchedulerStore {
     },
 
     upsertActiveRun(record) {
-      // The reference query is INSERT ... ON CONFLICT(connector_instance_id)
-      // DO UPDATE; collisions on the instance key are resolved as upserts.
-      // Collisions on `run_id` (a separate UNIQUE constraint) raise the
-      // engine's unique-constraint error — preserved here intentionally.
-      exec(referenceQueries.controllerUpsertActiveRun, [
+      // Fail closed: a live row already present for the connector instance
+      // must preserve the incumbent row rather than replacing it.
+      const result = exec(referenceQueries.controllerUpsertActiveRun, [
         record.connector_instance_id ?? record.connector_id,
         record.connector_id,
         record.run_id,
@@ -329,6 +329,13 @@ export function createSqliteSchedulerStore(): SchedulerStore {
         record.started_at,
         record.run_generation,
       ]);
+      return result.changes > 0;
+    },
+
+    getActiveRun(connectorInstanceId) {
+      const rows = allowUnboundedReadAcknowledged<ActiveRunRecord>(referenceQueries.controllerListActiveRuns);
+      const found = rows.find((row) => (row.connector_instance_id ?? row.connector_id) === connectorInstanceId);
+      return found ?? null;
     },
 
     listActiveRuns() {
@@ -538,16 +545,10 @@ export function createPostgresSchedulerStore(): SchedulerStore {
     },
 
     async upsertActiveRun(record) {
-      await postgresQuery(
+      const result = await postgresQuery(
         `INSERT INTO controller_active_runs(connector_instance_id, connector_id, run_id, trace_id, scenario_id, started_at, run_generation)
          VALUES($1, $2, $3, $4, $5, $6, $7)
-         ON CONFLICT (connector_instance_id) DO UPDATE
-           SET connector_id = EXCLUDED.connector_id,
-               run_id = EXCLUDED.run_id,
-               trace_id = EXCLUDED.trace_id,
-               scenario_id = EXCLUDED.scenario_id,
-               started_at = EXCLUDED.started_at,
-               run_generation = EXCLUDED.run_generation`,
+      ON CONFLICT (connector_instance_id) DO NOTHING`,
         [
           record.connector_instance_id ?? record.connector_id,
           record.connector_id,
@@ -558,6 +559,17 @@ export function createPostgresSchedulerStore(): SchedulerStore {
           record.run_generation,
         ]
       );
+      return result.rowCount > 0;
+    },
+
+    async getActiveRun(connectorInstanceId) {
+      const result = await postgresQuery(
+        `SELECT connector_instance_id, connector_id, run_id, trace_id, scenario_id, started_at, run_generation
+         FROM controller_active_runs
+         WHERE connector_instance_id = $1`,
+        [connectorInstanceId]
+      );
+      return result.rows[0] ? (result.rows[0] as ActiveRunRecord) : null;
     },
 
     async listActiveRuns() {

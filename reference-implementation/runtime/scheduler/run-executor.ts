@@ -20,6 +20,7 @@
  * guard → preRunGate → launchRun), pre-run gate, or dispatch governor.
  */
 
+import { createTraceContext, type SpineTraceContext } from "../../lib/spine.ts";
 import type { SchedulerRunHistoryRecord } from "../../server/stores/scheduler-store.ts";
 import { runConnector } from "../index.js";
 import {
@@ -236,8 +237,10 @@ interface RunConnectorCall {
   recoveryOnly?: boolean;
   referenceBaseUrl?: string | null;
   rsUrl: string;
+  runId?: string;
   state: Record<string, unknown> | null;
   staticSecretEnv?: Record<string, string> | null;
+  traceContext?: SpineTraceContext;
   triggerKind?: RunTriggerKind;
 }
 
@@ -624,15 +627,18 @@ export function createRunExecutor(deps: RunExecutorDeps): RunExecutor {
   // awaits the pending upsert then deletes the row. Extracted verbatim from the
   // former inline block in runSingleAttempt so the attempt body reads as pure
   // control flow; behavior (lease timing, error logging, watchdog) is unchanged.
-  function createActiveRunAttemptLease(
+  async function createActiveRunAttemptLease(
     schedule: ConnectorSchedule,
     call: RunConnectorCall,
     attempt: number,
     startedAt: string
-  ): { call: RunConnectorCall; watchdog: ReturnType<typeof createAttemptWatchdog>; clear: () => Promise<void> } {
+  ): Promise<{
+    call: RunConnectorCall;
+    admitted: boolean;
+    watchdog: ReturnType<typeof createAttemptWatchdog>;
+    clear: () => Promise<void>;
+  }> {
     const { connectorId, connectorInstanceId = connectorId } = schedule;
-    let activeRunId: string | null = null;
-    let activeRunRegistration: Promise<void> | null = null;
     let unregisterCancellation: (() => void) | null = null;
     const originalOnStarted = call.onStarted;
     const originalOnProgress = call.onProgress;
@@ -643,9 +649,32 @@ export function createRunExecutor(deps: RunExecutorDeps): RunExecutor {
         ? schedulerStore
         : null;
     const watchdog = createAttemptWatchdog(maxRunWallClockMs);
+    const runId = call.runId || `run_${Date.now()}`;
+    const traceContext = call.traceContext ?? createTraceContext();
+    let admitted = true;
+    if (activeRunStore) {
+      admitted =
+        (await Promise.resolve(
+          activeRunStore.upsertActiveRun({
+            connector_instance_id: connectorInstanceId,
+            connector_id: connectorId,
+            run_id: runId,
+            run_generation: attempt,
+            trace_id: traceContext.trace_id,
+            scenario_id: traceContext.scenario_id,
+            started_at: startedAt,
+          })
+        ).catch((err: unknown) => {
+          const message = err instanceof Error ? err.message : String(err);
+          console.error(`[scheduler] failed to reserve active run for ${connectorId}: ${message}`);
+          return false;
+        })) !== false;
+    }
 
     const leasedCall: RunConnectorCall = {
       ...call,
+      runId,
+      traceContext,
       cancelSignal: watchdog.signal,
       onProgress: () => {
         watchdog.markProgress();
@@ -653,14 +682,13 @@ export function createRunExecutor(deps: RunExecutorDeps): RunExecutor {
       },
       onStarted: (run) => {
         originalOnStarted?.(run);
-        if (!activeRunStore) {
+        if (!admitted) {
           return;
         }
         const startedRun = readStartedRunInfo(run);
         if (!startedRun) {
           return;
         }
-        activeRunId = startedRun.runId;
         unregisterCancellation =
           registerRunCancellation?.({
             cancel: () => watchdog.cancel(),
@@ -668,20 +696,6 @@ export function createRunExecutor(deps: RunExecutorDeps): RunExecutor {
             connectorInstanceId,
             runId: startedRun.runId,
           }) ?? null;
-        activeRunRegistration = Promise.resolve(
-          activeRunStore.upsertActiveRun({
-            connector_instance_id: connectorInstanceId,
-            connector_id: connectorId,
-            run_id: startedRun.runId,
-            run_generation: attempt,
-            trace_id: startedRun.traceId,
-            scenario_id: startedRun.scenarioId,
-            started_at: startedAt,
-          })
-        ).catch((err: unknown) => {
-          const message = err instanceof Error ? err.message : String(err);
-          console.error(`[scheduler] failed to persist active run for ${connectorId}: ${message}`);
-        });
       },
     };
 
@@ -689,23 +703,15 @@ export function createRunExecutor(deps: RunExecutorDeps): RunExecutor {
       unregisterCancellation?.();
       unregisterCancellation = null;
       watchdog.clear();
-      if (activeRunId && activeRunStore) {
-        // Await the (possibly still-pending) upsert registration before deleting
-        // so we never clear an active-run row before it was written.
-        const pendingRegistration: Promise<void> | null = activeRunRegistration;
-        if (pendingRegistration) {
-          await pendingRegistration;
-        }
-        await Promise.resolve(activeRunStore.deleteActiveRun(connectorInstanceId, activeRunId)).catch(
-          (err: unknown) => {
-            const message = err instanceof Error ? err.message : String(err);
-            console.error(`[scheduler] failed to clear active run ${activeRunId} for ${connectorId}: ${message}`);
-          }
-        );
+      if (admitted && activeRunStore) {
+        await Promise.resolve(activeRunStore.deleteActiveRun(connectorInstanceId, runId)).catch((err: unknown) => {
+          const message = err instanceof Error ? err.message : String(err);
+          console.error(`[scheduler] failed to clear active run ${runId} for ${connectorId}: ${message}`);
+        });
       }
     };
 
-    return { call: leasedCall, watchdog, clear };
+    return { call: leasedCall, admitted, watchdog, clear };
   }
 
   async function runSingleAttempt(
@@ -715,10 +721,18 @@ export function createRunExecutor(deps: RunExecutorDeps): RunExecutor {
   ): Promise<AttemptOutcome> {
     const { maxRetries = 2 } = schedule;
     const startedAt = nowIso();
-    const lease = createActiveRunAttemptLease(schedule, call, attempt, startedAt);
+    const lease = await createActiveRunAttemptLease(schedule, call, attempt, startedAt);
     const { watchdog } = lease;
 
     try {
+      if (!lease.admitted) {
+        return {
+          kind: "done",
+          record: recordAndNotify(
+            buildBrowserSurfaceUnavailableSkip(schedule.connectorId, "run_already_active", schedule.connectorInstanceId)
+          ),
+        };
+      }
       const result = await invokeRunConnector(lease.call);
       if (watchdog.timedOut()) {
         return { kind: "give-up", error: runTimedOutError(result, maxRunWallClockMs) };
@@ -755,6 +769,8 @@ export function createRunExecutor(deps: RunExecutorDeps): RunExecutor {
     });
     return {
       ...call,
+      runId: call.runId ?? `run_${Date.now()}_${attempt}`,
+      traceContext: call.traceContext ?? createTraceContext(),
       triggerKind: attemptPolicy.trigger_kind,
       automationMode: attemptPolicy.automation_mode,
     };
@@ -946,7 +962,9 @@ export function createRunExecutor(deps: RunExecutorDeps): RunExecutor {
       if (runNowResult.status !== "succeeded" && runRequiresOwnerAuthRepair(runNowResult)) {
         markNeedsHuman(connectorId, connectorInstanceId);
       }
-      return recordAndNotify(buildManagedRunTerminalRecord(connectorId, connectorInstanceId, startedAt, runNowResult, attempt));
+      return recordAndNotify(
+        buildManagedRunTerminalRecord(connectorId, connectorInstanceId, startedAt, runNowResult, attempt)
+      );
     }
 
     throw new Error("unreachable managed run retry state");
