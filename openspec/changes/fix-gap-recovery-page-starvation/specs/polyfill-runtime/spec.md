@@ -26,8 +26,13 @@ SHALL NOT be acknowledged as recovered — it SHALL remain on the ordinary
 
 - **WHEN** the runtime serves one or more valid pending `attachments` gaps at
   START
-- **AND** the connector probes those gaps by Gmail `X-GM-MSGID` using
-  `search({ emailId })`, fetches the referenced attachment part, and admits a
+- **AND** the connector probes those gaps in stable START order by Gmail
+  `X-GM-MSGID` using `search({ emailId })`, caching same-message lookups and
+  stopping after at most 32 unique Gmail metadata lookups
+- **AND** it emits bounded non-secret `PROGRESS` immediately after each
+  admitted candidate is accepted for hydration, before `hydrateAttachment`
+  starts, and again after the record emission settles
+- **AND** it hydrates each admitted candidate immediately, admitting a
   positional byte-budget prefix that may include one oversized candidate
 - **THEN** the connector SHALL treat the served-gap page as the current
   bounded work unit for the run

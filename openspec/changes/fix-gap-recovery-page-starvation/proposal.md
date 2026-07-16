@@ -67,7 +67,13 @@ across a realistic 15-minute-cadence backlog larger than one page.
   now activates the historical attachment-backfill pass (in addition to the
   existing explicit `streamsToBackfill` flag), so durable attachment gaps on
   already-scanned messages are reachable again instead of only ever being
-  revisited by luck of the incremental UID window.
+  revisited by luck of the incremental UID window. The served-gap probe lane
+  is streaming, not batch-probed: it walks START order, reuses same-message
+  `X-GM-MSGID` lookups, hydrates as it goes, and caps Gmail metadata lookups at
+  32 unique messages per run so provider work cannot explode ahead of byte
+  admission. To keep the run visibly alive during a slow hydration, it emits a
+  bounded `phase=hydrating` progress tick immediately after admission and then
+  the settled progress once the record lands.
 - No change to admission (`resolveRecoveryAdmission`), backoff
   (`next_attempt_after`), terminal classification, or byte/candidate-limit
   math — the WHERE clause, byte budget, and lease semantics are untouched.

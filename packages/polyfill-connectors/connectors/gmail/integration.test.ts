@@ -179,32 +179,56 @@ function makeAttachmentMsg(): FetchMessageObject {
   });
 }
 
-function makeServedRecoveryMsg(): FetchMessageObject {
+function makeServedRecoveryMsg(
+  overrides: { attachments?: readonly number[]; emailId?: string; threadId?: string; uid?: number } = {}
+): FetchMessageObject {
+  const attachmentSizes = overrides.attachments ?? [2 * 1024 * 1024, 16];
   const bodyStructure: MessageStructureObject = {
-    childNodes: [
-      {
-        type: "application/pdf",
-        disposition: "attachment",
-        dispositionParameters: { filename: "oversized.pdf" },
-        encoding: "base64",
-        size: 2 * 1024 * 1024,
-      },
-      {
-        type: "application/pdf",
-        disposition: "attachment",
-        dispositionParameters: { filename: "small.pdf" },
-        encoding: "base64",
-        size: 16,
-      },
-    ],
+    childNodes: attachmentSizes.map((size, index) => ({
+      type: "application/pdf",
+      disposition: "attachment",
+      dispositionParameters: { filename: `attachment-${index + 1}.pdf` },
+      encoding: "base64",
+      size,
+    })),
     type: "multipart/mixed",
   };
   return makeMsg({
     bodyStructure,
-    emailId: "gmmsgid-recovery",
-    threadId: "gmthrid-recovery",
-    uid: 321,
+    emailId: overrides.emailId ?? "gmmsgid-recovery",
+    threadId: overrides.threadId ?? "gmthrid-recovery",
+    uid: overrides.uid ?? 321,
   });
+}
+
+function makeServedRecoveryGap(args: {
+  gapId: string;
+  messageId: string;
+  partIndex: number;
+  attachmentId?: string;
+}): DetailGapStartEntry {
+  const attachmentId = args.attachmentId ?? `${args.messageId}:${args.partIndex}`;
+  return {
+    gap_id: args.gapId,
+    reference_only: true,
+    status: "pending",
+    stream: "attachments",
+    record_key: attachmentId,
+    detail_locator: {
+      kind: "gmail.attachment_detail",
+      attachment_id: attachmentId,
+      message_id: args.messageId,
+      part_index: String(args.partIndex),
+    },
+  };
+}
+
+function createDeferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
 }
 
 function makeAllMailMailbox(): ListResponse {
@@ -1178,6 +1202,419 @@ test("runAttachmentBackfillAndRecoveryPass: served gaps preempt historical attac
     ),
     false,
     "the historical byte-budget page must not run in the served-gap branch"
+  );
+});
+
+test("recoverServedAttachmentGaps: an oversized first candidate admits exactly one lookup, fetch, and hydration", async () => {
+  const originalBudget = process.env.PDPP_GMAIL_ATTACHMENT_BACKFILL_PAGE_BYTES;
+  process.env.PDPP_GMAIL_ATTACHMENT_BACKFILL_PAGE_BYTES = String(ATTACHMENT_BACKFILL_PAGE_MIN_BYTES);
+  try {
+    const messagesById = new Map<string, FetchMessageObject>();
+    const servedGaps = Array.from({ length: 256 }, (_unused, index) => {
+      const messageId = `gmmsgid-${String(index).padStart(3, "0")}`;
+      const message = makeServedRecoveryMsg({
+        attachments: [index === 0 ? 2 * 1024 * 1024 : 16],
+        emailId: messageId,
+        threadId: `gmthrid-${index}`,
+        uid: 1000 + index,
+      });
+      messagesById.set(messageId, message);
+      return makeServedRecoveryGap({
+        gapId: `gap-${index}`,
+        messageId,
+        partIndex: 1,
+      });
+    });
+    const search = mock.fn((query: { emailId?: string }) => {
+      const message = query.emailId ? messagesById.get(query.emailId) : undefined;
+      return Promise.resolve(message ? [message.uid ?? 0] : []);
+    });
+    const fetchOne = mock.fn((range: string) => {
+      const uid = Number(range);
+      const message = [...messagesById.values()].find((candidate) => candidate.uid === uid);
+      assert.ok(message, `unexpected uid lookup: ${range}`);
+      return Promise.resolve(message);
+    });
+    const hydrateAttachmentMock = mock.fn((_msg: FetchMessageObject, attachment: AttachmentRecord) =>
+      Promise.resolve({
+        ...attachment,
+        blob_ref: {
+          blob_id: `blob-${attachment.id}`,
+          mime_type: attachment.content_type ?? "application/octet-stream",
+          sha256: `sha-${attachment.id}`,
+          size_bytes: attachment.size_bytes ?? 0,
+        },
+        content_sha256: `sha-${attachment.id}`,
+        content_type: attachment.content_type,
+        hydration_error: null,
+        hydration_status: "hydrated" as const,
+        size_bytes: attachment.size_bytes,
+      })
+    );
+    const emitHarness = makeRecordingEmit();
+    const emitRecord = async (stream: string, data: Record<string, unknown>): Promise<boolean> => {
+      await emitHarness.emitRecord(stream, data);
+      return true;
+    };
+
+    const summary = await recoverServedAttachmentGaps(
+      { search, fetchOne },
+      {
+        detailGaps: servedGaps,
+        emitProtocol: emitHarness.emit,
+        emitRecord,
+        hydrateAttachment: hydrateAttachmentMock as HydrateAttachmentFn,
+      }
+    );
+
+    assert.equal(search.mock.callCount(), 1, "the oversized first admitted candidate should stop the probe lane");
+    assert.equal(fetchOne.mock.callCount(), 1, "the oversized first admitted candidate should fetch once");
+    assert.equal(
+      hydrateAttachmentMock.mock.callCount(),
+      1,
+      "the oversized first admitted candidate should hydrate once"
+    );
+    assert.equal(summary.admitted, 1);
+    assert.equal(summary.recovered, 1);
+    const progressMessages = emitHarness.protocolMessages.filter((msg) => msg.type === "PROGRESS");
+    assert.equal(
+      progressMessages.length,
+      2,
+      "the run should emit hydrating and settled progress for the admitted attempt"
+    );
+    assert.match(progressMessages[0]?.message ?? "", /phase=hydrating/u);
+    assert.match(progressMessages[1]?.message ?? "", /phase=settled/u);
+    assert.match(
+      progressMessages[1]?.message ?? "",
+      /admitted=1 recovered=1 metadata_lookups=1/u,
+      "the progress message should stay bounded and non-secret"
+    );
+  } finally {
+    if (originalBudget === undefined) {
+      delete process.env.PDPP_GMAIL_ATTACHMENT_BACKFILL_PAGE_BYTES;
+    } else {
+      process.env.PDPP_GMAIL_ATTACHMENT_BACKFILL_PAGE_BYTES = originalBudget;
+    }
+  }
+});
+
+test("recoverServedAttachmentGaps: small candidates stop at budget after one rejected probe", async () => {
+  const originalBudget = process.env.PDPP_GMAIL_ATTACHMENT_BACKFILL_PAGE_BYTES;
+  process.env.PDPP_GMAIL_ATTACHMENT_BACKFILL_PAGE_BYTES = String(ATTACHMENT_BACKFILL_PAGE_MIN_BYTES);
+  try {
+    const messagesById = new Map<string, FetchMessageObject>();
+    const servedGaps = Array.from({ length: 5 }, (_unused, index) => {
+      const messageId = `gmmsgid-small-${index}`;
+      const message = makeServedRecoveryMsg({
+        attachments: [100_000],
+        emailId: messageId,
+        threadId: `gmthrid-small-${index}`,
+        uid: 2000 + index,
+      });
+      messagesById.set(messageId, message);
+      return makeServedRecoveryGap({
+        gapId: `gap-small-${index}`,
+        messageId,
+        partIndex: 1,
+      });
+    });
+    const search = mock.fn((query: { emailId?: string }) => {
+      const message = query.emailId ? messagesById.get(query.emailId) : undefined;
+      return Promise.resolve(message ? [message.uid ?? 0] : []);
+    });
+    const fetchOne = mock.fn((range: string) => {
+      const uid = Number(range);
+      const message = [...messagesById.values()].find((candidate) => candidate.uid === uid);
+      assert.ok(message, `unexpected uid lookup: ${range}`);
+      return Promise.resolve(message);
+    });
+    const hydrateAttachmentMock = mock.fn((_msg: FetchMessageObject, attachment: AttachmentRecord) =>
+      Promise.resolve({
+        ...attachment,
+        blob_ref: {
+          blob_id: `blob-${attachment.id}`,
+          mime_type: attachment.content_type ?? "application/octet-stream",
+          sha256: `sha-${attachment.id}`,
+          size_bytes: attachment.size_bytes ?? 0,
+        },
+        content_sha256: `sha-${attachment.id}`,
+        content_type: attachment.content_type,
+        hydration_error: null,
+        hydration_status: "hydrated" as const,
+        size_bytes: attachment.size_bytes,
+      })
+    );
+    const emitHarness = makeRecordingEmit();
+    const emitRecord = async (stream: string, data: Record<string, unknown>): Promise<boolean> => {
+      await emitHarness.emitRecord(stream, data);
+      return true;
+    };
+
+    const summary = await recoverServedAttachmentGaps(
+      { search, fetchOne },
+      {
+        detailGaps: servedGaps,
+        emitProtocol: emitHarness.emit,
+        emitRecord,
+        hydrateAttachment: hydrateAttachmentMock as HydrateAttachmentFn,
+      }
+    );
+
+    assert.equal(search.mock.callCount(), 3, "the first rejected overflow probe is the only extra lookup");
+    assert.equal(fetchOne.mock.callCount(), 3, "the overflow candidate should still require one fetch before stopping");
+    assert.equal(hydrateAttachmentMock.mock.callCount(), 2, "only the budgeted prefix should hydrate");
+    assert.equal(summary.admitted, 2);
+    assert.equal(summary.recovered, 2);
+    const progressMessages = emitHarness.protocolMessages.filter((msg) => msg.type === "PROGRESS");
+    assert.equal(progressMessages.length, 4, "each admitted attempt should emit hydrating and settled progress");
+    assert.deepEqual(
+      progressMessages.map((msg) => msg.message.match(/phase=([a-z]+)/u)?.[1]),
+      ["hydrating", "settled", "hydrating", "settled"]
+    );
+  } finally {
+    if (originalBudget === undefined) {
+      delete process.env.PDPP_GMAIL_ATTACHMENT_BACKFILL_PAGE_BYTES;
+    } else {
+      process.env.PDPP_GMAIL_ATTACHMENT_BACKFILL_PAGE_BYTES = originalBudget;
+    }
+  }
+});
+
+test("recoverServedAttachmentGaps: emits hydrating progress before a slow hydration resolves, then emits recovery and settled progress after record emission", async () => {
+  const message = makeServedRecoveryMsg({
+    attachments: [16],
+    emailId: "gmmsgid-slow",
+    threadId: "gmthrid-slow",
+    uid: 5000,
+  });
+  const search = mock.fn((query: { emailId?: string }) => {
+    assert.equal(query.emailId, "gmmsgid-slow");
+    return Promise.resolve([message.uid ?? 5000]);
+  });
+  const fetchOne = mock.fn((range: string) => {
+    assert.equal(range, "5000");
+    return Promise.resolve(message);
+  });
+  const hydration = createDeferred<AttachmentRecord>();
+  const hydrateAttachmentMock = mock.fn(() => hydration.promise);
+  const emitHarness = makeRecordingEmit();
+  const emitRecord = async (stream: string, data: Record<string, unknown>): Promise<boolean> => {
+    await emitHarness.emitRecord(stream, data);
+    return true;
+  };
+
+  const runPromise = recoverServedAttachmentGaps(
+    { search, fetchOne },
+    {
+      detailGaps: [
+        makeServedRecoveryGap({
+          gapId: "gap-slow",
+          messageId: "gmmsgid-slow",
+          partIndex: 1,
+        }),
+      ],
+      emitProtocol: emitHarness.emit,
+      emitRecord,
+      hydrateAttachment: hydrateAttachmentMock as HydrateAttachmentFn,
+    }
+  );
+
+  await new Promise<void>((resolve) => setImmediate(resolve));
+
+  const preResolveProgress = emitHarness.protocolMessages.filter(
+    (msg): msg is ProgressMessage => msg.type === "PROGRESS"
+  );
+  assert.equal(preResolveProgress.length, 1, "only the hydrating progress should exist before hydration resolves");
+  assert.match(preResolveProgress[0]?.message ?? "", /phase=hydrating/u);
+  assert.equal(
+    emitHarness.protocolMessages.some((msg) => msg.type === "DETAIL_GAP_RECOVERED"),
+    false,
+    "no recovery claim should emit before hydration and record emission complete"
+  );
+  assert.equal(
+    emitHarness.protocolMessages.some((msg) => msg.type === "PROGRESS" && msg.message.includes("phase=settled")),
+    false,
+    "no settled progress should emit before hydration and record emission complete"
+  );
+  assert.equal(
+    emitHarness.events.some((event) => event.kind === "record" && event.stream === "attachments"),
+    false,
+    "the attachment record must not emit before the hydration promise resolves"
+  );
+
+  hydration.resolve({
+    blob_ref: {
+      blob_id: "blob-gmmsgid-slow:1",
+      mime_type: "application/pdf",
+      sha256: "sha-gmmsgid-slow:1",
+      size_bytes: 16,
+    },
+    content_id: null,
+    content_sha256: "sha-gmmsgid-slow:1",
+    content_type: "application/pdf",
+    encoding: "base64",
+    filename: "attachment-1.pdf",
+    hydration_error: null,
+    hydration_status: "hydrated",
+    id: "gmmsgid-slow:1",
+    is_inline: false,
+    message_id: "gmmsgid-slow",
+    message_received_at: FROZEN_NOW,
+    part_index: "1",
+    size_bytes: 16,
+  });
+
+  const summary = await runPromise;
+
+  assert.equal(search.mock.callCount(), 1);
+  assert.equal(fetchOne.mock.callCount(), 1);
+  assert.equal(summary.admitted, 1);
+  assert.equal(summary.recovered, 1);
+
+  const progressMessages = emitHarness.protocolMessages.filter((msg) => msg.type === "PROGRESS");
+  assert.equal(progressMessages.length, 2, "hydrating and settled progress should both emit once the run completes");
+  assert.match(progressMessages[0]?.message ?? "", /phase=hydrating/u);
+  assert.match(progressMessages[1]?.message ?? "", /phase=settled/u);
+  const eventLabel = (event: RecordedEvent): string => {
+    if (event.kind === "message") {
+      if (event.message.type === "PROGRESS") {
+        return `progress:${event.message.message.match(/phase=([a-z]+)/u)?.[1]}`;
+      }
+      if (event.message.type === "DETAIL_GAP_RECOVERED") {
+        return "recovered";
+      }
+      return "other";
+    }
+    if (event.kind === "record") {
+      return `record:${event.stream}`;
+    }
+    return "other";
+  };
+  assert.deepEqual(emitHarness.events.map(eventLabel), [
+    "progress:hydrating",
+    "record:attachments",
+    "recovered",
+    "progress:settled",
+  ]);
+});
+
+test("recoverServedAttachmentGaps: 33 distinct lookup misses cap out at 32 unique metadata calls", async () => {
+  const servedGaps = Array.from({ length: 33 }, (_unused, index) =>
+    makeServedRecoveryGap({
+      gapId: `gap-miss-${index}`,
+      messageId: `gmmsgid-miss-${index}`,
+      partIndex: 1,
+    })
+  );
+  const search = mock.fn(() => Promise.resolve([] as number[]));
+  const fetchOne = mock.fn(() => Promise.reject(new Error("fetchOne should not run for a miss")));
+  const emitHarness = makeRecordingEmit();
+  const emitRecord = async (stream: string, data: Record<string, unknown>): Promise<boolean> => {
+    await emitHarness.emitRecord(stream, data);
+    return true;
+  };
+
+  const summary = await recoverServedAttachmentGaps(
+    { search, fetchOne },
+    {
+      detailGaps: servedGaps,
+      emitProtocol: emitHarness.emit,
+      emitRecord,
+      hydrateAttachment: mock.fn((_msg: FetchMessageObject, attachment: AttachmentRecord) =>
+        Promise.resolve({
+          ...attachment,
+          blob_ref: null,
+          content_sha256: null,
+          content_type: attachment.content_type,
+          hydration_error: "unexpected",
+          hydration_status: "failed" as const,
+          size_bytes: attachment.size_bytes,
+        })
+      ) as HydrateAttachmentFn,
+    }
+  );
+
+  assert.equal(search.mock.callCount(), 32, "the lookup cap should stop the 33rd unique Gmail metadata lookup");
+  assert.equal(fetchOne.mock.callCount(), 0, "misses never fetch a message body");
+  assert.equal(summary.admitted, 0);
+  assert.equal(summary.recovered, 0);
+  assert.equal(
+    emitHarness.protocolMessages.some((msg) => msg.type === "PROGRESS"),
+    false
+  );
+});
+
+test("recoverServedAttachmentGaps: same-message served gaps reuse one lookup", async () => {
+  const message = makeServedRecoveryMsg({
+    attachments: [16, 24],
+    emailId: "gmmsgid-cache",
+    threadId: "gmthrid-cache",
+    uid: 4000,
+  });
+  const search = mock.fn((query: { emailId?: string }) => {
+    if (query.emailId !== "gmmsgid-cache") {
+      return Promise.resolve([]);
+    }
+    return Promise.resolve([message.uid ?? 4000]);
+  });
+  const fetchOne = mock.fn((range: string) => {
+    assert.equal(range, "4000");
+    return Promise.resolve(message);
+  });
+  const hydrateAttachmentMock = mock.fn((_msg: FetchMessageObject, attachment: AttachmentRecord) =>
+    Promise.resolve({
+      ...attachment,
+      blob_ref: {
+        blob_id: `blob-${attachment.id}`,
+        mime_type: attachment.content_type ?? "application/octet-stream",
+        sha256: `sha-${attachment.id}`,
+        size_bytes: attachment.size_bytes ?? 0,
+      },
+      content_sha256: `sha-${attachment.id}`,
+      content_type: attachment.content_type,
+      hydration_error: null,
+      hydration_status: "hydrated" as const,
+      size_bytes: attachment.size_bytes,
+    })
+  );
+  const emitHarness = makeRecordingEmit();
+  const emitRecord = async (stream: string, data: Record<string, unknown>): Promise<boolean> => {
+    await emitHarness.emitRecord(stream, data);
+    return true;
+  };
+
+  const summary = await recoverServedAttachmentGaps(
+    { search, fetchOne },
+    {
+      detailGaps: [
+        makeServedRecoveryGap({
+          gapId: "gap-cache-1",
+          messageId: "gmmsgid-cache",
+          partIndex: 1,
+        }),
+        makeServedRecoveryGap({
+          gapId: "gap-cache-2",
+          messageId: "gmmsgid-cache",
+          partIndex: 2,
+        }),
+      ],
+      emitProtocol: emitHarness.emit,
+      emitRecord,
+      hydrateAttachment: hydrateAttachmentMock as HydrateAttachmentFn,
+    }
+  );
+
+  assert.equal(search.mock.callCount(), 1, "same-message gaps should reuse the cached Gmail metadata lookup");
+  assert.equal(fetchOne.mock.callCount(), 1, "same-message gaps should fetch the message only once");
+  assert.equal(hydrateAttachmentMock.mock.callCount(), 2, "both same-message gaps should be attempted");
+  assert.equal(summary.admitted, 2);
+  assert.equal(summary.recovered, 2);
+  assert.equal(emitHarness.protocolMessages.filter((msg) => msg.type === "PROGRESS").length, 4);
+  assert.deepEqual(
+    emitHarness.protocolMessages
+      .filter((msg): msg is ProgressMessage => msg.type === "PROGRESS")
+      .map((msg) => msg.message.match(/phase=([a-z]+)/u)?.[1]),
+    ["hydrating", "settled", "hydrating", "settled"]
   );
 });
 

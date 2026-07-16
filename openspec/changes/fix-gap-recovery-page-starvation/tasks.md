@@ -16,11 +16,14 @@
       attachment detail backlog exists (not only on explicit
       `streamsToBackfill`).
 - [x] Add a Gmail-local served-gap recovery pass that treats valid served
-      attachment gaps as the current bounded work unit, probing Gmail
-      `X-GM-MSGID` via `search({ emailId })`, admitting a positional
-      byte-budget prefix, and leaving unadmitted gaps untouched; when no
-      valid served gaps are handed to the connector, the ordinary
-      historical crawl/cursor advancement resumes.
+      attachment gaps as the current bounded work unit, streaming Gmail
+      `X-GM-MSGID` probes via `search({ emailId })`, caching same-message
+      lookups, admitting a positional byte-budget prefix, capping provider
+      metadata work at 32 unique lookups, emitting `phase=hydrating`
+      progress immediately after admission and settled progress after record
+      emission, and leaving unadmitted gaps untouched; when no valid served
+      gaps are handed to the connector, the ordinary historical
+      crawl/cursor advancement resumes.
 - [x] Reconcile the recovered diff against current `main` (typecheck + full
       Gmail connector test suite green).
 
@@ -59,6 +62,9 @@
 - [x] Add mutation-resistant regression: served gap re-fails hydration → no
       `DETAIL_GAP_RECOVERED`, attachment lands in `gapKeys`/`failedRecords`
       (the ordinary requeue path) so the durable gap stays pending/retryable.
+- [x] Add observability regression: slow admitted hydration emits
+      `phase=hydrating` progress before the promise resolves, then only
+      settles recovery after hydration and record emission complete.
 - [x] Make SQLite's `last_attempt_at` fallback symmetric with Postgres via
       `NULLIF(last_attempt_at, '')` in both engines' `ORDER BY`.
 - [x] Re-run focused SQLite suite, isolated-throwaway-Postgres suite (never

@@ -1293,17 +1293,6 @@ export interface AttachmentBackfillCandidate {
   readonly attachmentBytes: number;
   readonly uid: number;
 }
-
-interface ServedAttachmentRecoveryCandidate {
-  readonly attachment: AttachmentRecord;
-  readonly attachmentBytes: number;
-  readonly gap: DetailGapStartEntry;
-  readonly message: FetchMessageObject;
-  // Positional admission key only: the trim helper only inspects
-  // attachmentBytes, but it is typed against UID-shaped candidates.
-  readonly uid: number;
-}
-
 export interface ServedAttachmentRecoverySummary {
   admitted: number;
   recovered: number;
@@ -1311,6 +1300,11 @@ export interface ServedAttachmentRecoverySummary {
 
 type GmailMessageLookupClient = Pick<ImapFlow, "search" | "fetchOne">;
 type GmailAttachmentBackfillClient = GmailMessageLookupClient & Pick<ImapFlow, "fetch">;
+
+// Bound the served-gap probe lane so START.detail_gaps can never fan out into
+// unbounded Gmail metadata work before byte admission has a chance to stop the
+// prefix. Same-message gaps reuse a single lookup through the cache.
+const SERVED_ATTACHMENT_RECOVERY_METADATA_LOOKUP_LIMIT = 32;
 
 /**
  * Trim a candidate list — MUST already be sorted ascending by UID by the
@@ -1405,54 +1399,164 @@ async function fetchGmailMessageByMessageId(
   return message || null;
 }
 
-async function probeServedAttachmentRecoveryCandidates(
+function buildServedAttachmentRecoveryProgressMessage(args: {
+  admitted: number;
+  metadataLookups: number;
+  phase: "hydrating" | "settled";
+  recovered: number;
+}): string {
+  return `Gmail served attachment-gap recovery phase=${args.phase} admitted=${args.admitted} recovered=${args.recovered} metadata_lookups=${args.metadataLookups}`;
+}
+
+async function emitServedAttachmentRecoveryProgress(
+  emitProtocol: (msg: EmittedMessage) => Promise<void>,
+  progress: {
+    admitted: number;
+    metadataLookups: number;
+    phase: "hydrating" | "settled";
+    recovered: number;
+  }
+): Promise<void> {
+  await emitProtocol({
+    type: "PROGRESS",
+    stream: "attachments",
+    message: buildServedAttachmentRecoveryProgressMessage(progress),
+    count: progress.phase === "hydrating" ? progress.admitted : progress.recovered,
+    total: progress.phase === "hydrating" ? progress.metadataLookups : progress.admitted,
+  });
+}
+
+interface ServedAttachmentRecoveryState {
+  admitted: number;
+  admittedBytesTotal: number;
+  messageCache: Map<string, FetchMessageObject | null>;
+  metadataLookups: number;
+  recovered: number;
+  recoveredAttachmentGapIds: Set<string>;
+}
+
+type ServedAttachmentRecoveryLookupResult = FetchMessageObject | null | "metadata_lookup_limit_reached";
+
+async function loadServedAttachmentRecoveryMessage(
   client: GmailMessageLookupClient,
-  detailGaps: readonly DetailGapStartEntry[] | undefined
-): Promise<ServedAttachmentRecoveryCandidate[]> {
-  const servedGaps = servedAttachmentDetailGaps(detailGaps);
-  if (servedGaps.length === 0) {
-    return [];
+  messageId: string,
+  state: ServedAttachmentRecoveryState
+): Promise<ServedAttachmentRecoveryLookupResult> {
+  const cachedMessage = state.messageCache.get(messageId);
+  if (cachedMessage !== undefined) {
+    return cachedMessage;
   }
-  const messageCache = new Map<string, FetchMessageObject | null>();
-  const candidates: ServedAttachmentRecoveryCandidate[] = [];
-  for (const gap of servedGaps) {
-    const locator = normalizeGmailAttachmentRecoveryLocator(gap);
-    if (!locator) {
-      continue;
-    }
-    let message = messageCache.get(locator.messageId);
-    if (message === undefined) {
-      message = await fetchGmailMessageByMessageId(client, locator.messageId);
-      messageCache.set(locator.messageId, message);
-    }
-    if (!message) {
-      continue;
-    }
-    const messageKey = String(message.emailId ?? locator.messageId);
-    const receivedAt = perMessageInternalDateToIso(message.internalDate, nowIso);
-    const attachments = decodeBodystructureForAttachments(message.bodyStructure, messageKey, receivedAt);
-    const normalizedAttachmentKey = normalizeAttachmentRecoveryKey(gap.record_key);
-    if (!normalizedAttachmentKey) {
-      continue;
-    }
-    const attachment = attachments.find((candidate) =>
-      attachmentDetailGapMatches(gap, candidate, normalizedAttachmentKey)
-    );
-    if (!attachment) {
-      continue;
-    }
-    candidates.push({
-      attachment,
-      attachmentBytes:
-        typeof attachment.size_bytes === "number"
-          ? attachment.size_bytes
-          : ATTACHMENT_BACKFILL_UNKNOWN_SIZE_FALLBACK_BYTES,
-      gap,
-      message,
-      uid: candidates.length + 1,
-    });
+  if (state.metadataLookups >= SERVED_ATTACHMENT_RECOVERY_METADATA_LOOKUP_LIMIT) {
+    return "metadata_lookup_limit_reached";
   }
-  return candidates;
+  state.metadataLookups += 1;
+  const message = await fetchGmailMessageByMessageId(client, messageId);
+  state.messageCache.set(messageId, message);
+  return message;
+}
+
+async function settleServedAttachmentRecoveryAttempt(
+  deps: {
+    attachmentCoverage?: AttachmentDetailCoverage;
+    detailGaps?: readonly DetailGapStartEntry[] | undefined;
+    emitProtocol: (msg: EmittedMessage) => Promise<void>;
+    emitRecord: EmitRecordFn;
+  },
+  state: ServedAttachmentRecoveryState,
+  hydrated: AttachmentRecord
+): Promise<void> {
+  if (deps.attachmentCoverage) {
+    recordAttachmentCoverage(deps.attachmentCoverage, hydrated);
+  }
+  const emitted = await deps.emitRecord("attachments", { ...hydrated });
+  if (emitted && hydrated.hydration_status === "hydrated") {
+    const recoveredGaps = findRecoveredAttachmentDetailGaps(deps.detailGaps, hydrated, state.recoveredAttachmentGapIds);
+    for (const recoveredGap of recoveredGaps) {
+      state.recoveredAttachmentGapIds.add(recoveredGap.gap_id);
+      await deps.emitProtocol({
+        type: "DETAIL_GAP_RECOVERED",
+        reference_only: true,
+        gap_id: recoveredGap.gap_id,
+        record_key: hydrated.id,
+        stream: "attachments",
+      });
+      state.recovered += 1;
+    }
+  }
+  // Emit bounded, non-secret progress as each admitted attempt settles so a
+  // long single hydration is visible before the whole recovery lane ends.
+  await emitServedAttachmentRecoveryProgress(deps.emitProtocol, {
+    admitted: state.admitted,
+    metadataLookups: state.metadataLookups,
+    phase: "settled",
+    recovered: state.recovered,
+  });
+}
+
+async function processServedAttachmentRecoveryGap(
+  client: GmailMessageLookupClient,
+  gap: DetailGapStartEntry,
+  deps: {
+    attachmentCoverage?: AttachmentDetailCoverage;
+    detailGaps?: readonly DetailGapStartEntry[] | undefined;
+    emitProtocol: (msg: EmittedMessage) => Promise<void>;
+    emitRecord: EmitRecordFn;
+    hydrateAttachment: HydrateAttachmentFn;
+  },
+  state: ServedAttachmentRecoveryState,
+  byteBudget: number
+): Promise<boolean> {
+  if (state.admitted > 0 && state.admittedBytesTotal >= byteBudget) {
+    return true;
+  }
+
+  const locator = normalizeGmailAttachmentRecoveryLocator(gap);
+  if (!locator) {
+    return false;
+  }
+
+  const loadedMessage = await loadServedAttachmentRecoveryMessage(client, locator.messageId, state);
+  if (loadedMessage === "metadata_lookup_limit_reached") {
+    return true;
+  }
+  if (!loadedMessage) {
+    return false;
+  }
+
+  const normalizedAttachmentKey = normalizeAttachmentRecoveryKey(gap.record_key);
+  if (!normalizedAttachmentKey) {
+    return false;
+  }
+
+  const messageKey = String(loadedMessage.emailId ?? locator.messageId);
+  const receivedAt = perMessageInternalDateToIso(loadedMessage.internalDate, nowIso);
+  const attachments = decodeBodystructureForAttachments(loadedMessage.bodyStructure, messageKey, receivedAt);
+  const attachment = attachments.find((candidate) =>
+    attachmentDetailGapMatches(gap, candidate, normalizedAttachmentKey)
+  );
+  if (!attachment) {
+    return false;
+  }
+
+  const attachmentBytes =
+    typeof attachment.size_bytes === "number" ? attachment.size_bytes : ATTACHMENT_BACKFILL_UNKNOWN_SIZE_FALLBACK_BYTES;
+  if (state.admitted > 0 && state.admittedBytesTotal + attachmentBytes > byteBudget) {
+    return true;
+  }
+
+  state.admitted += 1;
+  state.admittedBytesTotal += attachmentBytes;
+
+  await emitServedAttachmentRecoveryProgress(deps.emitProtocol, {
+    admitted: state.admitted,
+    metadataLookups: state.metadataLookups,
+    phase: "hydrating",
+    recovered: state.recovered,
+  });
+
+  const hydrated = await deps.hydrateAttachment(loadedMessage, attachment);
+  await settleServedAttachmentRecoveryAttempt(deps, state, hydrated);
+  return false;
 }
 
 export async function recoverServedAttachmentGaps(
@@ -1466,38 +1570,33 @@ export async function recoverServedAttachmentGaps(
     recoveredAttachmentGapIds?: Set<string>;
   }
 ): Promise<ServedAttachmentRecoverySummary> {
-  const candidates = await probeServedAttachmentRecoveryCandidates(client, deps.detailGaps);
-  if (candidates.length === 0) {
+  const servedGaps = servedAttachmentDetailGaps(deps.detailGaps);
+  if (servedGaps.length === 0) {
     return { admitted: 0, recovered: 0 };
   }
   const byteBudget = resolveAttachmentBackfillPageByteBudget();
-  const { admittedCount } = trimAttachmentBackfillPageToByteBudget(candidates, byteBudget);
-  const admittedCandidates = candidates.slice(0, admittedCount);
-  const recoveredAttachmentGapIds = deps.recoveredAttachmentGapIds ?? new Set<string>();
-  let recovered = 0;
-  for (const candidate of admittedCandidates) {
-    const hydrated = await deps.hydrateAttachment(candidate.message, candidate.attachment);
-    if (deps.attachmentCoverage) {
-      recordAttachmentCoverage(deps.attachmentCoverage, hydrated);
-    }
-    const emitted = await deps.emitRecord("attachments", { ...hydrated });
-    if (!emitted || hydrated.hydration_status !== "hydrated") {
-      continue;
-    }
-    const recoveredGaps = findRecoveredAttachmentDetailGaps(deps.detailGaps, hydrated, recoveredAttachmentGapIds);
-    for (const gap of recoveredGaps) {
-      recoveredAttachmentGapIds.add(gap.gap_id);
-      await deps.emitProtocol({
-        type: "DETAIL_GAP_RECOVERED",
-        reference_only: true,
-        gap_id: gap.gap_id,
-        record_key: hydrated.id,
-        stream: "attachments",
-      });
-      recovered += 1;
+  const recoveryState: ServedAttachmentRecoveryState = {
+    admitted: 0,
+    admittedBytesTotal: 0,
+    metadataLookups: 0,
+    messageCache: new Map<string, FetchMessageObject | null>(),
+    recovered: 0,
+    recoveredAttachmentGapIds: deps.recoveredAttachmentGapIds ?? new Set<string>(),
+  };
+  const recoveryAttemptDeps = {
+    ...(deps.attachmentCoverage ? { attachmentCoverage: deps.attachmentCoverage } : {}),
+    detailGaps: deps.detailGaps,
+    emitProtocol: deps.emitProtocol,
+    emitRecord: deps.emitRecord,
+    hydrateAttachment: deps.hydrateAttachment,
+  };
+
+  for (const gap of servedGaps) {
+    if (await processServedAttachmentRecoveryGap(client, gap, recoveryAttemptDeps, recoveryState, byteBudget)) {
+      break;
     }
   }
-  return { admitted: admittedCandidates.length, recovered };
+  return { admitted: recoveryState.admitted, recovered: recoveryState.recovered };
 }
 
 export async function runAttachmentBackfillAndRecoveryPass(args: {
