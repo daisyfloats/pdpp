@@ -51,20 +51,27 @@ function seedInstance(connectorInstanceId, connectorId) {
 
 let seededEventSeq = 0;
 
-/** Append a terminal spine event carrying a collection_facts block. */
+/**
+ * Append a terminal spine event. `streams` omitted/undefined means no
+ * collection_facts block at all — the shape a real recovery-only run's
+ * terminal event actually has (buildCollectionFacts returns null
+ * unconditionally for a recovery-only run; see connector-gap-bounding.ts).
+ */
 function seedTerminalEvent({
   runId,
   occurredAt,
   connectorInstanceId = null,
   streams,
   eventType = 'run.completed',
+  recoveryOnly = false,
 }) {
   seededEventSeq += 1;
   const data = {
     ...(connectorInstanceId
       ? { connector_instance_id: connectorInstanceId, connection_id: connectorInstanceId }
       : {}),
-    collection_facts: { reference_only: true, schema_version: 1, streams },
+    ...(recoveryOnly ? { recovery_only: true } : {}),
+    ...(streams === undefined ? {} : { collection_facts: { reference_only: true, schema_version: 1, streams } }),
   };
   getDb()
     .prepare(
@@ -223,5 +230,129 @@ test('fold failure: rows stay visibly non-fresh and the failed pass reconciles n
     const evidence = await getConnectorSummaryEvidence('cin_a');
     assert.equal(evidence.state, 'fresh');
     assert.equal(evidence.last_error, null);
+  });
+});
+
+// openspec/changes/fix-recovery-run-lifecycle: a real recovery-only run's
+// terminal event carries NO collection_facts block at all — buildCollectionFacts
+// returns null unconditionally for a recovery-only run (see
+// connector-gap-bounding-recovery-only-facts.test.js), because gap hydration
+// during recovery-only draining is never a genuine list-pass inventory
+// measurement. So the fold needs no recovery-only special case: a recovery-only
+// terminal event simply has nothing to fold, and every stream's stored fact —
+// VALUE AND PROVENANCE (run_id, evidence_as_of) both — is left completely
+// untouched by it. Current gap/recovery state is read separately from the live
+// detail-gap store (`pendingDetailGaps`/`terminalDetailGapsByStream` in
+// ref-control.ts), never restated here. See collection-report-projection.test.js
+// for that live-gap-state coverage.
+
+test('fold: a recovery-only terminal event with no collection_facts leaves stored evidence (value AND provenance) completely untouched', async () => {
+  await withTempDb(async () => {
+    seedInstance('cin_a', 'amazon');
+    await rebuildConnectorSummaryEvidence();
+    // Prior full-scope run: orders and order_items both measured complete.
+    seedTerminalEvent({
+      runId: 'run_1',
+      occurredAt: '2026-06-17T10:00:00.000Z',
+      connectorInstanceId: 'cin_a',
+      streams: [
+        { stream: 'orders', collected: 40, considered: 40, checkpoint: 'committed' },
+        { stream: 'order_items', collected: 22, considered: 22, checkpoint: 'committed' },
+      ],
+    });
+    // Recovery-only run: served/recovered detail gaps for order_items, but
+    // its terminal event carries no collection_facts block at all (streams
+    // omitted from seedTerminalEvent — the real shape buildCollectionFacts
+    // produces for a recovery-only run).
+    seedTerminalEvent({
+      runId: 'run_2',
+      occurredAt: '2026-06-17T11:00:00.000Z',
+      connectorInstanceId: 'cin_a',
+      recoveryOnly: true,
+    });
+    await reconcileDirtyConnectorSummaryEvidence();
+    const facts = factsFor(await getConnectorSummaryEvidence('cin_a'));
+    assert.equal(facts.orders.fact.checkpoint, 'committed', 'untouched stream keeps prior evidence');
+    assert.equal(facts.orders.run_id, 'run_1', 'provenance is NOT restamped to the recovery-only run');
+    assert.equal(facts.orders.evidence_as_of, '2026-06-17T10:00:00.000Z', 'evidence age is NOT restamped either');
+    assert.equal(facts.order_items.fact.checkpoint, 'committed', 'stream the recovery run served/recovered ALSO keeps prior evidence');
+    assert.equal(facts.order_items.fact.considered, 22);
+    assert.equal(facts.order_items.run_id, 'run_1', 'provenance for the touched stream is not restamped either');
+    assert.equal(facts.order_items.evidence_as_of, '2026-06-17T10:00:00.000Z');
+  });
+});
+
+test('fold: a genuine full-scope run after a recovery-only run still replaces evidence normally (unchanged prior behavior)', async () => {
+  await withTempDb(async () => {
+    seedInstance('cin_a', 'amazon');
+    await rebuildConnectorSummaryEvidence();
+    seedTerminalEvent({
+      runId: 'run_1',
+      occurredAt: '2026-06-17T10:00:00.000Z',
+      connectorInstanceId: 'cin_a',
+      streams: [{ stream: 'order_items', collected: 22, considered: 22, checkpoint: 'committed' }],
+    });
+    seedTerminalEvent({
+      runId: 'run_2',
+      occurredAt: '2026-06-17T11:00:00.000Z',
+      connectorInstanceId: 'cin_a',
+      recoveryOnly: true,
+    });
+    // A later genuine full-scope run DOES walk the list pass and reports
+    // fresh, real inventory evidence — this must replace the stored fact
+    // (and its provenance) exactly as before recovery-only runs existed.
+    seedTerminalEvent({
+      runId: 'run_3',
+      occurredAt: '2026-06-17T12:00:00.000Z',
+      connectorInstanceId: 'cin_a',
+      streams: [{ stream: 'order_items', collected: 20, considered: 22, checkpoint: 'committed' }],
+    });
+    await reconcileDirtyConnectorSummaryEvidence();
+    const facts = factsFor(await getConnectorSummaryEvidence('cin_a'));
+    assert.equal(facts.order_items.fact.collected, 20, 'the genuine newer measurement replaces the stored fact');
+    assert.equal(facts.order_items.run_id, 'run_3', 'provenance correctly advances to the run that actually measured it');
+  });
+});
+
+// Amazon-shaped acceptance test reproducing run_1784155457650: a recovery-only
+// run emits 15 run.detail_gap_recovered events and drains pending gaps to
+// zero. Its terminal event carries no collection_facts (per
+// buildCollectionFacts's unconditional-null rule), so both orders and
+// order_items keep their prior evidence and provenance untouched. Current
+// gap-drain state (pending_detail_gaps now 0) is proven separately at the
+// ref-control.ts collection-report layer, which reads the live gap store —
+// see collection-report-projection.test.js's matching acceptance test.
+test('acceptance: Amazon-shaped recovery-only run (15 gaps recovered) leaves stored evidence for both streams untouched', async () => {
+  await withTempDb(async () => {
+    seedInstance('cin_a8ec003e6d441205d646f178', 'amazon');
+    await rebuildConnectorSummaryEvidence();
+    seedTerminalEvent({
+      runId: 'run_1784100000000',
+      occurredAt: '2026-07-10T00:00:00.000Z',
+      connectorInstanceId: 'cin_a8ec003e6d441205d646f178',
+      streams: [
+        { stream: 'orders', collected: 40, considered: 40, checkpoint: 'committed' },
+        { stream: 'order_items', collected: 212, considered: 212, checkpoint: 'committed' },
+      ],
+    });
+    // run_1784155457650-shaped: recovery-only, no collection_facts block.
+    seedTerminalEvent({
+      runId: 'run_1784155457650',
+      occurredAt: '2026-07-15T22:45:32.686Z',
+      connectorInstanceId: 'cin_a8ec003e6d441205d646f178',
+      recoveryOnly: true,
+    });
+    await reconcileDirtyConnectorSummaryEvidence();
+    const facts = factsFor(await getConnectorSummaryEvidence('cin_a8ec003e6d441205d646f178'));
+    assert.equal(facts.orders.fact.checkpoint, 'committed', 'orders keeps prior evidence');
+    assert.equal(facts.orders.fact.considered, 40);
+    assert.equal(facts.orders.run_id, 'run_1784100000000', 'orders provenance is not restamped to the recovery run');
+    assert.equal(facts.order_items.fact.checkpoint, 'committed', 'order_items (touched/recovered) also keeps prior evidence');
+    assert.equal(facts.order_items.fact.considered, 212);
+    assert.equal(
+      facts.order_items.run_id,
+      'run_1784100000000',
+      'order_items provenance is not restamped to the recovery run either'
+    );
   });
 });

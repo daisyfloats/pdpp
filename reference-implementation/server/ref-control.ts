@@ -2343,6 +2343,13 @@ interface EffectiveStreamFact {
  * streams it did not attempt. Stored run-local pending-gap counts are
  * dropped — the durable gap store is the current retry contract, and a stale
  * stored count must not fabricate a retryable gap.
+ *
+ * A recovery-only classifying run's `collection_facts` is always `null`
+ * (see `buildCollectionFacts`'s `recoveryOnly` handling in
+ * connector-gap-bounding.ts — a recovery-only run performs no forward/list
+ * inventory pass, so it cannot produce a trustworthy fact for any stream),
+ * so every stream falls through to the stored/prior fact below with its own
+ * unmodified provenance. No recovery-only special case is needed here.
  */
 function resolveEffectiveStreamFacts(input: {
   readonly collectionFacts: RuntimeCollectionFacts | null;

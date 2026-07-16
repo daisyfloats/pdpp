@@ -1057,3 +1057,132 @@ test('carry-forward: an undeclared fact-only stream resting unknown does NOT tri
     'an undeclared unknown stream must not override a clean connection axis'
   );
 });
+
+// openspec/changes/fix-recovery-run-lifecycle: a recovery-only run performs
+// no forward/list inventory pass by definition, so `buildCollectionFacts`
+// (connector-gap-bounding.ts) returns null for it unconditionally — a
+// recovery-only classifying run's `collection_facts` is therefore always
+// null/absent here, not a thin fact to overlay. `resolveEffectiveStreamFacts`
+// needs no recovery-only-specific code: with collectionFacts empty, every
+// stream falls through to the stored fact, with that fact's own provenance
+// (evidence_as_of/run_id) completely untouched. Current gap-drain state is a
+// SEPARATE channel: `pendingDetailGaps`/`terminalDetailGapsByStream` are live
+// reads from the durable gap store, folded independently of collectionFacts.
+
+test('recovery-only classifying run (collection_facts null) falls through to stored inventory evidence with its ORIGINAL provenance', () => {
+  const entries = buildCollectionReport({
+    collectionFacts: null,
+    collectionFactsAsOf: '2026-07-15T22:45:32.686Z',
+    collectionFactsRunId: 'run_1784155457650',
+    latestStreamFacts: storedFacts(
+      [fact({ stream: 'order_items', collected: 212, considered: 212, checkpoint: 'committed' })],
+      { asOf: '2026-07-10T00:00:00.000Z', runId: 'run_old' }
+    ),
+    manifestStreams: [{ name: 'order_items', coverage_strategy: 'checkpoint_window', freshness_strategy: 'scheduled_window' }],
+    freshness: 'fresh',
+    attentionOpen: false,
+    refresh: null,
+  });
+  const entry = entryFor(entries, 'order_items');
+  assert.equal(entry.coverage_condition, 'complete', 'stored inventory evidence is untouched by the recovery-only run');
+  assert.equal(entry.considered, 212);
+  assert.equal(
+    entry.evidence_as_of,
+    '2026-07-10T00:00:00.000Z',
+    "proof age is the STORED fact's own timestamp, never the recovery-only run's"
+  );
+});
+
+test('current gap-drain progress reads live from pendingDetailGaps, independent of the (null) collection_facts', () => {
+  // A recovery-only run recovered the one pending gap for order_items down
+  // to zero. Its own collection_facts is null (no inventory pass), but the
+  // live gap-store input still reflects the drain — the two channels stay
+  // separate: inventory evidence/provenance untouched, current gap count live.
+  const entriesBeforeDrain = buildCollectionReport({
+    collectionFacts: null,
+    latestStreamFacts: storedFacts([fact({ stream: 'order_items', collected: 212, considered: 212, checkpoint: 'committed' })]),
+    manifestStreams: [{ name: 'order_items', coverage_strategy: 'checkpoint_window', freshness_strategy: 'scheduled_window' }],
+    pendingDetailGaps: [{ reason: 'temporary_unavailable', status: 'pending', stream: 'order_items' }],
+    freshness: 'fresh',
+    attentionOpen: false,
+    refresh: null,
+  });
+  const beforeEntry = entryFor(entriesBeforeDrain, 'order_items');
+  assert.equal(beforeEntry.pending_detail_gaps, 1);
+
+  const entriesAfterDrain = buildCollectionReport({
+    collectionFacts: null,
+    latestStreamFacts: storedFacts([fact({ stream: 'order_items', collected: 212, considered: 212, checkpoint: 'committed' })]),
+    manifestStreams: [{ name: 'order_items', coverage_strategy: 'checkpoint_window', freshness_strategy: 'scheduled_window' }],
+    pendingDetailGaps: [],
+    freshness: 'fresh',
+    attentionOpen: false,
+    refresh: null,
+  });
+  const afterEntry = entryFor(entriesAfterDrain, 'order_items');
+  assert.equal(afterEntry.pending_detail_gaps, 0, 'current gap count reflects the drain');
+  assert.equal(afterEntry.coverage_condition, 'complete', 'inventory evidence itself is unaffected by the drain');
+  assert.equal(afterEntry.considered, 212, 'considered denominator is unchanged — it never came from the recovery-only run');
+});
+
+test('a non-recovery-only classifying run still fully replaces the stored fact (existing behavior unchanged)', () => {
+  const entries = buildCollectionReport({
+    collectionFacts: {
+      streams: [fact({ stream: 'order_items', collected: 0, considered: null, checkpoint: 'not_staged' })],
+    },
+    collectionFactsAsOf: '2026-07-15T22:45:32.686Z',
+    collectionFactsRunId: 'run_full_scope_failed',
+    latestStreamFacts: storedFacts(
+      [fact({ stream: 'order_items', collected: 212, considered: 212, checkpoint: 'committed' })],
+      { asOf: '2026-07-10T00:00:00.000Z', runId: 'run_old' }
+    ),
+    manifestStreams: [{ name: 'order_items', coverage_strategy: 'checkpoint_window', freshness_strategy: 'scheduled_window' }],
+    freshness: 'fresh',
+    attentionOpen: false,
+    refresh: null,
+  });
+  const entry = entryFor(entries, 'order_items');
+  assert.equal(
+    entry.coverage_condition,
+    'unknown',
+    'a genuinely failed/unresolved full-scope attempt must still replace stale proof (unchanged prior behavior)'
+  );
+});
+
+// Amazon-shaped acceptance test reproducing run_1784155457650: a recovery-only
+// run recovers 15 pending detail gaps and drains the backlog to zero. Its
+// collection_facts is null, so BOTH orders and order_items keep their prior
+// evidence and provenance completely untouched; only the live pending-gap
+// count (read separately) reflects the drain.
+test('acceptance: Amazon-shaped recovery-only run (15 gaps recovered, pending drained to zero) leaves both streams evidence+provenance untouched', () => {
+  const priorEvidenceAsOf = '2026-07-10T00:00:00.000Z';
+  const entries = buildCollectionReport({
+    collectionFacts: null,
+    collectionFactsAsOf: '2026-07-15T22:45:32.686Z',
+    collectionFactsRunId: 'run_1784155457650',
+    latestStreamFacts: storedFacts(
+      [
+        fact({ stream: 'orders', collected: 40, considered: 40, checkpoint: 'committed' }),
+        fact({ stream: 'order_items', collected: 212, considered: 212, checkpoint: 'committed' }),
+      ],
+      { asOf: priorEvidenceAsOf, runId: 'run_1784100000000' }
+    ),
+    manifestStreams: [
+      { name: 'orders', coverage_strategy: 'checkpoint_window', freshness_strategy: 'scheduled_window' },
+      { name: 'order_items', coverage_strategy: 'checkpoint_window', freshness_strategy: 'scheduled_window' },
+    ],
+    pendingDetailGaps: [], // drained to zero by the recovery-only run
+    freshness: 'fresh',
+    attentionOpen: false,
+    refresh: null,
+  });
+  const orders = entryFor(entries, 'orders');
+  const orderItems = entryFor(entries, 'order_items');
+  assert.equal(orders.coverage_condition, 'complete', 'orders keeps prior evidence');
+  assert.equal(orders.considered, 40);
+  assert.equal(orders.evidence_as_of, priorEvidenceAsOf, 'orders provenance is the prior run\'s, not the recovery run\'s');
+  assert.equal(orderItems.coverage_condition, 'complete', 'order_items (touched/recovered) also keeps prior evidence');
+  assert.equal(orderItems.considered, 212);
+  assert.equal(orderItems.evidence_as_of, priorEvidenceAsOf, 'order_items provenance is also not restamped');
+  assert.equal(orderItems.pending_detail_gaps, 0, 'the drain to zero is still reflected via the live gap-store input');
+});

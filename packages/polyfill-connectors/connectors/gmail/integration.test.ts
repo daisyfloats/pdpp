@@ -37,8 +37,13 @@ import { buildDetailCoverageMessage } from "../../src/connector-runtime.ts";
 import { runtimeBlobUploadAvailable } from "../../src/reference-blob-uploader.ts";
 import { type EmittedRecord, makeRecordingEmit, type RecordedEvent } from "../../src/test-harness.ts";
 import {
+  ATTACHMENT_BACKFILL_PAGE_DEFAULT_BYTES,
+  ATTACHMENT_BACKFILL_PAGE_MAX_BYTES,
+  ATTACHMENT_BACKFILL_PAGE_MIN_BYTES,
+  ATTACHMENT_BACKFILL_UNKNOWN_SIZE_FALLBACK_BYTES,
   type AttachmentDetailCoverage,
   addAttachmentBackfillRecordToSummary,
+  attachmentBackfillPageByteBudget,
   buildAttachmentDetailCoverageMessage,
   buildAttachmentDetailGap,
   createAttachmentBackfillSummary,
@@ -55,6 +60,7 @@ import {
   processMessage,
   recordAttachmentCoverage,
   redactEmailForProgress,
+  resolveAttachmentBackfillPageByteBudget,
   resolveAttachmentBackfillWindowUids,
   resolveGmailAddressFromEnv,
   resolveGmailPasswordFromEnv,
@@ -62,6 +68,7 @@ import {
   selectAllMailFetchRange,
   selectAttachmentBackfillFetchRange,
   shouldBackfillAttachments,
+  trimAttachmentBackfillPageToByteBudget,
   validateAttachmentHydrationPreflight,
 } from "./index.ts";
 import type { AttachmentRecord, ProgressMessage, StreamRequest } from "./types.ts";
@@ -904,6 +911,126 @@ test("resolveAttachmentBackfillWindowUids: env override must be a positive integ
     resolveAttachmentBackfillWindowUids({ PDPP_GMAIL_ATTACHMENT_BACKFILL_WINDOW_UIDS: "12x" }),
     DEFAULT_ATTACHMENT_BACKFILL_WINDOW_UIDS
   );
+});
+
+// openspec/changes/fix-recovery-run-lifecycle: the historical attachment
+// backfill's actual unit of completed work is a byte-cost-bounded page, not
+// the coarse selectAttachmentBackfillFetchRange UID ceiling above. Mirrors
+// reference-implementation/runtime/detail-gap-paging.js's
+// byte-budget/EWMA/trim-to-budget pattern as Gmail-local policy.
+
+test("attachmentBackfillPageByteBudget: clamps to the configured min/max range", () => {
+  assert.equal(attachmentBackfillPageByteBudget(), ATTACHMENT_BACKFILL_PAGE_DEFAULT_BYTES);
+  // Below the minimum falls back to the default, mirroring
+  // detail-gap-paging.js's boundedPositiveInteger (below-min is treated as
+  // an invalid override, not clamped up).
+  assert.equal(attachmentBackfillPageByteBudget(1), ATTACHMENT_BACKFILL_PAGE_DEFAULT_BYTES);
+  assert.equal(
+    attachmentBackfillPageByteBudget(ATTACHMENT_BACKFILL_PAGE_MIN_BYTES),
+    ATTACHMENT_BACKFILL_PAGE_MIN_BYTES
+  );
+  assert.equal(attachmentBackfillPageByteBudget(1024 * 1024 * 1024), ATTACHMENT_BACKFILL_PAGE_MAX_BYTES);
+  assert.equal(attachmentBackfillPageByteBudget(2 * 1024 * 1024), 2 * 1024 * 1024);
+});
+
+test("resolveAttachmentBackfillPageByteBudget: env override must be a positive integer", () => {
+  assert.equal(resolveAttachmentBackfillPageByteBudget({}), ATTACHMENT_BACKFILL_PAGE_DEFAULT_BYTES);
+  assert.equal(
+    resolveAttachmentBackfillPageByteBudget({ PDPP_GMAIL_ATTACHMENT_BACKFILL_PAGE_BYTES: String(4 * 1024 * 1024) }),
+    4 * 1024 * 1024
+  );
+  assert.equal(
+    resolveAttachmentBackfillPageByteBudget({ PDPP_GMAIL_ATTACHMENT_BACKFILL_PAGE_BYTES: "0" }),
+    ATTACHMENT_BACKFILL_PAGE_DEFAULT_BYTES
+  );
+  assert.equal(
+    resolveAttachmentBackfillPageByteBudget({ PDPP_GMAIL_ATTACHMENT_BACKFILL_PAGE_BYTES: "not-a-number" }),
+    ATTACHMENT_BACKFILL_PAGE_DEFAULT_BYTES
+  );
+});
+
+test("trimAttachmentBackfillPageToByteBudget: a page is sized by cumulative byte cost, not a fixed UID count", () => {
+  const budget = 1_000_000;
+  const candidates = [
+    { uid: 1, attachmentBytes: 400_000 },
+    { uid: 2, attachmentBytes: 400_000 },
+    { uid: 3, attachmentBytes: 400_000 }, // would push cumulative to 1.2M, over budget
+    { uid: 4, attachmentBytes: 100 },
+  ];
+  const { admittedCount, estimatedBytesTotal } = trimAttachmentBackfillPageToByteBudget(candidates, budget);
+  assert.equal(admittedCount, 2, "the page stops once the next entry would exceed budget");
+  assert.equal(estimatedBytesTotal, 800_000);
+});
+
+test("trimAttachmentBackfillPageToByteBudget: a single oversized attachment still forms a complete page", () => {
+  const budget = 100_000;
+  const candidates = [
+    { uid: 1, attachmentBytes: 5_000_000 }, // alone exceeds budget
+    { uid: 2, attachmentBytes: 100 },
+  ];
+  const { admittedCount } = trimAttachmentBackfillPageToByteBudget(candidates, budget);
+  assert.equal(admittedCount, 1, "at-least-one-entry admission: an oversized attachment doesn't block all progress");
+});
+
+test("trimAttachmentBackfillPageToByteBudget: a zero-attachment UID costs nothing and does not consume budget", () => {
+  // The live bug this guards: mapping "no attachments" to the unknown-size
+  // fallback would starve an ordinary no-attachment window down to ~4
+  // admitted messages per 1 MiB page. A zero-attachment UID must cost 0.
+  const budget = 300_000;
+  const candidates = [
+    { uid: 1, attachmentBytes: 0 },
+    { uid: 2, attachmentBytes: 0 },
+    { uid: 3, attachmentBytes: 0 },
+    { uid: 4, attachmentBytes: 0 },
+    { uid: 5, attachmentBytes: 0 },
+  ];
+  const { admittedCount, estimatedBytesTotal } = trimAttachmentBackfillPageToByteBudget(candidates, budget);
+  assert.equal(admittedCount, 5, "every zero-cost UID is admitted regardless of the budget");
+  assert.equal(estimatedBytesTotal, 0);
+});
+
+test("trimAttachmentBackfillPageToByteBudget: mixed known/unknown attachment sizes charge the fallback per unknown attachment, not per UID", () => {
+  // Mirrors how the call site computes attachmentBytes: sum each
+  // attachment's known size_bytes, substituting the fixed fallback for
+  // each attachment whose size is unavailable — never dropping the
+  // unknown ones (which would underestimate the UID's true cost).
+  const known = 500_000;
+  const mixedUidCost = known + ATTACHMENT_BACKFILL_UNKNOWN_SIZE_FALLBACK_BYTES * 2; // 2 attachments unknown
+  const budget = mixedUidCost + 10; // just enough for the one mixed UID
+  const candidates = [
+    { uid: 1, attachmentBytes: mixedUidCost },
+    { uid: 2, attachmentBytes: 100 },
+  ];
+  const { admittedCount, estimatedBytesTotal } = trimAttachmentBackfillPageToByteBudget(candidates, budget);
+  assert.equal(admittedCount, 1);
+  assert.equal(estimatedBytesTotal, mixedUidCost);
+});
+
+test("trimAttachmentBackfillPageToByteBudget: an empty candidate list admits nothing", () => {
+  const { admittedCount, estimatedBytesTotal } = trimAttachmentBackfillPageToByteBudget([], 1_000_000);
+  assert.equal(admittedCount, 0);
+  assert.equal(estimatedBytesTotal, 0);
+});
+
+test("trimAttachmentBackfillPageToByteBudget: caller must sort ascending by UID — an out-of-order high-cost candidate first still trims by position, proving the caller-side sort is load-bearing", () => {
+  // This function trusts array order; it does not re-sort. Feeding it an
+  // out-of-order list here (as if the caller forgot to sort) demonstrates
+  // why the call site sorts probeMetas ascending by UID before trimming:
+  // trimming an unsorted list still only returns a POSITIONAL prefix count,
+  // so a caller that derives the admitted page via `uid <= someMax` on
+  // unsorted input — rather than `slice(0, admittedCount)` on sorted
+  // input — could wrongly include a high UID admitted early by an
+  // unsorted trim. The fix is call-site sorting, not a trim-level UID
+  // filter; this test pins the trim's positional-only contract so a
+  // future edit can't silently reintroduce a UID-comparison shortcut.
+  const budget = 100;
+  const outOfOrderCandidates = [
+    { uid: 500, attachmentBytes: 40 }, // a high UID first
+    { uid: 1, attachmentBytes: 40 },
+    { uid: 2, attachmentBytes: 40 }, // pushes cumulative to 120, over budget
+  ];
+  const { admittedCount } = trimAttachmentBackfillPageToByteBudget(outOfOrderCandidates, budget);
+  assert.equal(admittedCount, 2, "trims by array position, not by UID value — sorting is the caller's responsibility");
 });
 
 test("processMessage: attachment bytes are not inlined into message_bodies", async () => {

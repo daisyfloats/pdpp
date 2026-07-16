@@ -264,6 +264,22 @@ interface BuildCollectionFactsInput {
   manifestStateStreamByStream?: Map<string, string>;
   newState: Record<string, unknown> | null | undefined;
   persistState: boolean;
+  /**
+   * When true, this run only drained pending detail gaps
+   * (`START.recovery_only`) and by definition performed no forward/list
+   * inventory pass against the manifest scope — so it cannot produce a
+   * trustworthy per-stream inventory fact (`checkpoint`/`considered`/
+   * `covered`) for ANY stream. `buildCollectionFacts` returns `null`
+   * unconditionally in this case (see below): there is no existing runtime
+   * contract that proves a STATE commit observed during a recovery-only run
+   * came from a genuine list-pass measurement rather than a detail-recovery
+   * cursor, so no exception is taken on that basis. The durable detail-gap
+   * store (current pending/recovered/terminal gap rows) and detail-gap
+   * spine events already own current gap/recovery state authoritatively —
+   * this block is never the source for that. See
+   * openspec/changes/fix-recovery-run-lifecycle.
+   */
+  recoveryOnly?: boolean;
   scopeByStream: Map<string, unknown>;
 }
 
@@ -309,7 +325,16 @@ export function buildCollectionFacts({
   newState,
   committedStateStreams,
   persistState,
+  recoveryOnly = false,
 }: BuildCollectionFactsInput): { reference_only: true; schema_version: number; streams: object[] } | null {
+  if (recoveryOnly) {
+    // Recovery-only runs perform no forward/list inventory pass by
+    // definition, so they cannot produce a trustworthy per-stream inventory
+    // fact for any stream. See the `recoveryOnly` doc comment above for why
+    // no exception is taken here.
+    return null;
+  }
+
   const inScopeStreams = [...scopeByStream.keys()];
   if (!inScopeStreams.length) {
     return null;

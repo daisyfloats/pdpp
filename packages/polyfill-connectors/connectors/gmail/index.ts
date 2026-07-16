@@ -1210,6 +1210,170 @@ function normalizeAttachmentBackfillWindowUids(value: number | undefined): numbe
   return DEFAULT_ATTACHMENT_BACKFILL_WINDOW_UIDS;
 }
 
+// ─── Historical attachment backfill: byte-cost-bounded page sizing ────────
+//
+// A fixed UID count is a poor unit of completed work for historical
+// attachment backfill: two UIDs can differ by orders of magnitude in
+// attachment bytes to transfer (see gmail-blob-throughput-rootcause-0715.md
+// — a single 4.77 MB attachment observed at ~5.7 KB/s). Mirrors
+// reference-implementation/runtime/detail-gap-paging.js's byte-budget-clamp
+// and trim-to-budget-with-at-least-one-entry pattern as Gmail-local policy:
+// the generic detail-gap-paging module is not modified and gains no Gmail
+// knowledge.
+//
+// Unlike the generic detail-gap page (which has no per-row size hint and so
+// needs a learned observed-average), Gmail already knows each UID's
+// attachment byte cost up front from BODYSTRUCTURE (fetched pre-download by
+// collectMetadata). There is no cross-page learning here: the historical
+// backfill emits exactly one page per run (see runAllMailPasses), so an
+// EWMA "observed average that adapts across pages" would have nothing to
+// adapt across and was removed as dead complexity. A UID whose attachment
+// size is unavailable (BODYSTRUCTURE parse gap) falls back to a single
+// fixed conservative estimate, not a learned one.
+//
+// Default sizing: at the live-incident worst-case observed throughput of
+// ~5.7 KB/s (gmail-blob-throughput-rootcause-0715.md), a 1 MiB page is
+// ~3 minutes of transfer time in the worst case, leaving headroom inside
+// the connector's ~15-minute run cadence for the rest of the run's work
+// (normal message walk, other streams). The max (4 MiB, ~12 min worst-case)
+// stays under one cadence window; the min (256 KiB, <1 min worst-case) is a
+// usable floor for an operator who wants faster, smaller pages. No
+// wall-clock timer is introduced — the budget bounds completed work, not
+// elapsed time.
+
+export const ATTACHMENT_BACKFILL_PAGE_MIN_BYTES = 256 * 1024;
+export const ATTACHMENT_BACKFILL_PAGE_DEFAULT_BYTES = 1024 * 1024;
+export const ATTACHMENT_BACKFILL_PAGE_MAX_BYTES = 4 * 1024 * 1024;
+/**
+ * Fixed conservative per-UID cost used only when BODYSTRUCTURE reported no
+ * usable attachment size. Not learned or updated — a single documented
+ * fallback, chosen above the ordinary attachment-metadata overhead so a run
+ * of unknown-size UIDs still forms a small, bounded page rather than an
+ * unbounded one.
+ */
+export const ATTACHMENT_BACKFILL_UNKNOWN_SIZE_FALLBACK_BYTES = 256 * 1024;
+const ATTACHMENT_BACKFILL_PAGE_BYTES_ENV = "PDPP_GMAIL_ATTACHMENT_BACKFILL_PAGE_BYTES";
+
+function boundedPositiveInteger(value: number | undefined, fallback: number, min: number, max: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < min) {
+    return fallback;
+  }
+  return Math.max(min, Math.min(max, Math.floor(value)));
+}
+
+export function attachmentBackfillPageByteBudget(configuredTargetBytes?: number): number {
+  return boundedPositiveInteger(
+    configuredTargetBytes,
+    ATTACHMENT_BACKFILL_PAGE_DEFAULT_BYTES,
+    ATTACHMENT_BACKFILL_PAGE_MIN_BYTES,
+    ATTACHMENT_BACKFILL_PAGE_MAX_BYTES
+  );
+}
+
+export function resolveAttachmentBackfillPageByteBudget(env: NodeJS.ProcessEnv = process.env): number {
+  const value = env[ATTACHMENT_BACKFILL_PAGE_BYTES_ENV];
+  if (!(value && POSITIVE_INTEGER_PATTERN.test(value))) {
+    return attachmentBackfillPageByteBudget();
+  }
+  return attachmentBackfillPageByteBudget(Number(value));
+}
+
+/**
+ * One UID's attachment byte cost, for page-size planning. `attachmentBytes`
+ * is precomputed by the caller as: 0 for a UID with no attachments (a
+ * no-attachment message must not consume the unknown-size fallback, or an
+ * ordinary window of plain messages would starve to a handful admitted per
+ * page); otherwise the sum of each attachment's known `size_bytes`, with
+ * `ATTACHMENT_BACKFILL_UNKNOWN_SIZE_FALLBACK_BYTES` substituted per
+ * attachment whose size is unavailable (never dropped, so a mix of known
+ * and unknown attachment sizes is not underestimated).
+ */
+export interface AttachmentBackfillCandidate {
+  readonly attachmentBytes: number;
+  readonly uid: number;
+}
+
+/**
+ * Trim a candidate list — MUST already be sorted ascending by UID by the
+ * caller; this function trusts array order and does not re-sort, so an
+ * out-of-order input silently produces a wrong prefix — to a byte-cost
+ * page: keep admitting candidates in order while the running total of
+ * attachment bytes stays within budget, but always admit at least one
+ * candidate (mirrors `trimDetailGapPageToByteBudget`'s at-least-one-entry
+ * rule) so a single oversized attachment cannot block all backfill
+ * progress. Returns a PREFIX COUNT, not a UID value or set, so the caller
+ * derives the admitted page positionally (`candidates.slice(0, admittedCount)`)
+ * rather than by comparing UIDs — immune to UID gaps.
+ */
+export function trimAttachmentBackfillPageToByteBudget(
+  candidates: readonly AttachmentBackfillCandidate[],
+  byteBudget: number
+): { admittedCount: number; estimatedBytesTotal: number } {
+  let admittedCount = 0;
+  let estimatedBytesTotal = 0;
+  for (const candidate of candidates) {
+    const cost = candidate.attachmentBytes;
+    if (admittedCount > 0 && estimatedBytesTotal + cost > byteBudget) {
+      break;
+    }
+    admittedCount += 1;
+    estimatedBytesTotal += cost;
+    if (estimatedBytesTotal >= byteBudget) {
+      break;
+    }
+  }
+  return { admittedCount, estimatedBytesTotal };
+}
+
+/**
+ * Plan one historical attachment backfill page from probe metadata: sort
+ * ascending by UID (IMAP fetch responses are not guaranteed to arrive in
+ * UID order, and the trim/admission logic is a prefix walk that must
+ * operate over a UID-ordered sequence — an out-of-order high UID admitted
+ * first would let a `uid <= max` derivation cover the entire coarse window,
+ * silently defeating the byte budget), compute each UID's cost, trim to the
+ * byte budget, and derive the admitted metas + end UID positionally.
+ */
+function planAttachmentBackfillPage(
+  probeMetas: readonly FetchMessageObject[],
+  byteBudget: number,
+  fallbackEndUid: number
+): { backfillMetas: FetchMessageObject[]; backfillWindowEndUid: number } {
+  const sortedMetas = probeMetas.slice().sort((a, b) => a.uid - b.uid);
+  const candidates: AttachmentBackfillCandidate[] = sortedMetas.map((meta) => ({
+    uid: meta.uid,
+    attachmentBytes: attachmentBackfillCandidateCost(meta),
+  }));
+  const { admittedCount } = trimAttachmentBackfillPageToByteBudget(candidates, byteBudget);
+  const backfillMetas = sortedMetas.slice(0, admittedCount);
+  const lastAdmittedMeta = backfillMetas.at(-1);
+  return {
+    backfillMetas,
+    backfillWindowEndUid: lastAdmittedMeta ? lastAdmittedMeta.uid : fallbackEndUid,
+  };
+}
+
+/**
+ * A UID with zero attachments costs nothing — it must not consume the
+ * unknown-size fallback (that would starve ordinary no-attachment messages
+ * down to a handful per page). A UID with one or more attachments sums each
+ * attachment's known size, substituting the fixed fallback per attachment
+ * whose size is unavailable, so a mix of known and unknown sizes is not
+ * underestimated by silently dropping the unknown ones.
+ */
+function attachmentBackfillCandidateCost(meta: FetchMessageObject): number {
+  const attachments = decodeBodystructureForAttachments(
+    meta.bodyStructure,
+    String(meta.emailId ?? meta.uid),
+    perMessageInternalDateToIso(meta.internalDate, nowIso)
+  );
+  return attachments.reduce(
+    (sum, a) =>
+      sum + (typeof a.size_bytes === "number" ? a.size_bytes : ATTACHMENT_BACKFILL_UNKNOWN_SIZE_FALLBACK_BYTES),
+    0
+  );
+}
+
 function boundedHydrationError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
   return raw.slice(0, HYDRATION_ERROR_MAX_CHARS);
@@ -1696,18 +1860,33 @@ async function runAllMailPasses(
   await emitMessagesPass(perMessageDeps, metas);
 
   if (attachmentBackfillRequested) {
+    // Coarse UID-range ceiling (a large safety cap, not the unit of
+    // completed work — see trimAttachmentBackfillPageToByteBudget below for
+    // the actual byte-cost-bounded page).
     const attachmentBackfillRange = selectAttachmentBackfillFetchRange({
       ...session,
       maxWindowUids: resolveAttachmentBackfillWindowUids(),
     });
     if (attachmentBackfillRange) {
-      const backfillWindowEndUid = Number(attachmentBackfillRange.split(":")[1]);
+      // Probe metadata (cheap: envelope + BODYSTRUCTURE, no body/attachment
+      // bytes transferred) across the coarse range to learn each UID's known
+      // attachment byte cost, then trim to a byte-cost-bounded page. The
+      // durable cursor below only advances to the trimmed page's end UID,
+      // not the coarse range's end — so a page that stops well short of the
+      // coarse ceiling still commits correctly and the next run picks up
+      // where this page left off.
+      const probeMetas = await collectMetadata(client, attachmentBackfillRange);
+      const byteBudget = resolveAttachmentBackfillPageByteBudget();
+      const { backfillMetas, backfillWindowEndUid } = planAttachmentBackfillPage(
+        probeMetas,
+        byteBudget,
+        Number(attachmentBackfillRange.split(":")[1])
+      );
       await emit({
         type: "PROGRESS",
         stream: "attachments",
-        message: `Backfilling historical attachment UIDs (${attachmentBackfillRange}) from ${allMail.path}`,
+        message: `Backfilling historical attachment UIDs (${attachmentBackfillRange.split(":")[0]}:${backfillWindowEndUid}) from ${allMail.path}, byte budget ${byteBudget}`,
       });
-      const backfillMetas = await collectMetadata(client, attachmentBackfillRange);
       const backfillSummary = createAttachmentBackfillSummary();
       await emitMessagesPass(
         {

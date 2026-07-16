@@ -534,7 +534,20 @@ function parseTerminalFactEvent(row: Row): { payload: Row; streams: unknown[] } 
   return streams && streams.length > 0 ? { payload, streams } : null;
 }
 
-/** Merge one event's stream facts into a connection's map: newest attempt wins per stream. */
+/**
+ * Merge one event's stream facts into a connection's map: newest attempt
+ * wins per stream, resolved or not. A recovery-only run's terminal fact
+ * block already omits any stream it did not genuinely (re-)measure this run
+ * (see `buildCollectionFacts`'s recovery-only filter in
+ * `connector-gap-bounding.ts`) — so this fold needs no recovery-only special
+ * case: a stream present in the event's facts was genuinely measured this
+ * run and its evidence (INCLUDING provenance — run id, evidence_as_of) is
+ * the newest attempt; a stream absent from it is untouched and keeps its
+ * prior fact's evidence and provenance completely unchanged. Preserving a
+ * fact's value while restamping its provenance to a run that did not
+ * actually produce that value would misrepresent evidence freshness — this
+ * fold never does that.
+ */
 function mergeEventStreamFacts(
   facts: Record<string, StoredStreamFactEntry>,
   streams: readonly unknown[],

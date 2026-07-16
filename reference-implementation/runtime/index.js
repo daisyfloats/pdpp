@@ -1695,12 +1695,14 @@ export async function runConnector(opts) {
       newState,
       committedStateStreams,
       persistState,
+      recoveryOnly: startRecoveryOnly,
     });
     return {
       source: runSource,
       grant_id: grantId,
       ...(triggerKind ? { trigger_kind: triggerKind } : {}),
       ...(automationMode ? { automation_mode: automationMode } : {}),
+      ...(startRecoveryOnly ? { recovery_only: true } : {}),
       records_emitted: recordsEmitted,
       records_flushed: totalFlushed,
       buffered_records_dropped: countBufferedRecords(),
