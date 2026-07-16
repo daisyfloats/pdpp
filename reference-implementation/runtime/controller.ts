@@ -57,6 +57,7 @@ import {
   filterFreshPressureRows,
   type RecoveryAdmissionDenialReason,
   resolveRecoveryAdmission,
+  resolveRecoveryFirstMode,
 } from "./recovery-decision.ts";
 import type { RequiredAction } from "./rendered-verdict.ts";
 import {
@@ -2857,6 +2858,44 @@ export function createController(opts: ControllerOptions = {}): Controller {
     });
   }
 
+  // Recovery-first work selection for `runNow` (shared policy:
+  // recovery-decision.ts `resolveRecoveryFirstMode`, also consumed by the
+  // scheduler dispatch governor). An IMPLICIT, UNSCOPED manual run — no
+  // explicit `recoveryOnly` choice and no scoped `resources` — now prefers
+  // eligible non-pressure recovery work over a fresh forward-walk pass,
+  // closing the live stall where a due manual run claimed a fresh
+  // forward-walk page and made no bounded-recovery progress for 5+ minutes
+  // while 10,264 Gmail attachment gaps sat untouched.
+  //
+  // `force` (`RunNowOptions.force`) is deliberately NOT consulted here: its
+  // one established meaning is bypassing the provider-pressure cooldown gate
+  // (`assertNotSourcePressureCoolingOff`), not choosing a work mode. A forced
+  // run with no other explicit intent still prefers eligible recovery work
+  // exactly like an unforced one.
+  //
+  // A caller that already made an explicit `recoveryOnly` choice (e.g. the
+  // controller-started recovery continuation fired automatically after
+  // durable progress — see `maybeContinueRecoveryAfterProgress`, not an owner
+  // gesture) or that requested specific `resources`/streams (forward work
+  // intent by construction) is never second-guessed, and the durable probe is
+  // skipped entirely in that case.
+  async function resolveEffectiveRecoveryOnly(
+    connectorId: string,
+    connectorInstanceId: string,
+    options: RunNowOptions,
+    scopedToResources: boolean
+  ): Promise<boolean> {
+    const nonPressureRecoveryEligible =
+      options.recoveryOnly === undefined && !scopedToResources
+        ? await hasEligibleNonPressureRecoveryWork(connectorId, connectorInstanceId)
+        : false;
+    return resolveRecoveryFirstMode({
+      nonPressureRecoveryEligible,
+      requestedRecoveryOnly: options.recoveryOnly,
+      scopedToResources,
+    });
+  }
+
   async function maybeContinueRecoveryAfterProgress(input: {
     readonly connectorId: string;
     readonly connectorInstanceId: string;
@@ -3081,6 +3120,14 @@ export function createController(opts: ControllerOptions = {}): Controller {
     const key = runtimeKey(connectorId, connectorInstanceId);
     const { manifest, connectorPath } = await validateRunNowPreconditions(connectorId, options, key);
 
+    const scopedResources = normalizeRunNowResources(options.resources);
+    const effectiveRecoveryOnly = await resolveEffectiveRecoveryOnly(
+      connectorId,
+      connectorInstanceId,
+      options,
+      scopedResources !== null
+    );
+
     const triggerKind = options.triggerKind ?? "manual";
     const automationMetadata = runAutomationMetadata(readManifestRefreshPolicy(manifest), triggerKind);
     const traceContext =
@@ -3114,7 +3161,6 @@ export function createController(opts: ControllerOptions = {}): Controller {
       })) as { state?: unknown } | null
     );
     const ownerToken = options.ownerToken || (await issueRuntimeOwnerToken());
-    const scopedResources = normalizeRunNowResources(options.resources);
 
     // Manual owner gestures clear any pending human-attention flag so the
     // scheduler can resume after the owner resolves the issue. Webhook
@@ -3238,7 +3284,7 @@ export function createController(opts: ControllerOptions = {}): Controller {
           traceContext,
           triggerKind,
           automationMode: automationMetadata.automation_mode ?? null,
-          recoveryOnly: options.recoveryOnly === true,
+          recoveryOnly: effectiveRecoveryOnly,
           onInteraction: interactionHandler,
           onProgress: handleAssistanceProgress,
           // Mode-A streaming registration env. Both fields must be present

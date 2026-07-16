@@ -15,7 +15,7 @@
  * (scheduler/pre-run-gate.ts), timer ownership (startScheduledLoops in shell).
  */
 
-import { filterFreshPressureRows } from "../recovery-decision.ts";
+import { filterFreshPressureRows, resolveRecoveryFirstMode } from "../recovery-decision.ts";
 import { type BackoffDecision, computeNextRunWithBackoff } from "../scheduler-backoff.ts";
 import type {
   ConnectorSchedule,
@@ -675,11 +675,26 @@ export function createDispatchGovernor(deps: DispatchGovernorDeps): DispatchGove
     //     still backs off on 429 and re-defers — not a raw-fetch bypass).
     // A genuinely `blocked` connection is still excluded below (nothing safe to
     // recover until the owner re-auths).
+    //
+    // Recovery-first: bounded existing recovery work takes priority over new
+    // forward-walk work, not just over an otherwise-ineligible tick. Without
+    // this, a tick where BOTH the forward walk is due AND eligible non-pressure
+    // recovery gaps exist always launches ordinary forward collection — the
+    // live 10,264-gap Gmail stall, where a due manual/ordinary run claimed a
+    // fresh forward-walk page and made no bounded recovery progress for
+    // 5+ minutes while a huge non-pressure backlog sat untouched. Checking the
+    // recovery probe unconditionally on `recoveryCadenceElapsed` (rather than
+    // only `!eligible`) lets bounded recovery win the tick whenever it is due,
+    // regardless of ordinary forward-walk eligibility; forward collection still
+    // runs normally once no eligible recovery remains (probe returns 0).
     const recoveryCadenceElapsed = elapsed >= scheduleIntervalMs;
     let recoveryOnly = false;
-    if (!eligible && recoveryCadenceElapsed) {
+    if (recoveryCadenceElapsed) {
       const nonPressureRecoverable = await probeNonPressureRecoverableCount(connectorId, key);
-      if (nonPressureRecoverable > 0) {
+      // Shared policy (recovery-decision.ts): a scheduled tick is always an
+      // implicit, unscoped dispatch, so eligible non-pressure recovery work
+      // wins the tick over fresh forward-walk work.
+      if (resolveRecoveryFirstMode({ nonPressureRecoveryEligible: nonPressureRecoverable > 0 })) {
         eligible = true;
         recoveryOnly = true;
       }

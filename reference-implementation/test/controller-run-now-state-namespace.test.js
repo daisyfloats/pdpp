@@ -271,7 +271,13 @@ test("runNow continues eligible recovery after a successful progress batch", asy
 
   const calls = [];
   const controller = makeController(calls, {
-    detailGapStore: detailGapStoreForContinuation([[pendingRecoveryGap()], []]),
+    // Recovery-first now reads pending gaps TWICE per runNow call: once as the
+    // pre-run recovery-first work-selection check, once as the post-run
+    // continuation check. Root call: pre-check sees the pending gap (so it
+    // launches recoveryOnly itself), post-run-check sees it recovered (empty).
+    // Continuation call (explicit recoveryOnly:true) skips its own pre-check
+    // probe entirely; its post-run-check also sees empty.
+    detailGapStore: detailGapStoreForContinuation([[pendingRecoveryGap()], [pendingRecoveryGap()], []]),
     runConnectorImpl: (opts) => {
       calls.push(opts);
       if (calls.length === 1) {
@@ -294,7 +300,10 @@ test("runNow continues eligible recovery after a successful progress batch", asy
   await drainUntilIdle(controller);
 
   assert.equal(calls.length, 2);
-  assert.equal(calls[0].recoveryOnly, false);
+  // THE FIX: an eligible pending recovery gap already existed at root-call
+  // time, so recovery-first work selection makes the ROOT call itself
+  // recoveryOnly — not just the after-the-fact continuation.
+  assert.equal(calls[0].recoveryOnly, true);
   assert.equal(calls[1].connectorInstanceId, "cin_recovery");
   assert.equal(calls[1].recoveryOnly, true);
   assert.equal(calls[1].triggerKind, "manual");
@@ -305,7 +314,7 @@ test("runNow continues eligible recovery after a terminalized poison item", asyn
 
   const calls = [];
   const controller = makeController(calls, {
-    detailGapStore: detailGapStoreForContinuation([[pendingRecoveryGap()], []]),
+    detailGapStore: detailGapStoreForContinuation([[pendingRecoveryGap()], [pendingRecoveryGap()], []]),
     runConnectorImpl: (opts) => {
       calls.push(opts);
       if (calls.length === 1) {
@@ -328,6 +337,7 @@ test("runNow continues eligible recovery after a terminalized poison item", asyn
   await drainUntilIdle(controller);
 
   assert.equal(calls.length, 2);
+  assert.equal(calls[0].recoveryOnly, true);
   assert.equal(calls[1].connectorInstanceId, "cin_recovery");
   assert.equal(calls[1].recoveryOnly, true);
   assert.equal(calls[1].triggerKind, "manual");
@@ -338,7 +348,7 @@ test("runNow continues eligible recovery after terminal known-gap progress", asy
 
   const calls = [];
   const controller = makeController(calls, {
-    detailGapStore: detailGapStoreForContinuation([[pendingRecoveryGap()], []]),
+    detailGapStore: detailGapStoreForContinuation([[pendingRecoveryGap()], [pendingRecoveryGap()], []]),
     runConnectorImpl: (opts) => {
       calls.push(opts);
       if (calls.length === 1) {
@@ -369,6 +379,7 @@ test("runNow continues eligible recovery after terminal known-gap progress", asy
   await drainUntilIdle(controller);
 
   assert.equal(calls.length, 2);
+  assert.equal(calls[0].recoveryOnly, true);
   assert.equal(calls[1].connectorInstanceId, "cin_recovery");
   assert.equal(calls[1].recoveryOnly, true);
   assert.equal(calls[1].triggerKind, "manual");
@@ -433,4 +444,215 @@ test("runNow does not continue recovery for owner-required pending work", async 
   await drainUntilIdle(controller);
 
   assert.equal(calls.length, 1);
+});
+
+// ─── Recovery-first work selection for manual runNow (boundary correction) ──
+//
+// The scheduler dispatch-governor's recovery-first fix only covers SCHEDULED
+// dispatch. The two definitive live reproductions of the Gmail 10,264-gap
+// stall were OWNER MANUAL runNow calls (Sync now / owner-agent run routes),
+// which all converge on this same `runNow` and, before this fix, never
+// consulted existing recovery work before defaulting `recoveryOnly` to
+// `false` — a due manual run always claimed a fresh forward-walk page even
+// with a huge eligible non-pressure backlog sitting untouched. These cases
+// prove `runNow` now shares the same recovery-first selection
+// (`resolveRecoveryFirstMode` in recovery-decision.ts) as the scheduler, but
+// ONLY for an implicit, unscoped run.
+//
+// Two things do NOT disable recovery-first and must never be conflated with
+// an explicit work-mode choice:
+//   - `force: true` has one established, narrow meaning — bypass the
+//     provider-pressure cooldown gate (`assertNotSourcePressureCoolingOff`).
+//     It says nothing about work mode. A forced run with no other explicit
+//     intent still prefers eligible recovery work exactly like an unforced
+//     one.
+//   - Explicit `recoveryOnly` (either value) and explicit `resources`
+//     (scoped-stream targeting, e.g. a Slack channel backfill) both express
+//     genuine caller work intent and are never silently coerced.
+//
+// `detailGapStoreForContinuation` with a single-entry array acts as a fixed
+// store: every read (this selection's pre-check, and any post-run
+// continuation check) sees the same rows, since
+// `Math.min(instanceReadCount, rowsByCall.length - 1)` clamps to index 0.
+
+test("manual runNow with no explicit recoveryOnly and an eligible non-pressure gap backlog launches recoveryOnly", async (t) => {
+  freshDb(t);
+
+  const calls = [];
+  const controller = makeController(calls, {
+    detailGapStore: detailGapStoreForContinuation([[pendingRecoveryGap()]]),
+  });
+
+  await controller.runNow(AMAZON, {
+    connectorInstanceId: "cin_recovery",
+    manifest: AMAZON_MANIFEST,
+    ownerToken: "owner-token",
+    runId: "run_manual_default_with_gaps",
+  });
+  await drainUntilIdle(controller);
+
+  assert.equal(calls.length, 1);
+  assert.equal(
+    calls[0].recoveryOnly,
+    true,
+    "an ordinary owner-triggered manual run (no explicit recoveryOnly, no force) must prefer existing eligible " +
+      "recovery work over a fresh forward-walk pass — the live Gmail 10,264-gap stall reproduction",
+  );
+});
+
+test("manual runNow with no explicit recoveryOnly and zero eligible gaps runs normal forward collection", async (t) => {
+  freshDb(t);
+
+  const calls = [];
+  const controller = makeController(calls, {
+    detailGapStore: detailGapStoreForContinuation([[]]),
+  });
+
+  await controller.runNow(AMAZON, {
+    connectorInstanceId: "cin_recovery",
+    manifest: AMAZON_MANIFEST,
+    ownerToken: "owner-token",
+    runId: "run_manual_default_no_gaps",
+  });
+  await drainUntilIdle(controller);
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].recoveryOnly, false, "no recovery backlog -> ordinary forward collection, not recovery-only");
+});
+
+test("explicit recoveryOnly:false from the caller is never overridden by recovery-first", async (t) => {
+  freshDb(t);
+
+  const calls = [];
+  const controller = makeController(calls, {
+    detailGapStore: detailGapStoreForContinuation([[pendingRecoveryGap()]]),
+  });
+
+  await controller.runNow(AMAZON, {
+    connectorInstanceId: "cin_recovery",
+    manifest: AMAZON_MANIFEST,
+    ownerToken: "owner-token",
+    recoveryOnly: false,
+    runId: "run_manual_explicit_false",
+  });
+  await drainUntilIdle(controller);
+
+  assert.equal(calls.length, 1);
+  assert.equal(
+    calls[0].recoveryOnly,
+    false,
+    "an explicit caller choice (even false) is a deliberate override and must win over the recovery-first default",
+  );
+});
+
+test("force:true still selects eligible non-pressure recovery by default (force only bypasses the pressure cooldown gate)", async (t) => {
+  freshDb(t);
+
+  const calls = [];
+  const controller = makeController(calls, {
+    detailGapStore: detailGapStoreForContinuation([[pendingRecoveryGap()]]),
+  });
+
+  await controller.runNow(AMAZON, {
+    connectorInstanceId: "cin_recovery",
+    force: true,
+    manifest: AMAZON_MANIFEST,
+    ownerToken: "owner-token",
+    runId: "run_manual_force",
+  });
+  await drainUntilIdle(controller);
+
+  assert.equal(calls.length, 1);
+  assert.equal(
+    calls[0].recoveryOnly,
+    true,
+    "force:true has no work-mode meaning — it only bypasses the provider-pressure cooldown gate, so an implicit " +
+      "unscoped forced run still prefers eligible recovery work exactly like an unforced one",
+  );
+});
+
+test("force:true with zero eligible gaps runs normal forward collection", async (t) => {
+  freshDb(t);
+
+  const calls = [];
+  const controller = makeController(calls, {
+    detailGapStore: detailGapStoreForContinuation([[]]),
+  });
+
+  await controller.runNow(AMAZON, {
+    connectorInstanceId: "cin_recovery",
+    force: true,
+    manifest: AMAZON_MANIFEST,
+    ownerToken: "owner-token",
+    runId: "run_manual_force_no_gaps",
+  });
+  await drainUntilIdle(controller);
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].recoveryOnly, false, "no recovery backlog -> ordinary forward collection under force too");
+});
+
+test("explicit resources/scoped streams preserve forward mode despite an eligible gap backlog", async (t) => {
+  freshDb(t);
+
+  const calls = [];
+  const probeCalls = [];
+  const controller = makeController(calls, {
+    detailGapStore: {
+      listPendingGapsForConnector: () => [],
+      listPendingGapsForConnectorInstance: (...args) => {
+        probeCalls.push(args);
+        return [pendingRecoveryGap()];
+      },
+    },
+  });
+
+  await controller.runNow(AMAZON, {
+    connectorInstanceId: "cin_recovery",
+    manifest: AMAZON_MANIFEST,
+    ownerToken: "owner-token",
+    resources: { order_items: ["ORDER-123"] },
+    runId: "run_manual_scoped_resources",
+  });
+  await drainUntilIdle(controller);
+
+  assert.equal(calls.length, 1);
+  assert.equal(
+    calls[0].recoveryOnly,
+    false,
+    "an explicit resources/scoped-stream request expresses caller work intent and must not be silently " +
+      "converted to recovery-only, even with an eligible recovery backlog",
+  );
+  assert.deepEqual(calls[0].scope, { streams: [{ name: "order_items", resources: ["ORDER-123"] }] });
+  assert.equal(
+    probeCalls.length,
+    0,
+    "a scoped request should short-circuit the recovery-first probe entirely (no unnecessary durable read)",
+  );
+});
+
+test("explicit resources/scoped streams combined with recoveryOnly:true still honor the explicit recoveryOnly", async (t) => {
+  freshDb(t);
+
+  const calls = [];
+  const controller = makeController(calls, {
+    detailGapStore: detailGapStoreForContinuation([[]]),
+  });
+
+  await controller.runNow(AMAZON, {
+    connectorInstanceId: "cin_recovery",
+    manifest: AMAZON_MANIFEST,
+    ownerToken: "owner-token",
+    recoveryOnly: true,
+    resources: { order_items: ["ORDER-123"] },
+    runId: "run_manual_scoped_recovery_only",
+  });
+  await drainUntilIdle(controller);
+
+  assert.equal(calls.length, 1);
+  assert.equal(
+    calls[0].recoveryOnly,
+    true,
+    "an explicit recoveryOnly choice takes precedence over scoping, per the documented precedence order",
+  );
 });

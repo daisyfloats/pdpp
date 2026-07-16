@@ -236,6 +236,120 @@ as an observable system condition rather than leaving the queue silently idle.
   envelopes
 - **AND** neither SHALL be indefinitely deferred by the other.
 
+### Requirement: Existing eligible recovery work SHALL take priority over starting new forward-walk work for an implicit, unscoped run
+
+When a connection has eligible non-source-pressure recovery work queued, an
+envelope that would otherwise begin new forward-walk work — a scheduled tick
+that is due, or a manual/owner-triggered run that is IMPLICIT and UNSCOPED
+(no explicit `recoveryOnly` choice, and no caller-requested resource/stream
+scope) — SHALL launch as a bounded recovery-only envelope instead, draining
+the existing backlog before any fresh forward-walk envelope starts for that
+connection. This applies uniformly to the scheduler's automatic dispatch and
+to `controller.runNow`'s default work selection for implicit, unscoped runs —
+one connector-neutral policy consumed by both call sites, not two
+independently-authored rules that can drift apart. Forward-walk collection
+resumes on its ordinary eligibility once no eligible recovery work remains.
+
+Two things express genuine caller work intent and are never overridden by
+this priority:
+
+- An explicit `recoveryOnly` choice (either value) from the caller.
+- A caller-requested resource/stream scope (e.g. a targeted channel or
+  account backfill): scoping a run to specific resources is forward work
+  intent by construction and must never be silently reinterpreted as
+  recovery-only.
+
+A "force" override (bypassing the provider-pressure cooldown gate) carries no
+work-mode meaning and is NOT a basis for skipping recovery priority: a forced
+run with no other explicit intent still prefers eligible recovery work
+exactly like an unforced one. Force and recovery priority are orthogonal —
+force answers "may this run start now despite pressure timing," recovery
+priority answers "should this run drain the backlog or start fresh forward
+work," and a caller must set both independently if it wants a forced run that
+also skips the backlog (an explicit `recoveryOnly: false`).
+
+This corrects a starvation gap the original "bounded share over successive
+envelopes" framing left open: a tick or manual run where forward-walk was
+independently already due always launched forward collection first, because
+neither seam consulted existing recovery work when ordinary eligibility was
+already satisfied. Live evidence: a Gmail connection with 10,264 pending
+non-pressure attachment gaps had a due manual/ordinary run claim a fresh
+forward-walk page and make no bounded-recovery progress for over 5 minutes
+while the backlog sat untouched, because ordinary forward-walk eligibility
+alone was sufficient to launch forward collection regardless of the queued
+recovery backlog.
+
+#### Scenario: A due scheduled tick with an eligible recovery backlog launches recovery-only
+
+- **WHEN** a connector's scheduled tick is due for ordinary forward-walk
+  dispatch
+- **AND** eligible non-source-pressure recovery work is queued for the same
+  connection
+- **THEN** the scheduler SHALL launch a bounded recovery-only envelope for that
+  tick instead of a fresh forward-walk envelope.
+
+#### Scenario: A due scheduled tick with no recovery backlog launches ordinary forward-walk
+
+- **WHEN** a connector's scheduled tick is due for ordinary forward-walk
+  dispatch
+- **AND** no eligible non-source-pressure recovery work is queued
+- **THEN** the scheduler SHALL launch ordinary forward-walk collection.
+
+#### Scenario: An implicit, unscoped manual run with an eligible recovery backlog launches recovery-only
+
+- **WHEN** an owner or owner-agent starts a manual run without an explicit
+  `recoveryOnly` choice and without a resource/stream scope
+- **AND** eligible non-source-pressure recovery work is queued for the same
+  connection
+- **THEN** the controller SHALL launch that run as a bounded recovery-only
+  envelope, regardless of whether a force override was also passed.
+
+#### Scenario: An implicit, unscoped manual run with no recovery backlog launches ordinary forward-walk
+
+- **WHEN** an owner or owner-agent starts a manual run without an explicit
+  `recoveryOnly` choice and without a resource/stream scope
+- **AND** no eligible non-source-pressure recovery work is queued
+- **THEN** the controller SHALL launch ordinary forward-walk collection,
+  regardless of whether a force override was also passed.
+
+#### Scenario: An explicit recoveryOnly choice is never coerced by recovery priority or by force
+
+- **WHEN** a caller explicitly requests recovery-only or explicitly requests
+  forward-walk (`recoveryOnly: false`), with or without a force override
+- **THEN** the runtime SHALL honor that explicit choice
+- **AND** it SHALL NOT re-evaluate or override it against the recovery
+  backlog.
+
+#### Scenario: A caller-requested resource/stream scope is never coerced into recovery-only
+
+- **WHEN** a caller starts a manual run with an explicit resource/stream scope
+  and no explicit `recoveryOnly` choice
+- **AND** eligible non-source-pressure recovery work is queued for the same
+  connection
+- **THEN** the controller SHALL launch ordinary forward-walk collection scoped
+  to the requested resources
+- **AND** it SHALL NOT silently convert the run to recovery-only.
+
+#### Scenario: A force override alone does not disable recovery priority
+
+- **WHEN** a caller passes a force override (bypassing the provider-pressure
+  cooldown gate) with no explicit `recoveryOnly` choice and no resource/stream
+  scope
+- **AND** eligible non-source-pressure recovery work is queued for the same
+  connection
+- **THEN** the controller SHALL still launch that run as a bounded
+  recovery-only envelope
+- **AND** force SHALL NOT be interpreted as an implicit forward-only or
+  recovery-disabling choice.
+
+#### Scenario: A blocked connection never launches recovery under this priority rule
+
+- **WHEN** a connection's recommended health state is blocked
+- **THEN** neither the scheduler nor a manual run SHALL launch a recovery-only
+  envelope under this priority rule
+- **AND** the existing blocked-owner gating SHALL take precedence over
+  recovery priority.
+
 ### Requirement: Recovery attempts SHALL be idempotent and crash-accounted
 
 Re-attempting a recovery item SHALL NOT duplicate emitted records; recovered

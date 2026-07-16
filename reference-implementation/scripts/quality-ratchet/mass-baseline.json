@@ -33,7 +33,7 @@
     "runtime/scheduler-retry-classifier.ts": 11,
     "runtime/scheduler-source-pressure-cooldown.ts": 10,
     "runtime/scheduler.ts": 35,
-    "runtime/scheduler/dispatch-governor.ts": 34,
+    "runtime/scheduler/dispatch-governor.ts": 33,
     "runtime/scheduler/pre-run-gate.ts": 8,
     "runtime/scheduler/run-executor.ts": 101,
     "runtime/static-secret-setup-status.ts": 14,
@@ -178,7 +178,7 @@
     "server/version-disposition.ts": 6,
     "server/web-push-notifications.js": 9
   },
-  "total": 8175,
+  "total": 8174,
   "meta": {
     "biomeVersion": "2.4.12",
     "maxAllowedComplexity": 5

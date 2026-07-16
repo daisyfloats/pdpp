@@ -457,6 +457,64 @@ export function hasEligibleNonPressureRecovery(backlog: WorkDomainBacklog | unde
   });
 }
 
+// ─── Recovery-first work selection (shared by scheduler + manual runNow) ─────
+//
+// One connector-neutral policy statement, consumed by BOTH the scheduler
+// dispatch governor (`scheduler/dispatch-governor.ts`) and the controller's
+// manual `runNow` (`controller.ts`): existing eligible non-pressure recovery
+// work takes priority over starting fresh forward-walk work, but ONLY for an
+// implicit, unscoped run — one where the caller expressed no work-mode intent
+// at all. This is the fix for the live Gmail stall (10,264 pending attachment
+// gaps): a due manual/ordinary run claimed a fresh forward-walk page and made
+// no bounded-recovery progress for 5+ minutes while the backlog sat
+// untouched, because neither seam checked existing recovery work when
+// ordinary/forward dispatch was already going to happen.
+//
+// `force` is deliberately NOT an input here. `force: true` has one
+// established, narrow meaning (`RunNowOptions.force` in controller.ts):
+// bypass the provider-pressure cooldown gate. It says nothing about work
+// mode and must not imply forward-only or disable recovery-first — a forced
+// run with no other explicit intent still prefers eligible recovery work,
+// exactly like an unforced one.
+//
+// A caller that requested specific `resources`/scoped streams (e.g. a Slack
+// channel backfill) has expressed forward work intent by construction; that
+// intent must never be silently reinterpreted as recovery-only.
+export interface RecoveryFirstWorkSelectionInputs {
+  /** True when eligible non-pressure recovery work exists for this connection right now. */
+  readonly nonPressureRecoveryEligible: boolean;
+  /** The caller's own explicit `recoveryOnly` choice, when one was made (`undefined` = no explicit choice). */
+  readonly requestedRecoveryOnly?: boolean | undefined;
+  /** True when the caller requested specific resources/streams (scoped run) — expresses forward work intent. */
+  readonly scopedToResources?: boolean | undefined;
+}
+
+/**
+ * Resolve whether a dispatch/run should be recovery-only.
+ *
+ *   - An explicit `requestedRecoveryOnly` (any boolean) always wins: a caller
+ *     that already decided (e.g. the controller-started recovery continuation
+ *     after durable progress, which explicitly requests `recoveryOnly: true`)
+ *     is never second-guessed.
+ *   - A `scopedToResources` run (explicit stream/resource targeting) is
+ *     forward-work intent by construction and is never coerced into
+ *     recovery-only.
+ *   - Otherwise (an implicit, unscoped run with no explicit choice), eligible
+ *     non-pressure recovery work wins the default: `recoveryOnly =
+ *     nonPressureRecoveryEligible`. This applies regardless of `force`, which
+ *     only bypasses the provider-pressure cooldown gate elsewhere and carries
+ *     no work-mode meaning.
+ */
+export function resolveRecoveryFirstMode(inputs: RecoveryFirstWorkSelectionInputs): boolean {
+  if (inputs.requestedRecoveryOnly !== undefined) {
+    return inputs.requestedRecoveryOnly;
+  }
+  if (inputs.scopedToResources) {
+    return false;
+  }
+  return inputs.nonPressureRecoveryEligible;
+}
+
 // ─── Fresh-pressure re-arm guard (task 1.5 / design.md D4) ───────────────────
 //
 // The cooldown governor (`scheduler-source-pressure-cooldown.ts`) arms whenever
