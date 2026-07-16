@@ -1205,6 +1205,112 @@ test("runAttachmentBackfillAndRecoveryPass: served gaps preempt historical attac
   );
 });
 
+test("runAttachmentBackfillAndRecoveryPass: recoveryOnly=true recovers served gaps and suppresses the forward walk", async () => {
+  const allMail = makeAllMailMailbox();
+  const recoveryMessage = makeServedRecoveryMsg();
+  const runHarness = makeRecordingEmit();
+  const search = mock.fn((query: { emailId?: string }) => {
+    assert.equal(query.emailId, "gmmsgid-recovery");
+    return Promise.resolve([recoveryMessage.uid ?? 321]);
+  });
+  const fetchOne = mock.fn((range: string) => {
+    assert.equal(range, "321");
+    return Promise.resolve(recoveryMessage);
+  });
+  const fetch = mock.fn(
+    () =>
+      ({
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+        next() {
+          return Promise.reject(new Error("historical backfill must not run in recoveryOnly mode"));
+        },
+        return() {
+          return Promise.resolve({ done: true, value: undefined }) as Promise<IteratorResult<FetchMessageObject>>;
+        },
+        throw(error: unknown) {
+          return Promise.reject(error) as Promise<IteratorResult<FetchMessageObject>>;
+        },
+      }) as AsyncIterableIterator<FetchMessageObject>
+  );
+  const client: Pick<ImapFlow, "fetch" | "fetchOne" | "search"> = { fetch, fetchOne, search };
+  const attachmentCoverage = makeAttachmentDetailCoverage();
+  const hydrateAttachmentMock = mock.fn((_msg: FetchMessageObject, attachment: AttachmentRecord) =>
+    Promise.resolve({
+      ...attachment,
+      blob_ref: {
+        blob_id: `blob-${attachment.id}`,
+        mime_type: attachment.content_type ?? "application/octet-stream",
+        sha256: `sha-${attachment.id}`,
+        size_bytes: attachment.size_bytes ?? 0,
+      },
+      content_sha256: `sha-${attachment.id}`,
+      content_type: attachment.content_type,
+      hydration_error: null,
+      hydration_status: "hydrated" as const,
+      size_bytes: attachment.size_bytes,
+    })
+  );
+  const servedGap: DetailGapStartEntry = {
+    gap_id: "gap-served-only",
+    reference_only: true,
+    status: "pending",
+    stream: "attachments",
+    record_key: "gmmsgid-recovery:1",
+    detail_locator: {
+      kind: "gmail.attachment_detail",
+      attachment_id: "gmmsgid-recovery:1",
+      message_id: "gmmsgid-recovery",
+      part_index: "1",
+    },
+  };
+
+  await runAttachmentBackfillAndRecoveryPass({
+    allMail,
+    attachmentBackfillRequested: true,
+    attachmentCoverage,
+    client,
+    deps: {
+      detailGaps: [servedGap],
+      emitRecord: mock.fn(() => Promise.resolve(true)),
+      emittedAt: FROZEN_NOW,
+      recoveryOnly: true,
+      requested: makeRequested(["attachments"]),
+      streamsToBackfill: [],
+    },
+    emit: runHarness.emit,
+    fetchBodiesBound: mock.fn(() => Promise.reject(new Error("historical body fetch must not run"))),
+    hydrateAttachment: hydrateAttachmentMock as HydrateAttachmentFn,
+    recoveredAttachmentGapIds: new Set<string>(),
+    recoveryOnly: true,
+    session: {
+      attachmentBackfill: { backfilled_through_uid: 250, uidvalidity: 123 },
+      fullResync: false,
+      highestModseqCursor: null,
+      priorModseq: null,
+      priorUidnext: 500,
+      uidnext: 600,
+      uidvalidityNum: 123,
+    },
+  });
+
+  assert.equal(search.mock.callCount(), 1, "served-gap recovery should still look up the message by X-GM-MSGID");
+  assert.equal(fetchOne.mock.callCount(), 1, "served-gap recovery should still fetch exactly one message");
+  assert.equal(fetch.mock.callCount(), 0, "recoveryOnly mode must not enter the historical attachment backfill");
+  assert.equal(hydrateAttachmentMock.mock.callCount(), 1, "the served attachment should still be attempted now");
+  assert.equal(
+    runHarness.protocolMessages.some((msg) => msg.type === "PROGRESS" && msg.stream === "attachments"),
+    true,
+    "recoveryOnly mode should still emit the recovery progress"
+  );
+  assert.equal(
+    runHarness.protocolMessages.some((msg) => msg.type === "STATE" && msg.stream === "attachments"),
+    false,
+    "recoveryOnly mode must not advance the historical attachment cursor"
+  );
+});
+
 test("recoverServedAttachmentGaps: an oversized first candidate admits exactly one lookup, fetch, and hydration", async () => {
   const originalBudget = process.env.PDPP_GMAIL_ATTACHMENT_BACKFILL_PAGE_BYTES;
   process.env.PDPP_GMAIL_ATTACHMENT_BACKFILL_PAGE_BYTES = String(ATTACHMENT_BACKFILL_PAGE_MIN_BYTES);

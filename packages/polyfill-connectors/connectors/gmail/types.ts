@@ -16,6 +16,7 @@ export interface StreamRequest {
 
 export interface StartMessage {
   detail_gaps?: readonly DetailGapStartEntry[];
+  recovery_only?: boolean;
   scope?: { streams?: readonly StreamRequest[] };
   state?: Record<string, unknown>;
   streamsToBackfill?: readonly string[];

@@ -24,6 +24,10 @@
       emission, and leaving unadmitted gaps untouched; when no valid served
       gaps are handed to the connector, the ordinary historical
       crawl/cursor advancement resumes.
+- [x] Thread `START.recovery_only` through the Gmail entrypoint so a
+      recovery-only continuation stops after served attachment recovery and
+      returns before the ordinary labels/thread/message/delta walk, while the
+      normal run path remains unchanged.
 - [x] Reconcile the recovered diff against current `main` (typecheck + full
       Gmail connector test suite green).
 

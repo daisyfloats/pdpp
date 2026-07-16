@@ -83,6 +83,17 @@ SHALL NOT be acknowledged as recovered — it SHALL remain on the ordinary
   the coverage skip and is left to age or terminalize on its own; it is
   neither recovered nor required to be.
 
+#### Scenario: Recovery-only Gmail runs stop after served attachment recovery
+
+- **WHEN** the START message has `recovery_only: true`
+- **AND** the runtime serves one or more valid pending `attachments` detail
+  gaps
+- **THEN** the Gmail connector SHALL recover the served attachment gaps and
+  return before fetching labels, deriving threads, collecting new messages,
+  running the message body pass, or applying flag/label delta work
+- **AND** if no valid served attachment gaps are handed to the connector, it
+  SHALL return without entering the ordinary Gmail walk.
+
 ### Requirement: A pending attachment detail backlog SHALL activate historical attachment backfill
 
 The Gmail connector SHALL treat a non-empty pending `attachments` detail-gap

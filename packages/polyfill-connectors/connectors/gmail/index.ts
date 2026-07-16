@@ -1599,6 +1599,37 @@ export async function recoverServedAttachmentGaps(
   return { admitted: recoveryState.admitted, recovered: recoveryState.recovered };
 }
 
+async function recoverServedAttachmentGapsIfRequested(
+  client: GmailMessageLookupClient,
+  deps: {
+    attachmentCoverage: AttachmentDetailCoverage | undefined;
+    detailGaps: readonly DetailGapStartEntry[] | undefined;
+    emitProtocol: (msg: EmittedMessage) => Promise<void>;
+    emitRecord: EmitRecordFn;
+    hydrateAttachment: HydrateAttachmentFn;
+    recoveredAttachmentGapIds: Set<string>;
+  }
+): Promise<void> {
+  if (servedAttachmentDetailGaps(deps.detailGaps).length === 0) {
+    return;
+  }
+  const recoverySummary = await recoverServedAttachmentGaps(client, {
+    ...(deps.attachmentCoverage ? { attachmentCoverage: deps.attachmentCoverage } : {}),
+    detailGaps: deps.detailGaps,
+    emitProtocol: deps.emitProtocol,
+    emitRecord: deps.emitRecord,
+    hydrateAttachment: deps.hydrateAttachment,
+    recoveredAttachmentGapIds: deps.recoveredAttachmentGapIds,
+  });
+  await deps.emitProtocol({
+    type: "PROGRESS",
+    stream: "attachments",
+    message: `Gmail served attachment-gap recovery summary: admitted=${recoverySummary.admitted} recovered=${recoverySummary.recovered}`,
+    count: recoverySummary.recovered,
+    total: recoverySummary.admitted,
+  });
+}
+
 export async function runAttachmentBackfillAndRecoveryPass(args: {
   allMail: ListResponse;
   attachmentBackfillRequested: boolean;
@@ -1609,28 +1640,34 @@ export async function runAttachmentBackfillAndRecoveryPass(args: {
   hydrateAttachment: HydrateAttachmentFn;
   emit: (msg: EmittedMessage) => Promise<void>;
   recoveredAttachmentGapIds: Set<string>;
+  recoveryOnly?: boolean;
   session: AllMailSession;
 }): Promise<void> {
-  if (!args.attachmentBackfillRequested) {
-    return;
-  }
-
-  const servedAttachmentRecoveryRequested = servedAttachmentDetailGaps(args.deps.detailGaps).length > 0;
-  if (servedAttachmentRecoveryRequested) {
-    const recoverySummary = await recoverServedAttachmentGaps(args.client, {
-      ...(args.attachmentCoverage ? { attachmentCoverage: args.attachmentCoverage } : {}),
+  if (args.recoveryOnly === true) {
+    await recoverServedAttachmentGapsIfRequested(args.client, {
+      attachmentCoverage: args.attachmentCoverage,
       detailGaps: args.deps.detailGaps,
       emitProtocol: args.emit,
       emitRecord: args.deps.emitRecord,
       hydrateAttachment: args.hydrateAttachment,
       recoveredAttachmentGapIds: args.recoveredAttachmentGapIds,
     });
-    await args.emit({
-      type: "PROGRESS",
-      stream: "attachments",
-      message: `Gmail served attachment-gap recovery summary: admitted=${recoverySummary.admitted} recovered=${recoverySummary.recovered}`,
-      count: recoverySummary.recovered,
-      total: recoverySummary.admitted,
+    return;
+  }
+
+  if (!args.attachmentBackfillRequested) {
+    return;
+  }
+
+  const servedAttachmentRecoveryRequested = servedAttachmentDetailGaps(args.deps.detailGaps).length > 0;
+  if (servedAttachmentRecoveryRequested) {
+    await recoverServedAttachmentGapsIfRequested(args.client, {
+      attachmentCoverage: args.attachmentCoverage,
+      detailGaps: args.deps.detailGaps,
+      emitProtocol: args.emit,
+      emitRecord: args.deps.emitRecord,
+      hydrateAttachment: args.hydrateAttachment,
+      recoveredAttachmentGapIds: args.recoveredAttachmentGapIds,
     });
     return;
   }
@@ -2138,6 +2175,7 @@ interface AllMailDeps {
   detailGaps?: readonly DetailGapStartEntry[] | undefined;
   emitRecord: EmitRecordFn;
   emittedAt: string;
+  recoveryOnly?: boolean;
   requested: Map<string, StreamRequest>;
   streamsToBackfill?: readonly string[] | undefined;
 }
@@ -2175,6 +2213,48 @@ async function runAllMailPasses(
     streamsToBackfill: deps.streamsToBackfill,
   });
   const servedAttachmentRecoveryRequested = servedAttachmentDetailGaps(deps.detailGaps).length > 0;
+  const fetchBodiesBound: FetchBodiesFn = (msg, selection, wantBodies, wantMessages) =>
+    fetchBodies(client, msg, selection, wantBodies, wantMessages);
+  const hydrateAttachment = makeAttachmentHydrator({
+    connectorId: process.env.PDPP_CONNECTOR_ID || DEFAULT_GMAIL_CONNECTOR_ID,
+    fetchAttachment: (msg, attachment) => fetchAttachmentPart(client, msg, attachment),
+    maxBytes: resolveMaxAttachmentBytes(),
+    uploadBlob: buildRuntimeBlobUploader(),
+  });
+  // Accumulate honest attachments detail-coverage across BOTH the primary pass
+  // and the historical backfill pass below, so a single DETAIL_COVERAGE can
+  // report considered-vs-hydrated for every attachment this run attempted.
+  // Only when `attachments` is in scope — otherwise no hydration attempts run
+  // and there is no denominator to report.
+  const wantsAttachments =
+    deps.requested.has("attachments") || attachmentBackfillRequested || servedAttachmentRecoveryRequested;
+  const attachmentCoverage = wantsAttachments ? makeAttachmentDetailCoverage() : undefined;
+  const recoveredAttachmentGapIds = new Set<string>();
+
+  if (deps.recoveryOnly === true) {
+    if (servedAttachmentRecoveryRequested) {
+      await runAttachmentBackfillAndRecoveryPass({
+        allMail,
+        attachmentBackfillRequested,
+        attachmentCoverage,
+        client,
+        deps,
+        emit,
+        fetchBodiesBound,
+        hydrateAttachment,
+        recoveredAttachmentGapIds,
+        recoveryOnly: true,
+        session,
+      });
+      // Recovery-only mode still reports attachment evidence for the served
+      // gaps it actually touched, but it returns before the ordinary Gmail
+      // walk and cursor advancement.
+      await emitAttachmentDetailCoverage(attachmentCoverage);
+      await emitAttachmentDetailGaps(attachmentCoverage);
+    }
+    return;
+  }
+
   await emit({
     type: "PROGRESS",
     message: `Fetching ${session.fullResync ? "all" : "new"} messages (${fetchRange}) from ${allMail.path}`,
@@ -2230,23 +2310,6 @@ async function runAllMailPasses(
     stream: "messages",
     message: `Collected ${metas.length} headers; beginning body pass`,
   });
-  const fetchBodiesBound: FetchBodiesFn = (msg, selection, wantBodies, wantMessages) =>
-    fetchBodies(client, msg, selection, wantBodies, wantMessages);
-  const hydrateAttachment = makeAttachmentHydrator({
-    connectorId: process.env.PDPP_CONNECTOR_ID || DEFAULT_GMAIL_CONNECTOR_ID,
-    fetchAttachment: (msg, attachment) => fetchAttachmentPart(client, msg, attachment),
-    maxBytes: resolveMaxAttachmentBytes(),
-    uploadBlob: buildRuntimeBlobUploader(),
-  });
-  // Accumulate honest attachments detail-coverage across BOTH the primary pass
-  // and the historical backfill pass below, so a single DETAIL_COVERAGE can
-  // report considered-vs-hydrated for every attachment this run attempted.
-  // Only when `attachments` is in scope — otherwise no hydration attempts run
-  // and there is no denominator to report.
-  const wantsAttachments =
-    deps.requested.has("attachments") || attachmentBackfillRequested || servedAttachmentRecoveryRequested;
-  const attachmentCoverage = wantsAttachments ? makeAttachmentDetailCoverage() : undefined;
-  const recoveredAttachmentGapIds = new Set<string>();
   const perMessageDeps: PerMessageDeps = {
     ...(attachmentCoverage ? { attachmentCoverage } : {}),
     emitProtocol: emit,
@@ -2273,6 +2336,7 @@ async function runAllMailPasses(
     fetchBodiesBound,
     hydrateAttachment,
     recoveredAttachmentGapIds,
+    recoveryOnly: false,
     session,
   });
 
@@ -2376,6 +2440,7 @@ async function main(): Promise<void> {
     fail("START.scope.streams is required");
     return;
   }
+  const recoveryOnly = startMsg.recovery_only === true;
   const preflightError = validateAttachmentHydrationPreflight({
     detailGaps: startMsg.detail_gaps,
     requested,
@@ -2411,7 +2476,7 @@ async function main(): Promise<void> {
   try {
     await emit({ type: "PROGRESS", message: `Connected to ${redactEmailForProgress(address)}` });
 
-    if (requested.has("labels")) {
+    if (requested.has("labels") && !recoveryOnly) {
       await emitLabelsStream(client, emitRecord, state);
     }
 
@@ -2427,6 +2492,7 @@ async function main(): Promise<void> {
         emitRecord,
         emittedAt,
         detailGaps: startMsg.detail_gaps,
+        recoveryOnly,
         requested,
         streamsToBackfill: startMsg.streamsToBackfill,
       });
