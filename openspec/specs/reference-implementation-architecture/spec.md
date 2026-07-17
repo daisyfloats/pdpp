@@ -5717,13 +5717,13 @@ The reference implementation operator dashboard SHALL surface a structured deplo
 - **WHEN** the readiness view is rendered
 - **THEN** the implementation SHALL NOT expose a new `/_ref/*` mutation endpoint, a new owner action, or a credential-entry affordance through this view; surfacing existing state is the sole responsibility of the view
 
-### Requirement: Remote surface package SHALL be almost push-button OSS-publishable
+### Requirement: Remote surface package SHALL remain a standalone published dependency
 
-`@pdpp/remote-surface` SHALL have an architecture and package shape that is almost push-button OSS-publishable as a standalone package that external consumers can install from a packed artifact, typecheck, import, and evaluate without a PDPP monorepo checkout or unpublished workspace dependencies. The package MAY remain unpublished and `private: true` until release preparation.
+`@opendatalabs/remote-surface` is an independently published package (on npm) that PDPP consumes as an ordinary versioned dependency; it is not owned, vendored, or published by the PDPP repository. It SHALL retain an architecture and package shape that external consumers can install from the published artifact, typecheck, import, and evaluate without a PDPP monorepo checkout or unpublished workspace dependencies. PDPP SHALL depend on it through a semver range in the consuming app manifests, and SHALL NOT reintroduce an in-monorepo `packages/remote-surface` copy or a `workspace:*` dependency on it.
 
 #### Scenario: A consumer installs the package outside the monorepo
 
-- **WHEN** an external consumer installs the packed `@pdpp/remote-surface` artifact in a clean project
+- **WHEN** an external consumer installs the packed `@opendatalabs/remote-surface` artifact in a clean project
 - **THEN** installation SHALL succeed without requiring `workspace:*` dependency resolution, relative monorepo paths, private package names, or unpublished sibling packages
 - **AND** all runtime dependencies required by the public package SHALL be declared as publishable dependencies, peer dependencies, optional dependencies, or bundled implementation details
 
@@ -5740,15 +5740,15 @@ The reference implementation operator dashboard SHALL surface a structured deplo
 - **THEN** it SHALL include only intentional public artifacts such as package metadata, README, license, compiled runtime files, declaration files, and required runtime assets
 - **AND** it SHALL NOT include package-local tests, private/raw source intended only for the monorepo build, fixtures, build caches, internal audit notes, or unrelated repository files unless explicitly justified as public package content
 
-#### Scenario: Maintainers defer the release switch
+#### Scenario: The package is published and consumed
 
-- **WHEN** maintainers complete the package-shape implementation for this change
-- **THEN** the package SHALL NOT be required to publish to a registry
-- **AND** the package SHALL NOT be required to switch from `private: true` to `private: false` until release preparation
+- **WHEN** PDPP builds against `@opendatalabs/remote-surface`
+- **THEN** it SHALL resolve the dependency from the public registry release, not from an in-repo package copy
+- **AND** upgrading PDPP to a newer remote-surface release SHALL be a manifest version-range change, verified by the consuming app's typecheck, rather than a source migration inside PDPP
 
 ### Requirement: Remote surface public APIs SHALL be host-neutral
 
-`@pdpp/remote-surface` SHALL expose public API names, types, documentation, and examples that describe generic remote-surface host concepts rather than PDPP reference-runtime internals.
+`@opendatalabs/remote-surface` SHALL expose public API names, types, documentation, and examples that describe generic remote-surface host concepts rather than PDPP reference-runtime internals.
 
 #### Scenario: Public artifacts are scanned for PDPP reference leakage
 
@@ -5758,13 +5758,13 @@ The reference implementation operator dashboard SHALL surface a structured deplo
 
 #### Scenario: A non-PDPP host integrates the package
 
-- **WHEN** a host that does not implement the PDPP reference runtime integrates `@pdpp/remote-surface`
+- **WHEN** a host that does not implement the PDPP reference runtime integrates `@opendatalabs/remote-surface`
 - **THEN** the package SHALL let that host provide its own routing, authorization, persistence, lifecycle, and identifier model through host-neutral interfaces
 - **AND** the host SHALL NOT need to expose or emulate PDPP `_ref` endpoints, PDPP run identifiers, or PDPP interaction identifiers to use the primary package API
 
 ### Requirement: Remote surface store and lease contracts SHALL be host-owned
 
-Server store and lease APIs exposed by `@pdpp/remote-surface` SHALL describe host-owned persistence and surface lifecycle contracts instead of binding external consumers to PDPP reference runtime storage or operator-control semantics.
+Server store and lease APIs exposed by `@opendatalabs/remote-surface` SHALL describe host-owned persistence and surface lifecycle contracts instead of binding external consumers to PDPP reference runtime storage or operator-control semantics.
 
 #### Scenario: A host implements persistence
 
@@ -5778,26 +5778,27 @@ Server store and lease APIs exposed by `@pdpp/remote-surface` SHALL describe hos
 - **THEN** the lease API SHALL be expressible without PDPP runtime-specific identifiers or endpoint names
 - **AND** lease state transitions SHALL be documented well enough for a host to implement them without importing app/runtime code
 
-### Requirement: Remote surface publication checks SHALL prove release readiness
+### Requirement: PDPP SHALL depend on a compatible published remote-surface release
 
-The repository SHALL maintain automated checks that prove `@pdpp/remote-surface` is architecturally ready for standalone publication before maintainers publish it.
+PDPP SHALL depend on a compatible published release of `@opendatalabs/remote-surface` through a pinned semver range and SHALL verify that its own build resolves and typechecks against that release. Publication, tarball hygiene, and release readiness of the package are owned by the remote-surface repository, not PDPP.
 
-#### Scenario: Publication validation runs in CI
+#### Scenario: PDPP pins a published release
 
-- **WHEN** package publication validation runs
-- **THEN** it SHALL verify tarball hygiene, public exports, declaration coverage, dependency publishability, package-local tests, host-neutral public artifact scans, and clean-consumer install/import/typecheck from the packed artifact
-- **AND** a failure in any of those checks SHALL block publication readiness
+- **WHEN** PDPP declares its dependency on `@opendatalabs/remote-surface`
+- **THEN** the dependency SHALL be a semver range resolving to a version published on the public registry
+- **AND** it SHALL NOT be a `workspace:*`, relative-path, or unpublished-sibling dependency
 
-#### Scenario: Maintainers run a publication dry run
+#### Scenario: Consumer verification runs in CI
 
-- **WHEN** a maintainer prepares to publish `@pdpp/remote-surface`
-- **THEN** the documented dry-run path SHALL produce an inspectable package artifact or file list without publishing
-- **AND** the dry run SHALL expose enough evidence to confirm that private source, tests, workspace-only dependencies, and PDPP reference-only concepts are not leaking into the public package
+- **WHEN** PDPP's build or typecheck runs against the pinned remote-surface release
+- **THEN** the consuming apps SHALL resolve every imported public entrypoint and typecheck against the published declarations
+- **AND** a failure to resolve or typecheck against the pinned release SHALL block the PDPP build
 
-#### Scenario: Maintainers prepare launch documentation
+#### Scenario: PDPP upgrades to a newer remote-surface release
 
-- **WHEN** maintainers perform release preparation for `@pdpp/remote-surface`
-- **THEN** polished README examples, cookbook documentation, final registry metadata, the `private: false` switch, and actual publication SHALL be handled as release-prep work rather than as prerequisites for this package-shape change
+- **WHEN** PDPP moves to a newer `@opendatalabs/remote-surface` version
+- **THEN** the change SHALL be a manifest version-range bump verified by consumer typecheck, not a source migration inside PDPP
+- **AND** publication concerns (registry metadata, README, license, provenance) SHALL remain owned by the remote-surface repository
 
 ### Requirement: Time-bucket aggregation SHALL use calendar `date_trunc` semantics with a UTC default zone
 The reference implementation SHALL support grouping a single-stream aggregation into time buckets over a declared date or date-time field via `group_by_time=<field>`. `granularity` SHALL be required when `group_by_time` is present and forbidden otherwise, and SHALL be one of `minute`, `hour`, `day`, `week`, `month`, `quarter`, `year`, computed with calendar-aware `date_trunc` semantics (weeks start Monday). An optional `time_zone` SHALL select the IANA zone used to compute bucket boundaries; when omitted the effective zone SHALL be `UTC`. The response SHALL echo the effective `time_zone`, the `group_by_time` field, and the `granularity`. Records whose time field is null or unparseable SHALL be collected into a single bucket with `key: null` and SHALL NOT be silently dropped.
@@ -6352,7 +6353,7 @@ Reference-owned code SHALL continue to own persistence adapters, spine and run e
 
 #### Scenario: Package dependency boundaries are checked
 
-- **WHEN** `packages/remote-surface` is inspected
+- **WHEN** the `@opendatalabs/remote-surface` package source is inspected
 - **THEN** it SHALL NOT import from `reference-implementation`, server modules, Docker implementation code, the public-site or operator-console deployable (`apps/site`, `apps/console`), or connector modules
 
 ### Requirement: n.eko browser surfaces SHALL be leased before connector launch
@@ -6515,11 +6516,11 @@ The reference implementation SHALL persist enough browser-surface lease state to
 
 ### Requirement: Remote-surface package exports SHALL define an OSS-spinnable boundary
 
-The reference implementation SHALL define `@pdpp/remote-surface` package exports around host-neutral remote-surface concepts before moving full streaming architecture code into the package. Exported APIs SHALL be organized by protocol, server broker, client viewer/controllers, backend adapters, diagnostics, leases, and test utilities rather than by PDPP route names or dashboard file structure.
+`@opendatalabs/remote-surface` exposes package exports organized around host-neutral remote-surface concepts. Exported APIs SHALL be organized by protocol, server broker, client viewer/controllers, backend adapters, diagnostics, leases, and test utilities rather than by PDPP route names or dashboard file structure. PDPP SHALL consume these exports as an external dependency and SHALL NOT re-add generic streaming code to reference-only modules when a package export destination exists.
 
 #### Scenario: Package exports are introduced
 
-- **WHEN** implementation adds full streaming architecture exports to `@pdpp/remote-surface`
+- **WHEN** implementation adds full streaming architecture exports to `@opendatalabs/remote-surface`
 - **THEN** the exports SHALL provide stable destinations for protocol schemas, server broker interfaces, client controllers, backend adapters, diagnostics, leases, and testing fakes
 - **AND** new generic streaming code SHALL NOT be added to reference-only modules when a package export destination already exists
 
@@ -6531,7 +6532,7 @@ The reference implementation SHALL define `@pdpp/remote-surface` package exports
 
 ### Requirement: Remote-surface streaming primitives SHALL be package-owned and host-adapted
 
-The reference implementation SHALL extract backend-neutral remote-surface streaming primitives into `@pdpp/remote-surface` before treating the architecture as OSS-spinnable. The package SHALL own generic protocol shapes, session broker interfaces, client viewer interfaces, backend adapter interfaces, input/viewport/clipboard channel shapes, diagnostics schema, and allocator/session seams. The reference implementation SHALL remain the host adapter for PDPP-specific routes, run timelines, auth, persistence, and connector handoff.
+Backend-neutral remote-surface streaming primitives live in the external `@opendatalabs/remote-surface` package. The package owns generic protocol shapes, session broker interfaces, client viewer interfaces, backend adapter interfaces, input/viewport/clipboard channel shapes, diagnostics schema, and allocator/session seams. The reference implementation SHALL remain the host adapter for PDPP-specific routes, run timelines, auth, persistence, and connector handoff, and SHALL consume the package rather than reimplement these primitives.
 
 #### Scenario: A host creates a remote-surface session
 
@@ -6555,7 +6556,7 @@ The reference implementation SHALL extract backend-neutral remote-surface stream
 
 #### Scenario: Package dependency boundaries are checked
 
-- **WHEN** `packages/remote-surface` is inspected
+- **WHEN** the `@opendatalabs/remote-surface` package source is inspected
 - **THEN** it SHALL NOT import from `reference-implementation`, the public-site or operator-console deployable (`apps/site`, `apps/console`), `packages/polyfill-connectors`, Docker implementation code, or server route modules
 
 ### Requirement: Remote-surface client behavior SHALL be reusable outside the dashboard
@@ -6625,7 +6626,7 @@ Dynamic n.eko allocation SHALL depend on package-owned lease, allocator, session
 
 - **WHEN** the project decides Docker-backed dynamic allocation should become independently reusable
 - **THEN** that decision SHALL be proposed as a separate OpenSpec change
-- **AND** it SHALL NOT be implied by extracting `@pdpp/remote-surface`
+- **AND** it SHALL NOT be implied by extracting `@opendatalabs/remote-surface`
 
 ### Requirement: Remote-surface extraction SHALL preserve behavioral parity by tranche
 
@@ -6633,13 +6634,13 @@ Each remote-surface extraction tranche SHALL include package conformance tests, 
 
 #### Scenario: Protocol parsing moves into the package
 
-- **WHEN** event, frame, input, viewport, clipboard, target, or diagnostics parsing moves from reference or dashboard code into `@pdpp/remote-surface`
+- **WHEN** event, frame, input, viewport, clipboard, target, or diagnostics parsing moves from reference or dashboard code into `@opendatalabs/remote-surface`
 - **THEN** package tests SHALL include fixture cases generated from the current reference/dashboard payload shapes
 - **AND** reference tests SHALL prove the existing route or viewer behavior still accepts and emits the same externally visible payloads
 
 #### Scenario: Client viewer policy moves into the package
 
-- **WHEN** viewport classification, geometry, clipboard policy, media-settle, visual-quality, keyboard, IME, or pointer policy moves into `@pdpp/remote-surface`
+- **WHEN** viewport classification, geometry, clipboard policy, media-settle, visual-quality, keyboard, IME, or pointer policy moves into `@opendatalabs/remote-surface`
 - **THEN** package tests SHALL preserve the current focused behavior tests
 - **AND** dashboard code SHALL remain responsible for React lifecycle, route URL resolution, product copy, styling, and owner-specific affordances
 
