@@ -7,8 +7,8 @@ import { buildAgentVersion } from "./collector-build-info.ts";
 import type { EmittedMessage, StartMessage, StreamScope } from "./connector-runtime-protocol.ts";
 import { type EnrollmentExchangeResponse, LocalDeviceClient } from "./local-device-client.ts";
 import {
+  buildLocalDeviceIngestBatchRequest,
   buildLocalDeviceRecordEnvelope,
-  hashCanonicalJson,
   type LocalDeviceRecordEnvelope,
 } from "./local-device-envelope.ts";
 import { LocalDeviceQueue, type LocalDeviceQueueItem } from "./local-device-queue.ts";
@@ -268,20 +268,16 @@ async function sendQueueItem(
   if (!firstRecord) {
     throw new Error(`local device batch has no records: ${item.batch_id}`);
   }
-  await client.ingestBatch({
-    batch_id: item.batch_id,
-    batch_seq: item.batch_seq,
-    body_hash: hashCanonicalJson(item.records),
-    connector_id: firstRecord.connector_id,
-    device_id: firstRecord.device_id,
-    records: item.records.map((record) => ({
-      data: record.data,
-      emitted_at: record.emitted_at,
-      record_key: record.record_key,
-      stream: record.stream,
-    })),
-    source_instance_id: item.source_instance_id,
-  });
+  await client.ingestBatch(
+    buildLocalDeviceIngestBatchRequest({
+      batchId: item.batch_id,
+      batchSeq: item.batch_seq,
+      connectorId: firstRecord.connector_id,
+      deviceId: firstRecord.device_id,
+      records: item.records,
+      sourceInstanceId: item.source_instance_id,
+    })
+  );
 }
 
 async function collectConnectorMessages(

@@ -131,6 +131,7 @@ import {
   teardownConnectionSearchProjection,
 } from './records.js';
 import { DeviceBatchConflictError, createDeviceExporterStore, getDefaultDeviceExporterStore } from './stores/device-exporter-store.ts';
+import { withConnectorInstanceWrite } from './connector-instance-write-coordinator.ts';
 import { getDefaultConnectorDetailGapStore } from './stores/connector-detail-gap-store.js';
 import {
   createWebPushSubscriptionStore,
@@ -141,6 +142,8 @@ import {
 } from './web-push-notifications.js';
 import {
   ingestRecord, queryRecords, aggregateRecords, getRecord, deleteRecord, deleteAllRecords,
+  maintainRecordIndexes,
+  prepareDeviceFinalRecords,
   listStreams, listAllStreams, getSyncState, putSyncState,
   getDatasetRecordsAggregate, getDatasetRecordChangesBytes, getDatasetBlobBytes,
   getDatasetRecordTimeBounds, listDatasetTopConnectorCandidates,
@@ -177,6 +180,8 @@ import {
   configureSemanticBackend,
   getSemanticIndexBackfillProgress,
   getSemanticBackend,
+  getSemanticCapabilityIdentity,
+  supportsDeviceSemanticAttemptDeadline,
   resolveSemanticBackendFromEnv,
   runSemanticSearch,
   semanticIndexBackfillForManifest,
@@ -2575,8 +2580,36 @@ function finalizeCanonicalEnvelope(payload, req) {
 }
 
 async function persistContentAddressedBlob({ connectorId, connectorInstanceId, stream, recordKey, mimeType, data }) {
+  return withConnectorInstanceWrite(connectorInstanceId, (ownership) => persistContentAddressedBlobWithinFence({
+    connectorId,
+    connectorInstanceId,
+    stream,
+    recordKey,
+    mimeType,
+    data,
+    coordinatorOwnership: ownership,
+  }));
+}
+
+async function persistContentAddressedBlobWithinFence({
+  connectorId,
+  connectorInstanceId,
+  stream,
+  recordKey,
+  mimeType,
+  data,
+  coordinatorOwnership,
+}) {
   if (isPostgresStorageBackend()) {
-    const stored = await postgresPersistContentAddressedBlob({ connectorId, connectorInstanceId, stream, recordKey, mimeType, data });
+    const stored = await postgresPersistContentAddressedBlob({
+      connectorId,
+      connectorInstanceId,
+      stream,
+      recordKey,
+      mimeType,
+      data,
+      coordinatorOwnership,
+    });
     if (stored.binding_inserted) {
       await applyRetainedSizeBlobDelta({
         connectorInstanceId,
@@ -3813,12 +3846,17 @@ function buildAsApp(opts = {}) {
     canonicalConnectorKey,
     makeConnectorInstanceSourceBindingKey,
     getConnectorManifest: (connectorId) => getConnectorManifest(connectorId),
+    getSemanticCapabilityIdentity,
+    isDeviceSemanticAttemptSupported: supportsDeviceSemanticAttemptDeadline,
     readReferenceLocalConnectorCatalogManifest,
     deviceExporterStore,
     createRequestConnectorInstanceStore,
     getDefaultConnectorDetailGapStore,
     ensureReferenceConnectorCatalogEntry,
     ingestRecord,
+    maintainRecordIndexes,
+    prepareDeviceFinalRecords,
+    withConnectorInstanceWrite,
     getSyncState,
     putSyncState,
     listLocalCoverageDiagnostics,

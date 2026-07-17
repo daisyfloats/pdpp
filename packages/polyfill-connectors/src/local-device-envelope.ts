@@ -23,6 +23,25 @@ export interface BuildLocalDeviceRecordEnvelopeInput {
   sourceInstanceId: string;
 }
 
+export interface BuildLocalDeviceIngestBatchRequestInput {
+  batchId: string;
+  batchSeq: number;
+  connectorId: string;
+  deviceId: string;
+  records: readonly LocalDeviceRecordEnvelope[];
+  sourceInstanceId: string;
+}
+
+export interface LocalDeviceIngestBatchRequest {
+  batch_id: string;
+  batch_seq: number;
+  body_hash: string;
+  connector_id: string;
+  device_id: string;
+  records: Pick<LocalDeviceRecordEnvelope, "data" | "emitted_at" | "record_key" | "stream">[];
+  source_instance_id: string;
+}
+
 export function canonicalJson(value: unknown): string {
   return JSON.stringify(toCanonicalValue(value));
 }
@@ -47,6 +66,31 @@ export function buildLocalDeviceRecordEnvelope(input: BuildLocalDeviceRecordEnve
     device_id: input.deviceId,
     source_instance_id: input.sourceInstanceId,
     ...body,
+  };
+}
+
+/**
+ * The one shipped envelope-to-wire boundary used by durable and legacy queue
+ * senders. The idempotency hash deliberately covers the complete stored
+ * envelopes while the HTTP body projects only record fields; keeping both
+ * operations here prevents those representations from drifting independently.
+ */
+export function buildLocalDeviceIngestBatchRequest(
+  input: BuildLocalDeviceIngestBatchRequestInput
+): LocalDeviceIngestBatchRequest {
+  return {
+    batch_id: input.batchId,
+    batch_seq: input.batchSeq,
+    body_hash: hashCanonicalJson(input.records),
+    connector_id: input.connectorId,
+    device_id: input.deviceId,
+    records: input.records.map((record) => ({
+      data: record.data,
+      emitted_at: record.emitted_at,
+      record_key: record.record_key,
+      stream: record.stream,
+    })),
+    source_instance_id: input.sourceInstanceId,
   };
 }
 

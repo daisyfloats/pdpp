@@ -11,6 +11,7 @@
 import { createHash } from 'node:crypto';
 
 import { postgresQuery, withPostgresTransaction } from './postgres-storage.js';
+import { advancePostgresDeviceIngestPrefix } from './stores/device-exporter-store.ts';
 import {
   assertRecordIdentity,
   assertSafeJsonField,
@@ -27,6 +28,7 @@ import {
   resolveRequestConnectionId,
 } from './connection-id-request.js';
 import { canonicalConnectorKey } from './connector-key.js';
+import { withConnectorInstanceWrite } from './connector-instance-write-coordinator.ts';
 import {
   getChangeHistoryLimit,
   nowIso,
@@ -238,6 +240,16 @@ function mergeMetaWindow(existingMeta, window) {
   return base;
 }
 const KEY_SEPARATOR = '\u0001';
+let postgresRecordSortBackfillPhaseHook = null;
+
+/** Test-only seam for deterministic registration/backfill ordering. */
+export function __setPostgresRecordSortBackfillPhaseHookForTest(hook) {
+  postgresRecordSortBackfillPhaseHook = typeof hook === 'function' ? hook : null;
+}
+
+async function maybePostgresRecordSortBackfillPhaseForTest(point, context) {
+  await postgresRecordSortBackfillPhaseHook?.(point, context);
+}
 
 
 function encodeKey(key) {
@@ -430,31 +442,161 @@ export async function postgresBackfillRecordSortPositionsForManifest(manifest) {
     return { updated: 0 };
   }
 
-  let updated = 0;
-  for (const manifestStream of manifest.streams) {
-    const stream = typeof manifestStream?.name === 'string' ? manifestStream.name : null;
-    const cursorField = safeJsonField(manifestStream?.cursor_field);
-    if (!stream || !cursorField) continue;
+  const streamFacts = manifest.streams
+    .map((manifestStream) => ({
+      stream: typeof manifestStream?.name === 'string' ? manifestStream.name : null,
+      cursorField: safeJsonField(manifestStream?.cursor_field),
+      consentTimeField: safeJsonField(manifestStream?.consent_time_field),
+      primaryKey: primaryKeyFieldsFor(manifestStream),
+    }))
+    .filter(({ stream }) => stream);
+  if (streamFacts.length === 0) return { updated: 0 };
 
-    const result = await postgresQuery(
-      `UPDATE records
-          SET cursor_value = CASE
-                WHEN record_json ? $3 THEN record_json ->> $3
-                ELSE NULL
-              END
-        WHERE connector_id = $1
-          AND stream = $2
-          AND deleted = FALSE
-          AND cursor_value IS DISTINCT FROM CASE
-                WHEN record_json ? $3 THEN record_json ->> $3
-                ELSE NULL
-              END`,
-      [connectorId, stream, cursorField],
-    );
-    updated += Number(result.rowCount || 0);
+  // Enumerate once, then retain one fence while repairing every manifest
+  // stream for that instance. Cursor, primary key, and semantic time are all
+  // manifest-derived durable facts; keep them coherent with one generation
+  // without allocating a new record version or emitting a notification.
+  const instances = await postgresQuery(
+    `SELECT DISTINCT connector_instance_id
+       FROM records
+      WHERE connector_id = $1
+        AND stream = ANY($2::text[])
+      ORDER BY connector_instance_id`,
+    [connectorId, streamFacts.map(({ stream }) => stream)],
+  );
+  let updated = 0;
+  for (const { connector_instance_id: connectorInstanceId } of instances.rows) {
+    await maybePostgresRecordSortBackfillPhaseForTest('before-instance-fence', {
+      connectorId,
+      connectorInstanceId,
+    });
+    await withConnectorInstanceWrite(connectorInstanceId, async () => {
+      await maybePostgresRecordSortBackfillPhaseForTest('inside-instance-fence', {
+        connectorId,
+        connectorInstanceId,
+      });
+      for (const facts of streamFacts) {
+        let afterRecordKey = null;
+        // Registration can rebuild a large local history, so paginate by the
+        // stable canonical key while retaining the per-instance writer fence.
+        for (;;) {
+          const page = await postgresQuery(
+            `SELECT record_key, record_json::text AS record_json, emitted_at,
+                    cursor_value, primary_key_text, semantic_time
+               FROM records
+              WHERE connector_id = $1
+                AND connector_instance_id = $2
+                AND stream = $3
+                AND deleted = FALSE
+                AND ($4::text IS NULL OR record_key > $4)
+              ORDER BY record_key
+              LIMIT 256`,
+            [connectorId, connectorInstanceId, facts.stream, afterRecordKey],
+          );
+          if (page.rows.length === 0) break;
+          for (const row of page.rows) {
+            const data = typeof row.record_json === 'string' ? JSON.parse(row.record_json) : row.record_json;
+            const manifestStream = {
+              primary_key: facts.primaryKey,
+              cursor_field: facts.cursorField,
+              consent_time_field: facts.consentTimeField,
+            };
+            const cursor = cursorValue(data, manifestStream);
+            const primary = primaryKeyText(data, row.record_key, manifestStream);
+            const semanticTime = semanticTimeValue(data, manifestStream, row.emitted_at);
+            const result = await postgresQuery(
+              `UPDATE records
+                  SET cursor_value = $5, primary_key_text = $6, semantic_time = $7
+                WHERE connector_id = $1
+                  AND connector_instance_id = $2
+                  AND record_key = $3
+                  AND stream = $4
+                  AND deleted = FALSE
+                  AND (cursor_value IS DISTINCT FROM $5
+                    OR primary_key_text IS DISTINCT FROM $6
+                    OR semantic_time IS DISTINCT FROM $7)`,
+              [connectorId, connectorInstanceId, row.record_key, facts.stream, cursor, primary, semanticTime],
+            );
+            updated += Number(result.rowCount || 0);
+          }
+          afterRecordKey = page.rows[page.rows.length - 1].record_key;
+          if (page.rows.length < 256) break;
+        }
+      }
+    });
   }
   invalidatePostgresRecordManifestCache(connectorId);
   return { updated };
+}
+
+/**
+ * Resolve skipped final device-ingest keys from the current authoritative Postgres
+ * projection and repair the manifest-derived columns in the same transaction.
+ * The caller holds the connector-instance fence (or the records module has
+ * re-entered it), so a retry cannot read one payload and repair indexes from a
+ * different writer's payload. This is deliberately version-free: it repairs
+ * cursor/primary-key/semantic facts only and never appends history or emits a
+ * client event.
+ */
+export async function postgresPrepareDeviceFinalRecords(storageTarget, plan, attemptContext) {
+  const connectorId = resolveStorageConnectorId(storageTarget);
+  const connectorInstanceId = resolveStorageConnectorInstanceId(storageTarget, connectorId);
+  return withPostgresTransaction(async (client) => {
+    const result = [];
+    for (const entry of plan) {
+      const input = entry.record;
+      const recordKey = encodeKey(input.key);
+      const currentResult = await client.query(
+        `SELECT record_json, emitted_at, deleted
+           FROM records
+          WHERE connector_instance_id = $1 AND stream = $2 AND record_key = $3
+          FOR UPDATE`,
+        [connectorInstanceId, input.stream, recordKey],
+      );
+      const current = currentResult.rows[0] || null;
+      if (!current || current.deleted) {
+        result.push({
+          ...entry,
+          record: { ...input, data: {}, op: 'delete' },
+        });
+        continue;
+      }
+
+      const data = typeof current.record_json === 'string'
+        ? JSON.parse(current.record_json)
+        : current.record_json;
+      const facts = attemptContext?.streams?.[input.stream] ?? null;
+      const manifestStream = facts
+        ? {
+            primary_key: facts.primaryKey,
+            cursor_field: facts.cursorField,
+            consent_time_field: facts.consentTimeField,
+          }
+        : null;
+      const semanticTime = semanticTimeValue(data, manifestStream, current.emitted_at || input.emitted_at || nowIso());
+      const cursor = cursorValue(data, manifestStream);
+      const primary = primaryKeyText(data, recordKey, manifestStream);
+      await client.query(
+        `UPDATE records
+            SET cursor_value = $4,
+                primary_key_text = $5,
+                semantic_time = $6
+          WHERE connector_instance_id = $1 AND stream = $2 AND record_key = $3
+            AND deleted = FALSE`,
+        [connectorInstanceId, input.stream, recordKey, cursor, primary, semanticTime],
+      );
+      result.push({
+        ...entry,
+        record: {
+          ...input,
+          data,
+          emitted_at: current.emitted_at || input.emitted_at,
+          op: 'upsert',
+        },
+      });
+    }
+    return result;
+  });
 }
 
 function encodeCursor(payload) {
@@ -894,7 +1036,7 @@ async function allocateNextVersion(client, connectorId, connectorInstanceId, str
   return Number(result.rows[0].max_version);
 }
 
-export async function postgresIngestRecord(storageTarget, record) {
+export async function postgresIngestRecord(storageTarget, record, options = {}) {
   const connectorId = resolveStorageConnectorId(storageTarget);
   const connectorInstanceId = resolveStorageConnectorInstanceId(storageTarget, connectorId);
   const { stream, key, data, emitted_at: emittedAt, op = 'upsert' } = record;
@@ -904,14 +1046,22 @@ export async function postgresIngestRecord(storageTarget, record) {
   // Validate record identity against the manifest-declared primary_key (covers
   // non-`id` and compound keys), via the same shared guard the SQLite store
   // uses. Falls back to the legacy data.id check when no primary_key is known.
-  const identityManifestStream = await getCachedPostgresManifestStream(connectorId, stream);
+  const attemptStreamFacts = options.attemptContext?.streams?.[stream] ?? null;
+  const attemptManifestStream = attemptStreamFacts
+    ? {
+        primary_key: attemptStreamFacts.primaryKey,
+        cursor_field: attemptStreamFacts.cursorField,
+        consent_time_field: attemptStreamFacts.consentTimeField,
+      }
+    : null;
+  const identityManifestStream = attemptManifestStream ?? await getCachedPostgresManifestStream(connectorId, stream);
   assertRecordIdentity(normalizePrimaryKey(identityManifestStream?.primary_key), key, data);
 
   const effectiveEmittedAt = emittedAt || nowIso();
   const changeHistoryLimit = getChangeHistoryLimit();
   const manifestStream = op === 'delete'
     ? null
-    : await getCachedPostgresManifestStream(connectorId, stream);
+    : attemptManifestStream ?? await getCachedPostgresManifestStream(connectorId, stream);
   const storedCursorValue = op === 'delete' ? null : cursorValue(data, manifestStream);
   const storedPrimaryKeyText = op === 'delete'
     ? recordKey
@@ -923,6 +1073,16 @@ export async function postgresIngestRecord(storageTarget, record) {
     : semanticTimeValue(data, manifestStream, effectiveEmittedAt);
 
   const outcome = await withPostgresTransaction(async (client) => {
+    const finishDurableOutcome = async (value) => {
+      if (options.deviceReservation) {
+        await advancePostgresDeviceIngestPrefix(
+          client,
+          options.deviceReservation,
+          options.deviceReservation.inputIndex,
+        );
+      }
+      return value;
+    };
     // No-op equivalence is computed at the `jsonb` level via a server-side
     // `record_json = $::jsonb` comparison. The naive `JSON.stringify` of
     // the JS object node-postgres parses out of jsonb does not round-trip
@@ -946,7 +1106,7 @@ export async function postgresIngestRecord(storageTarget, record) {
     const current = currentResult.rows[0] || null;
 
     if (op === 'delete' && (!current || current.deleted)) {
-      return { kind: 'noop' };
+      return finishDurableOutcome({ kind: 'noop' });
     }
 
     // Self-heal of an unanchored current row. An unchanged reingest is
@@ -969,8 +1129,29 @@ export async function postgresIngestRecord(storageTarget, record) {
         [connectorInstanceId, stream, recordKey, current.version],
       );
       if (anchorResult.rows.length > 0) {
-        // Anchor present → genuine no-op.
-        return { kind: 'noop' };
+        // A processing retry can refresh its frozen manifest facts before a
+        // remaining suffix record proves byte-identical. Repair the durable
+        // cursor/primary/semantic facts in this same transaction so the no-op
+        // and reservation-prefix advance cannot accept stale derived state.
+        if (options.attemptContext) {
+          await client.query(
+            `UPDATE records
+                SET cursor_value = $4,
+                    primary_key_text = $5,
+                    semantic_time = $6
+              WHERE connector_instance_id = $1 AND stream = $2 AND record_key = $3
+                AND deleted = FALSE`,
+            [
+              connectorInstanceId,
+              stream,
+              recordKey,
+              storedCursorValue,
+              storedPrimaryKeyText,
+              storedSemanticTime,
+            ],
+          );
+        }
+        return finishDurableOutcome({ kind: 'noop' });
       }
       // Anchor missing → fall through to the changed-write path to re-anchor.
       selfHeal = true;
@@ -1075,9 +1256,10 @@ export async function postgresIngestRecord(storageTarget, record) {
       );
     }
 
-    return {
+    return finishDurableOutcome({
       kind: 'changed',
       op,
+      version: nextVersion,
       selfHeal,
       retainedSizeDelta: {
         connectorInstanceId,
@@ -1090,13 +1272,23 @@ export async function postgresIngestRecord(storageTarget, record) {
         recordCountDelta: op === 'delete' ? -1 : current?.deleted ? 1 : current ? 0 : 1,
         recordHistoryCountDelta: 1 - prunedRowsForDelta,
       },
-    };
+    });
   });
 
   if (outcome.kind === 'noop') {
     return { accepted: true, changed: false };
   }
-  const result = { accepted: true, changed: true, retainedSizeDelta: outcome.retainedSizeDelta };
+  // Preserve the version allocated by the authoritative transaction until the
+  // composition seam has emitted its after-commit notification.  HTTP callers
+  // do not serialize this adapter result, but dropping the field here made
+  // every PostgreSQL notification publish version 0 while SQLite published the
+  // real stream version.
+  const result = {
+    accepted: true,
+    changed: true,
+    version: outcome.version,
+    retainedSizeDelta: outcome.retainedSizeDelta,
+  };
   if (outcome.selfHeal) result.self_healed = true;
   return result;
 }
@@ -1770,7 +1962,31 @@ async function deletePostgresRecordTailForPair(client, connectorInstanceId, stre
   );
 }
 
-export async function postgresPersistContentAddressedBlob({ connectorId, connectorInstanceId, stream, recordKey, mimeType, data }) {
+export async function postgresPersistContentAddressedBlob({
+  connectorId,
+  connectorInstanceId,
+  stream,
+  recordKey,
+  mimeType,
+  data,
+  coordinatorOwnership = null,
+}) {
+  const effectiveConnectorInstanceId = connectorInstanceId || resolveStorageConnectorInstanceId(null, connectorId);
+  return withConnectorInstanceWrite(
+    effectiveConnectorInstanceId,
+    () => postgresPersistContentAddressedBlobWithinFence({
+      connectorId,
+      connectorInstanceId: effectiveConnectorInstanceId,
+      stream,
+      recordKey,
+      mimeType,
+      data,
+    }),
+    coordinatorOwnership,
+  );
+}
+
+async function postgresPersistContentAddressedBlobWithinFence({ connectorId, connectorInstanceId, stream, recordKey, mimeType, data }) {
   const effectiveConnectorInstanceId = connectorInstanceId || resolveStorageConnectorInstanceId(null, connectorId);
   const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data);
   const sha256 = createHash('sha256').update(bytes).digest('hex');

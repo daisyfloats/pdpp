@@ -1,11 +1,29 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 
+import { registerConnector } from '../server/auth.js';
 import { COLLECTOR_PROTOCOL_VERSION } from '../server/collector-protocol.ts';
 import { getDb } from '../server/db.js';
 import { startServer } from '../server/index.js';
+import { __setDeviceIngestStoreFaultHookForTest } from '../server/routes/ref-device-exporters.ts';
+import {
+  buildLocalDeviceIngestBatchRequest,
+  buildLocalDeviceRecordEnvelope,
+} from '../../packages/polyfill-connectors/src/local-device-envelope.ts';
+import {
+  __setIngestFaultHookForTest,
+  ingestRecord,
+  setClientEventEnqueueHook,
+} from '../server/records.js';
 
 const PROTOCOL_HEADERS = { 'X-PDPP-Collector-Protocol': COLLECTOR_PROTOCOL_VERSION };
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}
 
 async function closeServer(server) {
   server.asServer.closeAllConnections();
@@ -18,12 +36,15 @@ async function closeServer(server) {
   await Promise.allSettled([closeOne(server.asServer), closeOne(server.rsServer)]);
 }
 
-async function withServer(fn) {
+async function withServer(optionsOrFn, maybeFn) {
+  const opts = typeof optionsOrFn === 'function' ? {} : optionsOrFn;
+  const fn = typeof optionsOrFn === 'function' ? optionsOrFn : maybeFn;
   const server = await startServer({
     quiet: true,
     asPort: 0,
     rsPort: 0,
     dbPath: ':memory:',
+    ...opts,
   });
   const asUrl = `http://localhost:${server.asPort}`;
   try {
@@ -69,21 +90,36 @@ function authHeaders(deviceToken) {
   return { Authorization: `Bearer ${deviceToken}`, ...PROTOCOL_HEADERS };
 }
 
+function canonicalValue(value) {
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(canonicalValue);
+  const out = {};
+  for (const key of Object.keys(value).sort()) {
+    if (value[key] !== undefined) out[key] = canonicalValue(value[key]);
+  }
+  return out;
+}
+
+function bodyHash(records) {
+  return createHash('sha256').update(JSON.stringify(canonicalValue(records))).digest('hex');
+}
+
 function makeBatch(device, batchId, value) {
+  const records = [
+    {
+      data: { id: 'same-key', value },
+      emitted_at: '2026-04-30T12:00:00.000Z',
+      record_key: 'same-key',
+      stream: 'messages',
+    },
+  ];
   return {
     batch_id: batchId,
     batch_seq: 1,
-    body_hash: `hash-${batchId}-${value}`,
+    body_hash: bodyHash(records),
     connector_id: device.connector_id,
     device_id: device.device_id,
-    records: [
-      {
-        data: { id: 'same-key', value },
-        emitted_at: '2026-04-30T12:00:00.000Z',
-        record_key: 'same-key',
-        stream: 'messages',
-      },
-    ],
+    records,
     source_instance_id: device.source_instance_id,
   };
 }
@@ -95,6 +131,873 @@ function makeBatch(device, batchId, value) {
 function internalStorageConnectorId(connectorId) {
   return connectorId;
 }
+
+function deterministicAttemptBackend(onEmbed) {
+  return {
+    model: () => onEmbed.model(),
+    dimensions: () => 3,
+    distanceMetric: () => 'cosine',
+    available: () => true,
+    supportsDeviceAttemptDeadline: () => true,
+    embedDocument: async (text) => {
+      onEmbed.document(text);
+      return new Float32Array([0.25, 0.5, 0.75]);
+    },
+    embedQuery: async () => new Float32Array([0.25, 0.5, 0.75]),
+  };
+}
+
+function setMessagesSemanticFields(fields) {
+  const row = getDb().prepare('SELECT manifest FROM connectors WHERE connector_id = ?').get('codex');
+  const manifest = JSON.parse(row.manifest);
+  const messages = manifest.streams.find((stream) => stream.name === 'messages');
+  messages.query.search.semantic_fields = fields;
+  getDb().prepare('UPDATE connectors SET manifest = ? WHERE connector_id = ?').run(JSON.stringify(manifest), 'codex');
+}
+
+test('semantic-required device preflight is retryable, reservation-free, and privacy-safe without a bounded backend', async () => {
+  await withServer({ semanticRetrievalSupported: false }, async ({ asUrl }) => {
+    const device = await enrollDevice(asUrl, 'semantic-preflight-unavailable');
+    setMessagesSemanticFields(['content']);
+    const batch = makeBatch(device, 'batch-semantic-preflight-unavailable', 'unused');
+    batch.records[0].data.content = 'private-semantic-preflight-sentinel';
+    batch.body_hash = bodyHash(batch.records);
+
+    const response = await postJson(
+      `${asUrl}/_ref/device-exporters/${encodeURIComponent(device.device_id)}/ingest-batches`,
+      batch,
+      authHeaders(device.device_token),
+    );
+    assert.equal(response.status, 503);
+    assert.equal(response.body.error.code, 'device_ingest_retryable');
+    assert.equal(response.body.error.message, 'Device ingest is temporarily unavailable; retry the same batch');
+    assert.doesNotMatch(JSON.stringify(response.body), /private-semantic-preflight-sentinel/);
+    assert.equal(
+      getDb().prepare('SELECT COUNT(*) AS count FROM device_ingest_batch_outcomes WHERE batch_id = ?')
+        .get('batch-semantic-preflight-unavailable').count,
+      0,
+      'failed semantic preflight must occur before a processing reservation',
+    );
+  });
+});
+
+test('an injected semantic backend without confirmed attempt fencing is refused before reservation', async () => {
+  let calls = 0;
+  const unboundedBackend = {
+    model: () => 'unbounded-test-double',
+    dimensions: () => 3,
+    distanceMetric: () => 'cosine',
+    available: () => true,
+    embedDocument: async () => {
+      calls += 1;
+      return new Float32Array([0.25, 0.5, 0.75]);
+    },
+    embedQuery: async () => new Float32Array([0.25, 0.5, 0.75]),
+  };
+  await withServer({ semanticRetrievalBackend: unboundedBackend }, async ({ asUrl }) => {
+    const device = await enrollDevice(asUrl, 'semantic-preflight-unbounded');
+    setMessagesSemanticFields(['content']);
+    const batch = makeBatch(device, 'batch-semantic-preflight-unbounded', 'unused');
+    batch.records[0].data.content = 'private-unbounded-backend-sentinel';
+    batch.body_hash = bodyHash(batch.records);
+    const response = await postJson(
+      `${asUrl}/_ref/device-exporters/${encodeURIComponent(device.device_id)}/ingest-batches`,
+      batch,
+      authHeaders(device.device_token),
+    );
+    assert.equal(response.status, 503);
+    assert.equal(response.body.error.code, 'device_ingest_retryable');
+    assert.equal(calls, 0);
+    assert.doesNotMatch(JSON.stringify(response.body), /private-unbounded-backend-sentinel/);
+    assert.equal(
+      getDb().prepare('SELECT COUNT(*) AS count FROM device_ingest_batch_outcomes WHERE batch_id = ?')
+        .get('batch-semantic-preflight-unbounded').count,
+      0,
+    );
+  });
+});
+
+test('declared semantic fields with empty values complete as a zero-row device index plan', async () => {
+  let documentCalls = 0;
+  const backend = deterministicAttemptBackend({
+    model: () => 'empty-semantic-fields',
+    document: () => {
+      documentCalls += 1;
+    },
+  });
+  await withServer({ semanticRetrievalBackend: backend }, async ({ asUrl }) => {
+    const device = await enrollDevice(asUrl, 'semantic-empty-values');
+    setMessagesSemanticFields(['content']);
+    const batch = makeBatch(device, 'batch-semantic-empty-values', 'unused');
+    batch.records[0].data.content = '';
+    batch.body_hash = bodyHash(batch.records);
+
+    const response = await postJson(
+      `${asUrl}/_ref/device-exporters/${encodeURIComponent(device.device_id)}/ingest-batches`,
+      batch,
+      authHeaders(device.device_token),
+    );
+    assert.equal(response.status, 201);
+    assert.equal(response.body.accepted_record_count, 1);
+    assert.equal(documentCalls, 0, 'empty declared semantic values produce no vector rows or model work');
+    const outcome = getDb()
+      .prepare('SELECT status, durable_prefix_count, record_count FROM device_ingest_batch_outcomes WHERE batch_id = ?')
+      .get('batch-semantic-empty-values');
+    assert.deepEqual(outcome, { status: 'accepted', durable_prefix_count: 1, record_count: 1 });
+  });
+});
+
+test('device ingest preflight and immutable attempt facts fence drift while accepted replay remains validation-free', async () => {
+  let model = 'attempt-model-a';
+  let manifestChanged = false;
+  let flipSemanticIdentity = false;
+  let observeAcceptedBackfill = false;
+  let acceptedStatusBeforeBackfill = null;
+  let sawAcceptedBackfill = false;
+  const backend = deterministicAttemptBackend({
+    model: () => model,
+    document: () => {
+      if (observeAcceptedBackfill) {
+        sawAcceptedBackfill ||= acceptedStatusBeforeBackfill === 'accepted';
+      }
+      if (!manifestChanged) {
+        const row = getDb().prepare('SELECT manifest FROM connectors WHERE connector_id = ?').get('codex');
+        const manifest = JSON.parse(row.manifest);
+        const messages = manifest.streams.find((stream) => stream.name === 'messages');
+        messages.query.search.semantic_fields = ['role'];
+        messages.cursor_field = 'updated_at';
+        messages.consent_time_field = 'updated_at';
+        messages.primary_key = ['session_id'];
+        getDb().prepare('UPDATE connectors SET manifest = ? WHERE connector_id = ?')
+          .run(JSON.stringify(manifest), 'codex');
+        manifestChanged = true;
+        model = 'attempt-model-b';
+      } else if (flipSemanticIdentity) {
+        model = 'attempt-model-c';
+        flipSemanticIdentity = false;
+      }
+    },
+  });
+
+  await withServer({ semanticRetrievalBackend: backend }, async ({ asUrl }) => {
+    const device = await enrollDevice(asUrl, 'attempt-context');
+    const initialManifest = JSON.parse(
+      getDb().prepare('SELECT manifest FROM connectors WHERE connector_id = ?').get('codex').manifest,
+    );
+    const initialMessages = initialManifest.streams.find((stream) => stream.name === 'messages');
+    initialMessages.schema.properties.updated_at = { type: 'string', format: 'date-time' };
+    initialMessages.cursor_field = 'timestamp';
+    initialMessages.consent_time_field = null;
+    initialMessages.primary_key = ['id'];
+    getDb().prepare('UPDATE connectors SET manifest = ? WHERE connector_id = ?')
+      .run(JSON.stringify(initialManifest), 'codex');
+    const invalidRecords = [{ data: { id: 'invalid' }, record_key: 'invalid', stream: 'not-in-manifest' }];
+    const invalid = await postJson(
+      `${asUrl}/_ref/device-exporters/${encodeURIComponent(device.device_id)}/ingest-batches`,
+      {
+        ...makeBatch(device, 'batch-invalid-preflight', 'unused'),
+        body_hash: bodyHash(invalidRecords),
+        records: invalidRecords,
+      },
+      authHeaders(device.device_token),
+    );
+    assert.equal(invalid.status, 400);
+    assert.equal(
+      getDb().prepare('SELECT COUNT(*) AS count FROM device_ingest_batch_outcomes WHERE batch_id = ?')
+        .get('batch-invalid-preflight').count,
+      0,
+    );
+
+    const first = makeBatch(device, 'batch-manifest-drift', 'first');
+    first.records[0].data = {
+      ...first.records[0].data,
+      content: 'attempt context content',
+      role: 'user',
+      session_id: 'same-key',
+      timestamp: '2026-04-30T11:00:00.000Z',
+      updated_at: '2026-04-30T13:00:00.000Z',
+    };
+    first.body_hash = bodyHash(first.records);
+    const stale = await postJson(
+      `${asUrl}/_ref/device-exporters/${encodeURIComponent(device.device_id)}/ingest-batches`,
+      first,
+      authHeaders(device.device_token),
+    );
+    assert.equal(stale.status, 503, JSON.stringify(stale.body));
+    const staleRow = getDb().prepare(`
+      SELECT status, durable_prefix_count, manifest_fingerprint, semantic_capability_identity
+        FROM device_ingest_batch_outcomes WHERE batch_id = ?
+    `).get('batch-manifest-drift');
+    assert.equal(staleRow.status, 'processing');
+    assert.equal(staleRow.durable_prefix_count, 1);
+    assert.equal(staleRow.semantic_capability_identity.includes('attempt-model-a'), true);
+    assert.equal(
+      getDb().prepare('SELECT semantic_time FROM records WHERE connector_instance_id = ? AND record_key = ?')
+        .get(device.connector_instance_id, 'same-key').semantic_time,
+      '2026-04-30T11:00:00.000Z',
+    );
+
+    const repaired = await postJson(
+      `${asUrl}/_ref/device-exporters/${encodeURIComponent(device.device_id)}/ingest-batches`,
+      first,
+      authHeaders(device.device_token),
+    );
+    assert.equal(repaired.status, 201);
+    const acceptedRow = getDb().prepare(`
+      SELECT status, durable_prefix_count, record_count, semantic_capability_identity
+        FROM device_ingest_batch_outcomes WHERE batch_id = ?
+    `).get('batch-manifest-drift');
+    assert.deepEqual(
+      {
+        status: acceptedRow.status,
+        durable_prefix_count: acceptedRow.durable_prefix_count,
+        record_count: acceptedRow.record_count,
+      },
+      { status: 'accepted', durable_prefix_count: 1, record_count: 1 },
+    );
+    assert.equal(acceptedRow.semantic_capability_identity.includes('attempt-model-b'), true);
+    assert.equal(
+      getDb().prepare('SELECT semantic_time FROM records WHERE connector_instance_id = ? AND record_key = ?')
+        .get(device.connector_instance_id, 'same-key').semantic_time,
+      '2026-04-30T13:00:00.000Z',
+      'retry must repair durable semantic_time from the current manifest facts',
+    );
+
+    // A newly reserved batch can encounter an anchored, byte-identical row
+    // after attempt facts changed. Acceptance still requires repairing the
+    // durable derived value even though this input allocates no new version.
+    getDb().prepare(
+      'UPDATE records SET semantic_time = ? WHERE connector_instance_id = ? AND record_key = ?',
+    ).run('2026-04-30T11:00:00.000Z', device.connector_instance_id, 'same-key');
+    const freshNoop = await postJson(
+      `${asUrl}/_ref/device-exporters/${encodeURIComponent(device.device_id)}/ingest-batches`,
+      { ...first, batch_id: 'batch-fresh-noop-derived-repair' },
+      authHeaders(device.device_token),
+    );
+    assert.equal(freshNoop.status, 201, JSON.stringify(freshNoop.body));
+    assert.deepEqual(
+      getDb().prepare(
+        'SELECT version, semantic_time FROM records WHERE connector_instance_id = ? AND record_key = ?',
+      ).get(device.connector_instance_id, 'same-key'),
+      { version: 1, semantic_time: '2026-04-30T13:00:00.000Z' },
+      'fresh no-op input repairs attempt-derived state without version churn',
+    );
+    const repairedVector = getDb().prepare(`
+      SELECT scope_key FROM semantic_search_blob
+       WHERE connector_instance_id = ? AND scope_key = ? AND record_key = 'same-key'
+      UNION ALL
+      SELECT scope_key FROM semantic_search_rowid
+       WHERE connector_instance_id = ? AND scope_key = ? AND record_key = 'same-key'
+    `).get(
+      device.connector_instance_id,
+      JSON.stringify(['messages', 'role']),
+      device.connector_instance_id,
+      JSON.stringify(['messages', 'role']),
+    );
+    assert.equal(repairedVector.scope_key, JSON.stringify(['messages', 'role']));
+
+    flipSemanticIdentity = true;
+    const semanticDrift = makeBatch(device, 'batch-semantic-drift', 'second');
+    semanticDrift.records[0].data.content = 'semantic identity content';
+    semanticDrift.records[0].data.role = 'assistant';
+    semanticDrift.body_hash = bodyHash(semanticDrift.records);
+    const semanticStale = await postJson(
+      `${asUrl}/_ref/device-exporters/${encodeURIComponent(device.device_id)}/ingest-batches`,
+      semanticDrift,
+      authHeaders(device.device_token),
+    );
+    assert.equal(semanticStale.status, 503);
+    const semanticRetry = await postJson(
+      `${asUrl}/_ref/device-exporters/${encodeURIComponent(device.device_id)}/ingest-batches`,
+      semanticDrift,
+      authHeaders(device.device_token),
+    );
+    assert.equal(semanticRetry.status, 201);
+    assert.match(
+      getDb().prepare('SELECT semantic_capability_identity FROM device_ingest_batch_outcomes WHERE batch_id = ?')
+        .get('batch-semantic-drift').semantic_capability_identity,
+      /attempt-model-c/,
+    );
+
+    // A later registration mutation is allowed to be the final writer only
+    // after the accepted attempt. Its synchronous backfill observes that
+    // terminal state and rebuilds the changed manifest fields.
+    const registeredManifest = JSON.parse(
+      getDb().prepare('SELECT manifest FROM connectors WHERE connector_id = ?').get('codex').manifest,
+    );
+    const registeredMessages = registeredManifest.streams.find((stream) => stream.name === 'messages');
+    registeredMessages.query.search.lexical_fields = ['role'];
+    registeredMessages.query.search.semantic_fields = ['content'];
+    acceptedStatusBeforeBackfill = getDb()
+      .prepare('SELECT status FROM device_ingest_batch_outcomes WHERE batch_id = ?')
+      .get('batch-manifest-drift').status;
+    observeAcceptedBackfill = true;
+    await registerConnector(registeredManifest);
+    observeAcceptedBackfill = false;
+    assert.equal(sawAcceptedBackfill, true);
+    const registrationLexical = getDb().prepare(`
+      SELECT field FROM lexical_search_index
+       WHERE connector_instance_id = ? AND stream = 'messages' AND record_key = 'same-key'
+    `).all(device.connector_instance_id);
+    assert.deepEqual(registrationLexical.map((row) => row.field), ['role']);
+
+    // The accepted response is an immutable replay contract. Corrupting the
+    // current manifest must not make that exact batch suddenly invalid.
+    getDb().prepare('UPDATE connectors SET manifest = ? WHERE connector_id = ?').run('{invalid json', 'codex');
+    const replay = await postJson(
+      `${asUrl}/_ref/device-exporters/${encodeURIComponent(device.device_id)}/ingest-batches`,
+      first,
+      authHeaders(device.device_token),
+    );
+    assert.equal(replay.status, 201);
+    assert.equal(replay.body.status, 'accepted');
+  });
+});
+
+test('device ingest preserves op and rejects unsupported op or malformed data before reservation', async () => {
+  await withServer(async ({ asUrl }) => {
+    const device = await enrollDevice(asUrl, 'shape-validation');
+    const cases = [
+      ['unsupported-op', { op: 'remove', data: { id: 'same-key' } }],
+      ['array-upsert-data', { data: ['not', 'an', 'object'] }],
+      ['null-upsert-data', { data: null }],
+      ['missing-upsert-data', {}],
+      ['null-delete-data', { op: 'delete', data: null }],
+      ['nonempty-delete-data', { op: 'delete', data: { ignored: true } }],
+      ['identity-mismatch', { data: { id: 'private-data-sentinel' } }],
+    ];
+    assert.notEqual(
+      bodyHash([{ stream: 'messages', record_key: 'same-key', op: 'upsert', data: { id: 'same-key' } }]),
+      bodyHash([{ stream: 'messages', record_key: 'same-key', op: 'delete', data: {} }]),
+      'op is part of the canonical body hash',
+    );
+
+    for (const [suffix, override] of cases) {
+      const records = [{
+        stream: 'messages',
+        record_key: 'same-key',
+        emitted_at: '2026-07-16T00:00:00.000Z',
+        data: { id: 'same-key' },
+        ...override,
+      }];
+      if (suffix === 'missing-upsert-data') delete records[0].data;
+      if (suffix === 'identity-mismatch') records[0].record_key = 'different-key';
+      const batch = {
+        ...makeBatch(device, `batch-shape-${suffix}`, 'unused'),
+        records,
+        body_hash: bodyHash(records),
+      };
+      const response = await postJson(
+        `${asUrl}/_ref/device-exporters/${encodeURIComponent(device.device_id)}/ingest-batches`,
+        batch,
+        authHeaders(device.device_token),
+      );
+      assert.equal(response.status, 400, suffix);
+      assert.equal(response.body.error.code, 'invalid_request', suffix);
+      assert.doesNotMatch(JSON.stringify(response.body), /private-data-sentinel|key and data disagree/);
+      assert.equal(
+        getDb().prepare('SELECT COUNT(*) AS count FROM device_ingest_batch_outcomes WHERE batch_id = ?')
+          .get(batch.batch_id).count,
+        0,
+        `${suffix} must not reserve a batch`,
+      );
+    }
+  });
+});
+
+test('batch attempt deadline leaves the durable prefix sticky and retryable', async () => {
+  const previousDeadline = process.env.PDPP_INGEST_BATCH_ATTEMPT_DEADLINE_MS;
+  process.env.PDPP_INGEST_BATCH_ATTEMPT_DEADLINE_MS = '10';
+  let delaySemantic = true;
+  const backend = {
+    model: () => 'batch-deadline',
+    dimensions: () => 3,
+    distanceMetric: () => 'cosine',
+    available: () => true,
+    supportsDeviceAttemptDeadline: () => true,
+    embedDocument: async () => {
+      if (delaySemantic) await new Promise((resolve) => setTimeout(resolve, 30));
+      return new Float32Array([0.1, 0.2, 0.3]);
+    },
+    embedQuery: async () => new Float32Array([0.1, 0.2, 0.3]),
+  };
+  try {
+    await withServer({ semanticRetrievalBackend: backend }, async ({ asUrl }) => {
+      const device = await enrollDevice(asUrl, 'batch-attempt-deadline');
+      setMessagesSemanticFields(['content']);
+      const batch = makeBatch(device, 'batch-attempt-deadline', 'deadline');
+      batch.records[0].data.content = 'deadline payload';
+      batch.body_hash = bodyHash(batch.records);
+      const first = await postJson(
+        `${asUrl}/_ref/device-exporters/${encodeURIComponent(device.device_id)}/ingest-batches`,
+        batch,
+        authHeaders(device.device_token),
+      );
+      assert.equal(first.status, 503, JSON.stringify(first.body));
+      assert.equal(first.body.error.code, 'device_ingest_retryable');
+      assert.deepEqual(
+        getDb().prepare('SELECT status, durable_prefix_count FROM device_ingest_batch_outcomes WHERE batch_id = ?')
+          .get(batch.batch_id),
+        { status: 'processing', durable_prefix_count: 1 },
+      );
+      assert.equal(
+        getDb().prepare('SELECT COUNT(*) AS count FROM record_changes WHERE connector_instance_id = ?')
+          .get(device.connector_instance_id).count,
+        1,
+      );
+
+      delaySemantic = false;
+      process.env.PDPP_INGEST_BATCH_ATTEMPT_DEADLINE_MS = '1000';
+      const retry = await postJson(
+        `${asUrl}/_ref/device-exporters/${encodeURIComponent(device.device_id)}/ingest-batches`,
+        batch,
+        authHeaders(device.device_token),
+      );
+      assert.equal(retry.status, 201, JSON.stringify(retry.body));
+      assert.deepEqual(
+        getDb().prepare('SELECT status, durable_prefix_count FROM device_ingest_batch_outcomes WHERE batch_id = ?')
+          .get(batch.batch_id),
+        { status: 'accepted', durable_prefix_count: 1 },
+      );
+      assert.equal(
+        getDb().prepare('SELECT COUNT(*) AS count FROM record_changes WHERE connector_instance_id = ?')
+          .get(device.connector_instance_id).count,
+        1,
+        'retry resumes derived work without allocating a second version',
+      );
+    });
+  } finally {
+    if (previousDeadline === undefined) delete process.env.PDPP_INGEST_BATCH_ATTEMPT_DEADLINE_MS;
+    else process.env.PDPP_INGEST_BATCH_ATTEMPT_DEADLINE_MS = previousDeadline;
+  }
+});
+
+test('device ingest canonicalizes connector aliases for replay and rejects a different canonical connector', async () => {
+  await withServer(async ({ asUrl }) => {
+    const device = await enrollDevice(asUrl, 'connector-alias-identity');
+    const batch = makeBatch(device, 'batch-connector-alias-identity', 'alias');
+    batch.connector_id = 'https://registry.pdpp.org/connectors/codex';
+    const accepted = await postJson(
+      `${asUrl}/_ref/device-exporters/${encodeURIComponent(device.device_id)}/ingest-batches`,
+      batch,
+      authHeaders(device.device_token),
+    );
+    assert.equal(accepted.status, 201, JSON.stringify(accepted.body));
+    assert.equal(
+      getDb().prepare('SELECT connector_id FROM device_ingest_batch_outcomes WHERE batch_id = ?')
+        .get(batch.batch_id).connector_id,
+      'codex',
+    );
+
+    const replay = await postJson(
+      `${asUrl}/_ref/device-exporters/${encodeURIComponent(device.device_id)}/ingest-batches`,
+      { ...batch, connector_id: 'codex' },
+      authHeaders(device.device_token),
+    );
+    assert.equal(replay.status, 201);
+    assert.deepEqual(replay.body, accepted.body);
+
+    const beforeConflict = getDb().prepare(
+      `SELECT
+         (SELECT COUNT(*) FROM records WHERE connector_instance_id = ?) AS records,
+         (SELECT COUNT(*) FROM record_changes WHERE connector_instance_id = ?) AS changes,
+         (SELECT COUNT(*) FROM device_ingest_batch_outcomes WHERE device_id = ?) AS outcomes`,
+    ).get(device.connector_instance_id, device.connector_instance_id, device.device_id);
+    const sameBatchDifferentConnector = await postJson(
+      `${asUrl}/_ref/device-exporters/${encodeURIComponent(device.device_id)}/ingest-batches`,
+      { ...batch, connector_id: 'claude-code' },
+      authHeaders(device.device_token),
+    );
+    assert.equal(sameBatchDifferentConnector.status, 409);
+    assert.equal(sameBatchDifferentConnector.body.error.code, 'device_batch_conflict');
+    assert.deepEqual(
+      getDb().prepare(
+        `SELECT
+           (SELECT COUNT(*) FROM records WHERE connector_instance_id = ?) AS records,
+           (SELECT COUNT(*) FROM record_changes WHERE connector_instance_id = ?) AS changes,
+           (SELECT COUNT(*) FROM device_ingest_batch_outcomes WHERE device_id = ?) AS outcomes`,
+      ).get(device.connector_instance_id, device.connector_instance_id, device.device_id),
+      beforeConflict,
+      'same-batch connector conflicts must have zero effects',
+    );
+
+    const differentCanonicalConnector = await postJson(
+      `${asUrl}/_ref/device-exporters/${encodeURIComponent(device.device_id)}/ingest-batches`,
+      { ...batch, batch_id: 'batch-different-canonical-connector', connector_id: 'claude-code' },
+      authHeaders(device.device_token),
+    );
+    assert.equal(differentCanonicalConnector.status, 400);
+    assert.equal(differentCanonicalConnector.body.error.code, 'invalid_request');
+    assert.equal(
+      getDb().prepare('SELECT COUNT(*) AS count FROM device_ingest_batch_outcomes WHERE batch_id = ?')
+        .get('batch-different-canonical-connector').count,
+      0,
+    );
+  });
+});
+
+test('device ingest verifies the shipped durable collector envelope hash', async () => {
+  await withServer(async ({ asUrl }) => {
+    const device = await enrollDevice(asUrl, 'collector-envelope-hash');
+    const batchId = 'batch-collector-envelope-hash';
+    const batchSeq = 7;
+    const emitted = {
+      type: 'RECORD',
+      stream: 'messages',
+      key: 'collector-key',
+      emitted_at: '2026-07-16T00:00:00.000Z',
+      data: { id: 'collector-key', value: 'from-shipped-collector' },
+    };
+    const envelope = buildLocalDeviceRecordEnvelope({
+      batchId,
+      batchSeq,
+      connectorId: device.connector_id,
+      deviceId: device.device_id,
+      record: emitted,
+      sourceInstanceId: device.source_instance_id,
+    });
+    const request = buildLocalDeviceIngestBatchRequest({
+      batchId,
+      batchSeq,
+      connectorId: device.connector_id,
+      deviceId: device.device_id,
+      records: [envelope],
+      sourceInstanceId: device.source_instance_id,
+    });
+    assert.notEqual(
+      request.body_hash,
+      bodyHash(request.records),
+      'the current durable-envelope hash is intentionally distinct from the wire projection hash',
+    );
+
+    const accepted = await postJson(
+      `${asUrl}/_ref/device-exporters/${encodeURIComponent(device.device_id)}/ingest-batches`,
+      request,
+      authHeaders(device.device_token),
+    );
+    assert.equal(accepted.status, 201, JSON.stringify(accepted.body));
+    assert.equal(accepted.body.accepted_record_count, 1);
+
+    const representationConflict = await postJson(
+      `${asUrl}/_ref/device-exporters/${encodeURIComponent(device.device_id)}/ingest-batches`,
+      { ...request, body_hash: bodyHash(request.records) },
+      authHeaders(device.device_token),
+    );
+    assert.equal(representationConflict.status, 409);
+    assert.equal(representationConflict.body.error.code, 'device_batch_conflict');
+    assert.equal(
+      getDb().prepare('SELECT COUNT(*) AS count FROM record_changes WHERE connector_instance_id = ?')
+        .get(device.connector_instance_id).count,
+      1,
+      'switching verified hash representation must not reapply the accepted batch',
+    );
+  });
+});
+
+test('unknown reservation-store failures use the fixed device retry envelope', async () => {
+  __setDeviceIngestStoreFaultHookForTest((point) => {
+    if (point === 'before-get-batch-outcome') {
+      throw new Error('private-reservation-store-sentinel');
+    }
+  });
+  try {
+    await withServer(async ({ asUrl }) => {
+      const device = await enrollDevice(asUrl, 'reservation-store-privacy');
+      const batch = makeBatch(device, 'batch-reservation-store-privacy', 'store-failure');
+      const response = await postJson(
+        `${asUrl}/_ref/device-exporters/${encodeURIComponent(device.device_id)}/ingest-batches`,
+        batch,
+        authHeaders(device.device_token),
+      );
+      assert.equal(response.status, 503, JSON.stringify(response.body));
+      assert.equal(response.body.error.code, 'device_ingest_retryable');
+      assert.equal(response.body.error.message, 'Device ingest is temporarily unavailable; retry the same batch');
+      assert.doesNotMatch(JSON.stringify(response.body), /private-reservation-store-sentinel/);
+      assert.equal(
+        getDb().prepare('SELECT COUNT(*) AS count FROM device_ingest_batch_outcomes WHERE batch_id = ?')
+          .get(batch.batch_id).count,
+        0,
+      );
+    });
+  } finally {
+    __setDeviceIngestStoreFaultHookForTest(null);
+  }
+});
+
+test('duplicate upsert/delete resumes a sticky cursor and leaves only the tombstone on SQLite', async () => {
+  let versionAllocations = 0;
+  __setIngestFaultHookForTest((point) => {
+    if (point === 'after-version-allocation') {
+      versionAllocations += 1;
+      if (versionAllocations === 2) throw new Error('private-durable-second-record-sentinel');
+    }
+  });
+  try {
+    await withServer(async ({ asUrl }) => {
+      const device = await enrollDevice(asUrl, 'duplicate-upsert-delete');
+      const records = [
+        {
+          stream: 'messages',
+          record_key: 'same-key',
+          emitted_at: '2026-07-16T00:00:00.000Z',
+          data: { id: 'same-key', value: 'before-delete' },
+          op: 'upsert',
+        },
+        {
+          stream: 'messages',
+          record_key: 'same-key',
+          emitted_at: '2026-07-16T00:00:01.000Z',
+          data: {},
+          op: 'delete',
+        },
+      ];
+      const batch = {
+        ...makeBatch(device, 'batch-duplicate-upsert-delete', 'unused'),
+        records,
+        body_hash: bodyHash(records),
+      };
+      const first = await postJson(
+        `${asUrl}/_ref/device-exporters/${encodeURIComponent(device.device_id)}/ingest-batches`,
+        batch,
+        authHeaders(device.device_token),
+      );
+      assert.equal(first.status, 503, JSON.stringify(first.body));
+      assert.equal(first.body.error.code, 'device_ingest_retryable');
+      assert.doesNotMatch(JSON.stringify(first.body), /private-durable-second-record-sentinel/);
+      assert.deepEqual(
+        getDb().prepare('SELECT status, durable_prefix_count FROM device_ingest_batch_outcomes WHERE batch_id = ?')
+          .get(batch.batch_id),
+        { status: 'processing', durable_prefix_count: 1 },
+      );
+
+      const retry = await postJson(
+        `${asUrl}/_ref/device-exporters/${encodeURIComponent(device.device_id)}/ingest-batches`,
+        batch,
+        authHeaders(device.device_token),
+      );
+      assert.equal(retry.status, 201);
+      const row = getDb().prepare(
+        `SELECT deleted, version, record_json FROM records
+          WHERE connector_instance_id = ? AND stream = 'messages' AND record_key = 'same-key'`,
+      ).get(device.connector_instance_id);
+      assert.deepEqual({ deleted: row.deleted, version: row.version }, { deleted: 1, version: 2 });
+      assert.equal(getDb().prepare(
+        'SELECT COUNT(*) AS count FROM record_changes WHERE connector_instance_id = ? AND stream = ? AND record_key = ?',
+      ).get(device.connector_instance_id, 'messages', 'same-key').count, 2);
+      assert.equal(getDb().prepare(
+        'SELECT max_version FROM version_counter WHERE connector_instance_id = ? AND stream = ?',
+      ).get(device.connector_instance_id, 'messages').max_version, 2);
+      assert.equal(getDb().prepare(
+        'SELECT COUNT(*) AS count FROM lexical_search_index WHERE connector_instance_id = ? AND stream = ? AND record_key = ?',
+      ).get(device.connector_instance_id, 'messages', 'same-key').count, 0);
+    });
+  } finally {
+    __setIngestFaultHookForTest(null);
+  }
+});
+
+test('a post-durable index retry repairs from the newer authoritative writer on SQLite', async () => {
+  let failFirstSemantic = true;
+  const backend = {
+    model: () => 'authoritative-interleave',
+    dimensions: () => 3,
+    distanceMetric: () => 'cosine',
+    available: () => true,
+    supportsDeviceAttemptDeadline: () => true,
+    embedDocument: async (text) => {
+      if (failFirstSemantic && text.includes('payload-a')) {
+        failFirstSemantic = false;
+        throw new Error('private-semantic-backend-sentinel');
+      }
+      return text.includes('payload-b')
+        ? new Float32Array([0.2, 0.3, 0.4])
+        : new Float32Array([0.8, 0.7, 0.6]);
+    },
+    embedQuery: async () => new Float32Array([0.2, 0.3, 0.4]),
+  };
+  await withServer({ semanticRetrievalBackend: backend }, async ({ asUrl }) => {
+    const device = await enrollDevice(asUrl, 'authoritative-interleave');
+    setMessagesSemanticFields(['content']);
+    const notifications = [];
+    setClientEventEnqueueHook((change) => notifications.push(change));
+    try {
+      const records = [{
+        stream: 'messages',
+        record_key: 'same-key',
+        emitted_at: '2026-07-16T00:00:00.000Z',
+        data: { id: 'same-key', content: 'payload-a', role: 'user' },
+      }];
+      const batch = {
+        ...makeBatch(device, 'batch-authoritative-interleave', 'unused'),
+        records,
+        body_hash: bodyHash(records),
+      };
+      const first = await postJson(
+        `${asUrl}/_ref/device-exporters/${encodeURIComponent(device.device_id)}/ingest-batches`,
+        batch,
+        authHeaders(device.device_token),
+      );
+      assert.equal(first.status, 503);
+      assert.equal(first.body.error.code, 'device_ingest_retryable');
+      assert.doesNotMatch(JSON.stringify(first.body), /private-semantic-backend-sentinel/);
+      assert.equal(getDb().prepare(
+        'SELECT version FROM records WHERE connector_instance_id = ? AND stream = ? AND record_key = ?',
+      ).get(device.connector_instance_id, 'messages', 'same-key').version, 1);
+
+      await ingestRecord(
+        { connector_id: device.connector_id, connector_instance_id: device.connector_instance_id },
+        {
+          stream: 'messages',
+          key: 'same-key',
+          emitted_at: '2026-07-16T00:00:01.000Z',
+          data: { id: 'same-key', content: 'payload-b', role: 'assistant' },
+        },
+      );
+      assert.equal(notifications.length, 2, 'A and direct B each notify exactly once');
+      assert.deepEqual(
+        notifications.map((change) => change.version),
+        [1, 2],
+        'SQLite notification versions define the backend-parity oracle',
+      );
+
+      const retry = await postJson(
+        `${asUrl}/_ref/device-exporters/${encodeURIComponent(device.device_id)}/ingest-batches`,
+        batch,
+        authHeaders(device.device_token),
+      );
+      assert.equal(retry.status, 201);
+      const current = getDb().prepare(
+        'SELECT version, record_json, semantic_time FROM records WHERE connector_instance_id = ? AND stream = ? AND record_key = ?',
+      ).get(device.connector_instance_id, 'messages', 'same-key');
+      assert.equal(current.version, 2, 'retry must not allocate a third version');
+      assert.equal(JSON.parse(current.record_json).content, 'payload-b');
+      assert.equal(notifications.length, 2, 'authoritative repair must not emit a retry notification');
+      assert.equal(getDb().prepare(
+        'SELECT COUNT(*) AS count FROM record_changes WHERE connector_instance_id = ? AND stream = ? AND record_key = ?',
+      ).get(device.connector_instance_id, 'messages', 'same-key').count, 2);
+      assert.deepEqual(getDb().prepare(
+        `SELECT field, text FROM lexical_search_index
+          WHERE connector_instance_id = ? AND stream = ? AND record_key = ? AND field = 'content'`,
+      ).get(device.connector_instance_id, 'messages', 'same-key'), { field: 'content', text: 'payload-b' });
+      const semanticRow = getDb().prepare(
+        `SELECT embedding FROM semantic_search_blob
+          WHERE connector_instance_id = ? AND scope_key = ? AND record_key = ?`,
+      ).get(device.connector_instance_id, JSON.stringify(['messages', 'content']), 'same-key');
+      if (semanticRow) {
+        assert.ok(Math.abs(Buffer.from(semanticRow.embedding).readFloatLE(0) - 0.2) < 1e-6);
+      } else {
+        const semanticRowId = getDb().prepare(
+          `SELECT rowid FROM semantic_search_rowid
+            WHERE connector_instance_id = ? AND scope_key = ? AND record_key = ?`,
+        ).get(device.connector_instance_id, JSON.stringify(['messages', 'content']), 'same-key');
+        assert.ok(semanticRowId);
+        const vectorRow = getDb().prepare('SELECT embedding FROM semantic_search_vec WHERE rowid = ?')
+          .get(semanticRowId.rowid);
+        assert.ok(Math.abs(Buffer.from(vectorRow.embedding).readFloatLE(0) - 0.2) < 1e-6);
+      }
+    } finally {
+      setClientEventEnqueueHook(null);
+    }
+  });
+});
+
+test('device batch and direct ingest serialize on one instance while a sibling instance overlaps', async () => {
+  const previousSemanticLimit = process.env.PDPP_SEMANTIC_WORK_LIMIT;
+  process.env.PDPP_SEMANTIC_WORK_LIMIT = '2';
+  const deviceEmbeddingEntered = deferred();
+  const releaseDeviceEmbedding = deferred();
+  const backend = {
+    model: () => 'device-coordination-test',
+    dimensions: () => 3,
+    distanceMetric: () => 'cosine',
+    available: () => true,
+    supportsDeviceAttemptDeadline: () => true,
+    embedDocument: async (text) => {
+      if (text === 'device blocked') {
+        deviceEmbeddingEntered.resolve();
+        await releaseDeviceEmbedding.promise;
+      }
+      return new Float32Array([0.25, 0.5, 0.75]);
+    },
+    embedQuery: async () => new Float32Array([0.25, 0.5, 0.75]),
+  };
+
+  try {
+    await withServer({ semanticRetrievalBackend: backend }, async ({ asUrl }) => {
+    const device = await enrollDevice(asUrl, 'device-direct-coordination');
+    const manifest = JSON.parse(getDb().prepare('SELECT manifest FROM connectors WHERE connector_id = ?').get('codex').manifest);
+    const messages = manifest.streams.find((stream) => stream.name === 'messages');
+    messages.query.search.semantic_fields = ['content'];
+    await registerConnector(manifest);
+
+    const records = [{
+      stream: 'messages',
+      record_key: 'same-key',
+      emitted_at: '2026-07-16T00:00:00.000Z',
+      data: { id: 'same-key', content: 'device blocked', role: 'user', value: 'device' },
+    }];
+    let batch = null;
+    let sameInstanceDirect = null;
+    try {
+      batch = postJson(
+        `${asUrl}/_ref/device-exporters/${encodeURIComponent(device.device_id)}/ingest-batches`,
+        {
+          batch_id: 'batch-device-direct-coordination',
+          batch_seq: 1,
+          body_hash: bodyHash(records),
+          connector_id: device.connector_id,
+          device_id: device.device_id,
+          records,
+          source_instance_id: device.source_instance_id,
+        },
+        authHeaders(device.device_token),
+      );
+      await deviceEmbeddingEntered.promise;
+
+      let sameInstanceFinished = false;
+      sameInstanceDirect = ingestRecord(
+        { connector_id: device.connector_id, connector_instance_id: device.connector_instance_id },
+        {
+          stream: 'messages',
+          key: 'same-key',
+          emitted_at: '2026-07-16T00:00:01.000Z',
+          data: { id: 'same-key', content: 'direct after device', role: 'user', value: 'direct' },
+        },
+      ).then(() => { sameInstanceFinished = true; });
+
+      await ingestRecord(
+        { connector_id: device.connector_id, connector_instance_id: 'cin_device_direct_sibling' },
+        {
+          stream: 'messages',
+          key: 'sibling-key',
+          emitted_at: '2026-07-16T00:00:01.000Z',
+          data: { id: 'sibling-key', content: 'sibling overlaps', role: 'user', value: 'sibling' },
+        },
+      );
+      assert.equal(sameInstanceFinished, false, 'direct writer waits for the device batch’s complete derived section');
+
+      releaseDeviceEmbedding.resolve();
+      const result = await batch;
+      assert.equal(result.status, 201);
+      await sameInstanceDirect;
+      const finalRecord = getDb().prepare(
+        `SELECT record_json FROM records
+          WHERE connector_instance_id = ? AND stream = 'messages' AND record_key = 'same-key'`,
+      ).get(device.connector_instance_id);
+      assert.equal(JSON.parse(finalRecord.record_json).content, 'direct after device');
+    } finally {
+      releaseDeviceEmbedding.resolve();
+      await Promise.allSettled([batch, sameInstanceDirect].filter(Boolean));
+    }
+    });
+  } finally {
+    if (previousSemanticLimit === undefined) {
+      delete process.env.PDPP_SEMANTIC_WORK_LIMIT;
+    } else {
+      process.env.PDPP_SEMANTIC_WORK_LIMIT = previousSemanticLimit;
+    }
+  }
+});
 
 test('device exporter routes enroll, heartbeat, ingest idempotently, isolate source instances, and revoke', async () => {
   await withServer(async ({ asUrl }) => {
@@ -154,12 +1057,16 @@ test('device exporter routes enroll, heartbeat, ingest idempotently, isolate sou
       firstBatch,
       authHeaders(first.device_token),
     );
-    assert.equal(replay.status, 200);
-    assert.equal(replay.body.status, 'replayed');
+    assert.equal(replay.status, 201);
+    assert.equal(replay.body.status, 'accepted');
 
+    const conflictingRecords = firstBatch.records.map((record) => ({
+      ...record,
+      data: { ...record.data, value: 'conflicting' },
+    }));
     const conflict = await postJson(
       `${asUrl}/_ref/device-exporters/${encodeURIComponent(first.device_id)}/ingest-batches`,
-      { ...firstBatch, body_hash: 'different-hash' },
+      { ...firstBatch, body_hash: bodyHash(conflictingRecords), records: conflictingRecords },
       authHeaders(first.device_token),
     );
     assert.equal(conflict.status, 409);
@@ -238,22 +1145,25 @@ test('two claude-code source homes ingest the same connector-local key without o
     // Both homes ingest a record under the identical connector-local key
     // `skills:demo-skill`, mirroring what the Claude Code connector emits for
     // a skill of the same name present on both machines.
-    const makeSkillBatch = (device, batchId, body) => ({
-      batch_id: batchId,
-      batch_seq: 1,
-      body_hash: `hash-${batchId}`,
-      connector_id: device.connector_id,
-      device_id: device.device_id,
-      records: [
+    const makeSkillBatch = (device, batchId, body) => {
+      const records = [
         {
           data: { id: 'skills:demo-skill', name: 'Demo Skill', content: body },
           emitted_at: '2026-05-31T12:00:00.000Z',
           record_key: 'skills:demo-skill',
           stream: 'skills',
         },
-      ],
-      source_instance_id: device.source_instance_id,
-    });
+      ];
+      return {
+        batch_id: batchId,
+        batch_seq: 1,
+        body_hash: bodyHash(records),
+        connector_id: device.connector_id,
+        device_id: device.device_id,
+        records,
+        source_instance_id: device.source_instance_id,
+      };
+    };
 
     const ingestA = await postJson(
       `${asUrl}/_ref/device-exporters/${encodeURIComponent(homeA.device_id)}/ingest-batches`,
@@ -927,6 +1837,7 @@ test('device-exporter diagnostics scope heartbeat, ingest, and local-collector g
       ],
       source_instance_id: first.source_instance_id,
     };
+    coverageBatch.body_hash = bodyHash(coverageBatch.records);
     const ingestCoverage = await postJson(
       `${asUrl}/_ref/device-exporters/${encodeURIComponent(first.device_id)}/ingest-batches`,
       coverageBatch,

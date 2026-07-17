@@ -19,8 +19,9 @@ SELECT dsi.source_instance_id,
 FROM device_source_instances dsi
 JOIN device_exporters de ON de.device_id = dsi.device_id
 LEFT JOIN (
-  SELECT device_id, source_instance_id, MAX(created_at) AS last_ingest_at
+  SELECT device_id, source_instance_id, MAX(accepted_at) AS last_ingest_at
   FROM device_ingest_batch_outcomes
+  WHERE status = 'accepted'
   GROUP BY device_id, source_instance_id
 ) dio ON dio.device_id = dsi.device_id AND dio.source_instance_id = dsi.source_instance_id
 WHERE dsi.connector_id = ?

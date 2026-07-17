@@ -36,6 +36,7 @@ import {
   LocalDeviceClient,
 } from "./local-device-client.ts";
 import {
+  buildLocalDeviceIngestBatchRequest,
   buildLocalDeviceRecordEnvelope,
   hashCanonicalJson,
   type LocalDeviceRecordEnvelope,
@@ -1994,20 +1995,16 @@ async function sendOutboxItem(
     if (payload.records.length === 0) {
       throw new OutboxPayloadShapeError(`record_batch payload has no records: ${item.id}`);
     }
-    await client.ingestBatch({
-      batch_id: payload.batchId,
-      batch_seq: payload.batchSeq,
-      body_hash: hashCanonicalJson(payload.records),
-      connector_id: payload.connectorId,
-      device_id: payload.deviceId,
-      records: payload.records.map((record) => ({
-        data: record.data,
-        emitted_at: record.emitted_at,
-        record_key: record.record_key,
-        stream: record.stream,
-      })),
-      source_instance_id: payload.sourceInstanceId,
-    });
+    await client.ingestBatch(
+      buildLocalDeviceIngestBatchRequest({
+        batchId: payload.batchId,
+        batchSeq: payload.batchSeq,
+        connectorId: payload.connectorId,
+        deviceId: payload.deviceId,
+        records: payload.records,
+        sourceInstanceId: payload.sourceInstanceId,
+      })
+    );
     return;
   }
   if (item.kind === "checkpoint") {
@@ -2416,20 +2413,16 @@ async function sendQueueItem(
   if (!firstRecord) {
     throw new Error(`collector batch has no records: ${item.batch_id}`);
   }
-  await client.ingestBatch({
-    batch_id: item.batch_id,
-    batch_seq: item.batch_seq,
-    body_hash: hashCanonicalJson(item.records),
-    connector_id: firstRecord.connector_id,
-    device_id: firstRecord.device_id,
-    records: item.records.map((record) => ({
-      data: record.data,
-      emitted_at: record.emitted_at,
-      record_key: record.record_key,
-      stream: record.stream,
-    })),
-    source_instance_id: item.source_instance_id,
-  });
+  await client.ingestBatch(
+    buildLocalDeviceIngestBatchRequest({
+      batchId: item.batch_id,
+      batchSeq: item.batch_seq,
+      connectorId: firstRecord.connector_id,
+      deviceId: firstRecord.device_id,
+      records: item.records,
+      sourceInstanceId: item.source_instance_id,
+    })
+  );
 }
 
 /**

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 
 import { allowUnboundedReadAcknowledged, exec, getMany, getOne, referenceQueries, writeTransaction } from '../../lib/db.ts';
 import { postgresQuery, withPostgresTransaction } from '../postgres-storage.js';
+import { withConnectorInstanceWrite } from '../connector-instance-write-coordinator.ts';
 
 const ACTIVE_RESOLUTION_LIMIT = 2;
 const ACTIVE_FANIN_LIMIT = 64;
@@ -398,7 +399,7 @@ export async function resolveOwnerConnectorInstanceNamespace({
 }
 
 export function createSqliteConnectorInstanceStore() {
-  return {
+  const store = {
     upsert(record) {
       const normalized = normalizeRecord(record);
       exec(referenceQueries.connectorInstancesInsert, [
@@ -660,6 +661,12 @@ export function createSqliteConnectorInstanceStore() {
       });
     },
   };
+  const deleteConnectionUncoordinated = store.deleteConnection;
+  store.deleteConnection = (connectorInstanceId, options) =>
+    withConnectorInstanceWrite(connectorInstanceId, () =>
+      deleteConnectionUncoordinated.call(store, connectorInstanceId, options),
+    );
+  return store;
 }
 
 function assertOwnerSetDisplayNameArgs({ connectorInstanceId, ownerSubjectId, displayName }) {
@@ -697,7 +704,7 @@ function assertOwnerSetDisplayNameArgs({ connectorInstanceId, ownerSubjectId, di
 }
 
 export function createPostgresConnectorInstanceStore() {
-  return {
+  const store = {
     async upsert(record) {
       const normalized = normalizeRecord(record);
       await postgresQuery(
@@ -976,4 +983,10 @@ export function createPostgresConnectorInstanceStore() {
       });
     },
   };
+  const deleteConnectionUncoordinated = store.deleteConnection;
+  store.deleteConnection = (connectorInstanceId, options) =>
+    withConnectorInstanceWrite(connectorInstanceId, () =>
+      deleteConnectionUncoordinated.call(store, connectorInstanceId, options),
+    );
+  return store;
 }

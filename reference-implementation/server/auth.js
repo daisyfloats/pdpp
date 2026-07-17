@@ -2437,6 +2437,17 @@ export async function registerDynamicClient(input = {}, extraMetadata = {}) {
   };
 }
 
+let registerConnectorPhaseHook = null;
+
+/** Test-only registration phase seam; production never installs a hook. */
+export function __setRegisterConnectorPhaseHookForTest(hook) {
+  registerConnectorPhaseHook = typeof hook === 'function' ? hook : null;
+}
+
+async function maybeRegisterConnectorPhaseForTest(point, context) {
+  await registerConnectorPhaseHook?.(point, context);
+}
+
 /**
  * Register or update a connector manifest
  */
@@ -2447,6 +2458,7 @@ export async function registerConnector(manifest, options = {}) {
     connectorId,
     manifestJson: JSON.stringify(storedManifest),
   });
+  await maybeRegisterConnectorPhaseForTest('after-manifest-persisted', { connectorId, manifest: storedManifest });
 
   if (isPostgresStorageBackend()) {
     const {
@@ -2455,6 +2467,9 @@ export async function registerConnector(manifest, options = {}) {
     } = await import('./postgres-records.js');
     invalidatePostgresRecordManifestCache(connectorId);
     await postgresBackfillRecordSortPositionsForManifest(storedManifest);
+  } else {
+    const { backfillSqliteRecordSemanticTimesForManifest } = await import('./records.js');
+    await backfillSqliteRecordSemanticTimesForManifest(storedManifest);
   }
 
   if (options.backfillRetrievalIndexes === false) {

@@ -29,6 +29,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { setImmediate as yieldImmediate } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { LocalTransformerExecutor } from './local-transformer-executor.ts';
+import { withConnectorInstanceWrite } from './connector-instance-write-coordinator.ts';
 import {
   allowUnboundedReadAcknowledged,
   exec,
@@ -162,6 +164,7 @@ export function makeStubBackend({ dimensions = 64 } = {}) {
     embedQuery: async (t) => hashEmbed(t),
     embedDocument: async (t) => hashEmbed(t),
     available: () => true,
+    supportsDeviceAttemptDeadline: () => true,
     languageBias: () => null,
   };
 }
@@ -194,6 +197,19 @@ const LOCAL_EMBEDDING_PROFILES = {
 const DISTANCE_METRICS = new Set(['cosine', 'dot', 'l2']);
 const EMBEDDING_BACKEND_ENV = 'PDPP_SEMANTIC_EMBEDDING_BACKEND';
 export const DEFAULT_SEMANTIC_EMBEDDING_INPUT_MAX_CHARS = 2048;
+// The child-executor receipt found no work limit that was materially faster
+// than one across two warmed rounds, so reliability wins by default.
+const DEFAULT_SEMANTIC_WORK_LIMIT = 1;
+const DEFAULT_SEMANTIC_WORK_QUEUE_LIMIT = 16;
+const DEFAULT_SEMANTIC_WORK_ACQUIRE_DEADLINE_MS = 30_000;
+const TRANSIENT_LOCAL_EXECUTOR_CODES = new Set([
+  'transformer_deadline',
+  'transformer_child_exited',
+  'transformer_child_io_failed',
+  'transformer_terminating',
+  'transformer_spawn_failed',
+  'transformer_work_busy',
+]);
 const DEFAULT_TRANSFORMERS_CACHE_DIR = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   '..',
@@ -208,6 +224,110 @@ function parsePositiveInteger(raw, fallback, name) {
     throw new Error(`${name} must be a positive integer`);
   }
   return n;
+}
+
+export class SemanticWorkAdmissionError extends Error {
+  constructor() {
+    super('semantic index work is saturated');
+    this.name = 'SemanticWorkAdmissionError';
+    this.code = 'semantic_work_busy';
+  }
+}
+
+let activeSemanticWork = 0;
+const semanticWorkWaiters = [];
+
+function configuredSemanticWorkLimit() {
+  const requested = parsePositiveInteger(
+    process.env.PDPP_SEMANTIC_WORK_LIMIT,
+    DEFAULT_SEMANTIC_WORK_LIMIT,
+    'PDPP_SEMANTIC_WORK_LIMIT',
+  );
+  // The operational benchmark selects a value from this explicit set. Eight
+  // is a hard ceiling so request fan-out cannot overrun the local model host.
+  return [1, 2, 4, 8].includes(requested) ? requested : DEFAULT_SEMANTIC_WORK_LIMIT;
+}
+
+function configuredSemanticWorkQueueLimit() {
+  return parsePositiveInteger(
+    process.env.PDPP_SEMANTIC_WORK_QUEUE_LIMIT,
+    DEFAULT_SEMANTIC_WORK_QUEUE_LIMIT,
+    'PDPP_SEMANTIC_WORK_QUEUE_LIMIT',
+  );
+}
+
+function configuredSemanticWorkAcquireDeadlineMs() {
+  return parsePositiveInteger(
+    process.env.PDPP_SEMANTIC_WORK_ACQUIRE_DEADLINE_MS,
+    DEFAULT_SEMANTIC_WORK_ACQUIRE_DEADLINE_MS,
+    'PDPP_SEMANTIC_WORK_ACQUIRE_DEADLINE_MS',
+  );
+}
+
+function removeSemanticWorkWaiter(waiter) {
+  const index = semanticWorkWaiters.indexOf(waiter);
+  if (index >= 0) {
+    semanticWorkWaiters.splice(index, 1);
+  }
+}
+
+async function acquireSemanticWork() {
+  if (activeSemanticWork < configuredSemanticWorkLimit() && semanticWorkWaiters.length === 0) {
+    activeSemanticWork += 1;
+    return;
+  }
+  if (semanticWorkWaiters.length >= configuredSemanticWorkQueueLimit()) {
+    throw new SemanticWorkAdmissionError();
+  }
+  await new Promise((resolve, reject) => {
+    const waiter = {
+      settled: false,
+      resolve: () => {
+        if (waiter.settled) return;
+        waiter.settled = true;
+        clearTimeout(waiter.timer);
+        resolve();
+      },
+      timer: setTimeout(() => {
+        if (waiter.settled) return;
+        waiter.settled = true;
+        removeSemanticWorkWaiter(waiter);
+        reject(new SemanticWorkAdmissionError());
+      }, configuredSemanticWorkAcquireDeadlineMs()),
+    };
+    semanticWorkWaiters.push(waiter);
+  });
+}
+
+function releaseSemanticWork() {
+  while (semanticWorkWaiters.length > 0) {
+    const next = semanticWorkWaiters.shift();
+    if (!next || next.settled) continue;
+    next.resolve();
+    return;
+  }
+  activeSemanticWork = Math.max(0, activeSemanticWork - 1);
+}
+
+async function embedWithSemanticAdmission(operation) {
+  await acquireSemanticWork();
+  try {
+    return await operation();
+  } finally {
+    releaseSemanticWork();
+  }
+}
+
+async function embedDocumentWithAdmission(text) {
+  return embedWithSemanticAdmission(() => backend.embedDocument(text));
+}
+
+async function embedQueryWithAdmission(text) {
+  return embedWithSemanticAdmission(() => backend.embedQuery(text));
+}
+
+export function semanticWorkStatsForTests() {
+  return { active: activeSemanticWork, queued: semanticWorkWaiters.length };
 }
 
 function normalizeDownloadAllowed(raw) {
@@ -289,37 +409,33 @@ function normalizeSemanticEmbeddingInput(value) {
 
 /**
  * Local Transformers.js embedding backend used by the operational reference.
- * It runs entirely in-process, requires no hosted API key, and lazily loads
- * the selected ONNX model on first semantic index/query work.
+ * A credential-free OS child owns the model and is fenced on every deadline;
+ * the parent lazily starts it on first semantic index/query work.
  */
-export function makeLocalTransformerBackend(config = resolveLocalEmbeddingProfile()) {
-  let extractorPromise = null;
+export function makeLocalTransformerBackend(config = resolveLocalEmbeddingProfile(), { executorOptions = {} } = {}) {
   let lastLoadError = null;
-
-  async function getExtractor() {
-    if (extractorPromise) return extractorPromise;
-    extractorPromise = import('@huggingface/transformers')
-      .then(async ({ env, LogLevel, pipeline }) => {
-        env.allowLocalModels = true;
-        env.allowRemoteModels = config.downloadAllowed;
-        env.cacheDir = config.cacheDir;
-        if (LogLevel?.ERROR !== undefined) {
-          env.logLevel = LogLevel.ERROR;
-        }
-        return pipeline('feature-extraction', config.modelId, { dtype: config.dtype });
-      })
-      .catch((err) => {
-        lastLoadError = err;
-        extractorPromise = null;
-        throw err;
-      });
-    return extractorPromise;
-  }
+  const executor = new LocalTransformerExecutor(executorOptions);
 
   async function embed(text) {
-    const extractor = await getExtractor();
-    const output = await extractor(String(text || ''), { pooling: 'mean', normalize: true });
-    return normalizeEmbeddingVector(output, config.dimensions);
+    try {
+      return normalizeEmbeddingVector(
+        await executor.embed(String(text || ''), `${config.profileId}:${config.modelId}:${config.dtype}:${config.dimensions}:${config.distanceMetric}`, config),
+        config.dimensions,
+      );
+    } catch (err) {
+      // A confirmed child deadline/exit or bounded admission rejection fences
+      // only the current generation. The executor can start a replacement
+      // generation after its exit is confirmed, so these transient lifecycle
+      // outcomes must not deadlock semantic preflight on `available() ===
+      // false`. Model-load/shape failures remain sticky and fail safely until
+      // the backend is reconfigured; missing cache is independently rejected
+      // by the normal availability check below.
+      const code = err && typeof err === 'object' && 'code' in err ? err.code : null;
+      if (typeof code !== 'string' || !TRANSIENT_LOCAL_EXECUTOR_CODES.has(code)) {
+        lastLoadError = err;
+      }
+      throw err;
+    }
   }
 
   return {
@@ -339,6 +455,10 @@ export function makeLocalTransformerBackend(config = resolveLocalEmbeddingProfil
     modelCachePath: () => config.cacheDir,
     modelCachePresent: () => modelCachePresent(config),
     downloadAllowed: () => config.downloadAllowed,
+    supportsDeviceAttemptDeadline: () => true,
+    executionTelemetry: () => executor.telemetry(),
+    resetExecutionTelemetry: () => executor.resetTelemetry(),
+    close: () => executor.close(),
   };
 }
 
@@ -347,6 +467,9 @@ export function resolveSemanticBackendFromEnv(env = process.env) {
   const mode = (env[EMBEDDING_BACKEND_ENV] || defaultMode).trim().toLowerCase();
   if (['0', 'false', 'off', 'none', 'disabled'].includes(mode)) return null;
   if (['local', 'transformers', 'transformers-js'].includes(mode)) {
+    if (env.NODE_ENV === 'production' && env.PDPP_LOCAL_TRANSFORMER_SUPERVISOR_RESTART_CONTRACT !== '1') {
+      throw new Error('production local semantic execution requires PDPP_LOCAL_TRANSFORMER_SUPERVISOR_RESTART_CONTRACT=1');
+    }
     return makeLocalTransformerBackend(resolveLocalEmbeddingProfile(env));
   }
   if (mode === 'stub') return makeStubBackend();
@@ -388,7 +511,7 @@ async function embedSemanticQueryWithCache(input) {
   const ttlMs = semanticQueryVectorCacheTtlMs();
   const maxEntries = semanticQueryVectorCacheMax();
   if (ttlMs === 0 || maxEntries === 0) {
-    return backend.embedQuery(text);
+    return embedQueryWithAdmission(text);
   }
 
   const key = `${hashBackendIdentity(backend)}\u0000${text}`;
@@ -402,7 +525,7 @@ async function embedSemanticQueryWithCache(input) {
   }
 
   const promise = Promise.resolve()
-    .then(() => backend.embedQuery(text))
+    .then(() => embedQueryWithAdmission(text))
     .catch((err) => {
       semanticQueryVectorCache.delete(key);
       throw err;
@@ -433,6 +556,26 @@ export function configureSemanticBackend(b) {
 
 export function getSemanticBackend() {
   return backend;
+}
+
+export function isSemanticCapabilityAvailable() {
+  if (!backend || typeof backend.embedDocument !== 'function') return false;
+  try {
+    return backend.available?.() !== false;
+  } catch {
+    return false;
+  }
+}
+
+export function supportsDeviceSemanticAttemptDeadline() {
+  return isSemanticCapabilityAvailable() && backend?.supportsDeviceAttemptDeadline?.() === true;
+}
+
+// A stable, capability-level identity for reservation fencing. It deliberately
+// contains no endpoint, path, or credential material: callers only need to
+// know whether the backend's embedding contract changed while work was live.
+export function getSemanticCapabilityIdentity() {
+  return backend ? backendStorageIdentity(backend) : "semantic-disabled";
 }
 
 export function isSemanticIndexBackfillActive() {
@@ -805,12 +948,12 @@ function makeSqliteVecIndex({ dimensions, distanceMetric }) {
     async deleteByConnectorStream({ connectorId, connectorInstanceId = null, stream }) {
       const streamPrefix = scopeKeyPrefixForStream(stream);
       if (connectorInstanceId) {
-        const rows = iterateDynamicSqlAcknowledged(
+        const rows = Array.from(iterateDynamicSqlAcknowledged(
           `SELECT rowid
            FROM semantic_search_rowid
            WHERE connector_instance_id = ? AND connector_id = ? AND scope_key LIKE ?`,
           [connectorInstanceId, connectorId, `${streamPrefix}%`],
-        );
+        ));
         for (const row of rows) {
           deleteVecByRowid(row.rowid);
         }
@@ -1035,15 +1178,15 @@ export function resetVectorIndexForTests() {
 
 // ─── Index maintenance (called from records.js) ────────────────────────────
 
-export async function semanticIndexUpsert({ connectorId, connectorInstanceId, stream, recordKey, data }) {
+export async function semanticIndexUpsert({ connectorId, connectorInstanceId, stream, recordKey, data, declaredFields }) {
   if (!backend) return;
-  const declared = await getStreamSemanticFields(connectorId, stream);
+  const declared = declaredFields === undefined ? await getStreamSemanticFields(connectorId, stream) : declaredFields;
   if (!declared) return;
   const entries = [];
   for (const field of declared) {
     const text = normalizeSemanticEmbeddingInput(data?.[field]);
     if (!text) continue;
-    const vector = await backend.embedDocument(text);
+    const vector = await embedDocumentWithAdmission(text);
     entries.push({
       connectorId,
       connectorInstanceId,
@@ -1054,6 +1197,17 @@ export async function semanticIndexUpsert({ connectorId, connectorInstanceId, st
   }
   if (isPostgresStorageBackend()) {
     await postgresSemanticIndexUpsertMany({ connectorId, connectorInstanceId, stream, recordKey, entries });
+    if (entries.length > 0) {
+      await postgresUpsertSemanticMeta({
+        connectorId,
+        connectorInstanceId,
+        stream,
+        fieldsFingerprint: fingerprintSemanticFields(declared),
+        modelId: backendStorageIdentity(backend),
+        dimensions: backend.dimensions(),
+        distanceMetric: backend.distanceMetric(),
+      });
+    }
     return;
   }
   const index = ensureVectorIndex();
@@ -1118,6 +1272,11 @@ export async function semanticIndexDeleteByConnectorStream({ connectorId, connec
   const index = ensureVectorIndex();
   if (!index) return;
   await index.deleteByConnectorStream({ connectorId, connectorInstanceId, stream });
+  execDynamicSqlAcknowledged(
+    'DELETE FROM semantic_search_meta WHERE connector_instance_id = ? AND stream = ?',
+    [connectorInstanceId, stream],
+  );
+  deleteBackfillProgress({ connectorId, connectorInstanceId, stream });
 }
 
 // ─── Drift-detect + backfill ───────────────────────────────────────────────
@@ -1234,7 +1393,7 @@ async function rebuildSemanticIndexForStream({
         if (existingKeys?.has(encodeVectorPairKey(scopeKey, `${connectorInstanceId}\u0000${row.record_key}`))) {
           continue;
         }
-        const vector = await backend.embedDocument(text);
+        const vector = await embedDocumentWithAdmission(text);
         entries.push({
           connectorId,
           connectorInstanceId,
@@ -1286,6 +1445,46 @@ function deleteBackfillProgress({ connectorId, connectorInstanceId = null, strea
   );
 }
 
+// Discover the complete instance set before taking any writer fence. A stream
+// can be current, removed from the manifest, or represented only by an
+// interrupted backfill row; all three need the same per-instance critical
+// section. The caller then holds one fence per instance, never two at once.
+async function resolveSemanticBackfillConnectorInstanceIds({ connectorId, manifest }) {
+  const usePostgres = isPostgresStorageBackend();
+  const streams = new Set(
+    manifest.streams
+      .map((stream) => stream?.name)
+      .filter((stream) => typeof stream === 'string' && stream.length > 0),
+  );
+  if (usePostgres) {
+    for (const stream of await postgresListSemanticStreamsForConnector({ connectorId })) {
+      streams.add(stream);
+    }
+  } else {
+    for (const row of allowUnboundedReadAcknowledged(
+      referenceQueries.searchSemanticMetaListStreamsForConnector,
+      [connectorId],
+    )) {
+      streams.add(row.stream);
+    }
+    for (const row of allowUnboundedReadAcknowledged(
+      referenceQueries.searchSemanticProgressListStreamsForConnector,
+      [connectorId],
+    )) {
+      streams.add(row.stream);
+    }
+  }
+
+  const connectorInstanceIds = new Set();
+  for (const stream of streams) {
+    const ids = usePostgres
+      ? await postgresListSemanticConnectorInstanceIds({ connectorId, stream })
+      : listSemanticConnectorInstanceIds({ connectorId, stream });
+    for (const connectorInstanceId of ids) connectorInstanceIds.add(connectorInstanceId);
+  }
+  return [...connectorInstanceIds].sort();
+}
+
 /**
  * Drift-detect + rebuild the semantic index for every participating stream
  * of a manifest. Parallel to lexicalIndexBackfillForManifest.
@@ -1308,9 +1507,37 @@ function deleteBackfillProgress({ connectorId, connectorInstanceId = null, strea
  *   - startServer (native mode)
  *   - registerConnector (polyfill mode)
  */
-export async function semanticIndexBackfillForManifest({ manifest, log = () => {}, signal = null } = {}) {
+export async function semanticIndexBackfillForManifest({
+  manifest,
+  log = () => {},
+  signal = null,
+} = {}) {
   if (!manifest?.connector_id || !Array.isArray(manifest?.streams)) return;
   if (!backend) return;
+  const connectorId = manifest.connector_id;
+  const connectorInstanceIds = await resolveSemanticBackfillConnectorInstanceIds({ connectorId, manifest });
+  for (const connectorInstanceId of connectorInstanceIds) {
+    await withConnectorInstanceWrite(connectorInstanceId, () =>
+      backfillSemanticIndexForConnectorInstance({
+        manifest,
+        log,
+        signal,
+        fencedConnectorInstanceId: connectorInstanceId,
+      }),
+    );
+  }
+}
+
+// The public entry point obtains one coordinator scope per id. This helper is
+// deliberately private so no external caller can select an instance and skip
+// that fence; all current/removed/orphan stream effects below run within it.
+async function backfillSemanticIndexForConnectorInstance({
+  manifest,
+  log,
+  signal,
+  fencedConnectorInstanceId,
+}) {
+  const connectorId = manifest.connector_id;
   activeBackfillCount += 1;
   const participatingStreams = manifest.streams.filter((mStream) => {
     const declaredFields = mStream?.query?.search?.semantic_fields;
@@ -1331,7 +1558,6 @@ export async function semanticIndexBackfillForManifest({ manifest, log = () => {
   };
   backfillJobs.set(progressJob.id, progressJob);
   try {
-  const connectorId = manifest.connector_id;
   const usePostgres = isPostgresStorageBackend();
   const index = usePostgres ? null : ensureVectorIndex();
   if (!usePostgres && !index) return;
@@ -1360,7 +1586,7 @@ export async function semanticIndexBackfillForManifest({ manifest, log = () => {
       if (connectorInstanceIds.length > 0) {
         log(`[PDPP] Semantic index: stream='${stream}' connector='${connectorId}' ` +
             `no longer declares semantic_fields — dropping stale index + meta/progress`);
-        for (const connectorInstanceId of connectorInstanceIds) {
+        for (const connectorInstanceId of connectorInstanceIds.filter((id) => id === fencedConnectorInstanceId)) {
           if (usePostgres) {
             await postgresSemanticIndexDeleteByConnectorStream({ connectorId, connectorInstanceId, stream });
             await postgresDeleteSemanticMeta({ connectorInstanceId, stream });
@@ -1396,7 +1622,7 @@ export async function semanticIndexBackfillForManifest({ manifest, log = () => {
     const connectorInstanceIds = usePostgres
       ? await postgresListSemanticConnectorInstanceIds({ connectorId, stream })
       : listSemanticConnectorInstanceIds({ connectorId, stream });
-    for (const connectorInstanceId of connectorInstanceIds) {
+    for (const connectorInstanceId of connectorInstanceIds.filter((id) => id === fencedConnectorInstanceId)) {
     const metaRow = usePostgres
       ? await postgresGetSemanticMeta({ connectorInstanceId, stream })
       : getOne(referenceQueries.searchSemanticMetaGetByStream, [connectorInstanceId, stream]);
@@ -1463,7 +1689,6 @@ export async function semanticIndexBackfillForManifest({ manifest, log = () => {
           `dims=${metaRow?.dimensions ?? 'null'}→${currentDims}, ` +
           `metric=${metaRow?.distance_metric ?? 'null'}→${currentMetric}) — rebuilding`);
     }
-
     if (!needsRebuild) continue;
 
     if (usePostgres) {
@@ -1533,7 +1758,7 @@ export async function semanticIndexBackfillForManifest({ manifest, log = () => {
       );
       deleteBackfillProgress({ connectorId, connectorInstanceId, stream });
     }
-    }
+  }
   }
   progressJob = updateBackfillJob(progressJob, {
     stream: null,
@@ -1577,7 +1802,7 @@ export async function semanticIndexBackfillForManifest({ manifest, log = () => {
     const connectorInstanceIds = usePostgres
       ? await postgresListSemanticConnectorInstanceIds({ connectorId, stream: orphanStream })
       : listSemanticConnectorInstanceIds({ connectorId, stream: orphanStream });
-    for (const connectorInstanceId of connectorInstanceIds) {
+    for (const connectorInstanceId of connectorInstanceIds.filter((id) => id === fencedConnectorInstanceId)) {
       if (usePostgres) {
         await postgresSemanticIndexDeleteByConnectorStream({ connectorId, connectorInstanceId, stream: orphanStream });
         await postgresDeleteSemanticMeta({ connectorInstanceId, stream: orphanStream });

@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildLocalDeviceRecordEnvelope, canonicalJson, hashCanonicalJson } from "./local-device-envelope.ts";
+import {
+  buildLocalDeviceIngestBatchRequest,
+  buildLocalDeviceRecordEnvelope,
+  canonicalJson,
+  hashCanonicalJson,
+} from "./local-device-envelope.ts";
 
 test("canonicalJson sorts object keys recursively and drops undefined fields", () => {
   assert.equal(
@@ -46,4 +51,40 @@ test("buildLocalDeviceRecordEnvelope creates deterministic connector RECORD body
   assert.equal(first.body_hash, retry.body_hash);
   assert.equal(first.record_key, "42");
   assert.deepEqual(Object.keys(first.data), ["a", "z"]);
+});
+
+test("buildLocalDeviceIngestBatchRequest owns full-envelope hashing and wire projection", () => {
+  const envelope = buildLocalDeviceRecordEnvelope({
+    batchId: "batch-1",
+    batchSeq: 7,
+    connectorId: "codex",
+    deviceId: "device-1",
+    record: {
+      data: { id: "message-1", text: "hello" },
+      emitted_at: "2026-04-30T12:00:00.000Z",
+      key: "message-1",
+      stream: "messages",
+      type: "RECORD",
+    },
+    sourceInstanceId: "source-1",
+  });
+  const request = buildLocalDeviceIngestBatchRequest({
+    batchId: envelope.batch_id,
+    batchSeq: envelope.batch_seq,
+    connectorId: envelope.connector_id,
+    deviceId: envelope.device_id,
+    records: [envelope],
+    sourceInstanceId: envelope.source_instance_id,
+  });
+
+  assert.equal(request.body_hash, hashCanonicalJson([envelope]));
+  assert.notEqual(request.body_hash, hashCanonicalJson(request.records));
+  assert.deepEqual(request.records, [
+    {
+      data: { id: "message-1", text: "hello" },
+      emitted_at: "2026-04-30T12:00:00.000Z",
+      record_key: "message-1",
+      stream: "messages",
+    },
+  ]);
 });

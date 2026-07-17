@@ -1,5 +1,19 @@
-import { allowUnboundedReadAcknowledged, exec, getMany, getOne, referenceQueries } from "../../lib/db.ts";
-import { getStorageBackendKind, isPostgresStorageBackend, postgresQuery } from "../postgres-storage.js";
+import {
+  allowUnboundedReadAcknowledged,
+  type BindValue,
+  exec,
+  getMany,
+  getOne,
+  referenceQueries,
+  writeTransaction,
+} from "../../lib/db.ts";
+import { fingerprintDeviceAttemptManifest } from "../device-ingest-attempt-context.ts";
+import {
+  getStorageBackendKind,
+  isPostgresStorageBackend,
+  postgresQuery,
+  withPostgresTransaction,
+} from "../postgres-storage.js";
 
 /** A raw database row (column-keyed) crossing the untyped storage boundary. */
 // biome-ignore lint/suspicious/noExplicitAny: raw db.js/postgres rows are untyped at this boundary.
@@ -52,10 +66,18 @@ function mapOutcome(row: Row | null | undefined) {
     batchId: row.batch_id,
     bodyHash: row.body_hash,
     sourceInstanceId: row.source_instance_id,
+    connectorInstanceId: row.connector_instance_id,
+    connectorId: row.connector_id,
+    batchSeq: Number(row.batch_seq),
     status: row.status,
     httpStatus: row.http_status,
-    response: parseJson(row.response_json, {}),
+    response: parseJson(row.response_json, null),
+    recordCount: Number(row.record_count ?? 0),
+    durablePrefixCount: Number(row.durable_prefix_count ?? 0),
+    manifestFingerprint: row.manifest_fingerprint ?? "",
+    semanticCapabilityIdentity: row.semantic_capability_identity ?? "",
     createdAt: row.created_at,
+    acceptedAt: row.accepted_at ?? null,
   };
 }
 
@@ -250,18 +272,37 @@ function normalizeOutcome(record: Row) {
     batchId: record.batchId,
     bodyHash: record.bodyHash,
     sourceInstanceId: record.sourceInstanceId,
+    connectorInstanceId: record.connectorInstanceId ?? "",
+    connectorId: record.connectorId ?? "",
+    batchSeq: record.batchSeq ?? 0,
     status: record.status,
-    httpStatus: record.httpStatus,
-    responseJson: JSON.stringify(record.response ?? {}),
+    httpStatus: record.httpStatus ?? null,
+    responseJson: record.response == null ? null : JSON.stringify(record.response),
+    recordCount: record.recordCount ?? 0,
+    durablePrefixCount: record.durablePrefixCount ?? 0,
     createdAt: record.createdAt,
+    acceptedAt: record.acceptedAt ?? null,
   };
+}
+
+function sameBatchIdentity(existing: Row, record: Row) {
+  if (!(existing.connectorInstanceId || existing.connectorId)) {
+    return existing.bodyHash === record.bodyHash && existing.sourceInstanceId === record.sourceInstanceId;
+  }
+  return (
+    existing.bodyHash === record.bodyHash &&
+    existing.sourceInstanceId === record.sourceInstanceId &&
+    existing.connectorInstanceId === record.connectorInstanceId &&
+    existing.connectorId === record.connectorId &&
+    Number(existing.batchSeq) === Number(record.batchSeq)
+  );
 }
 
 function replayOrConflict(existing: Row | null, record: Row) {
   if (!existing) {
     return null;
   }
-  if (existing.bodyHash !== record.bodyHash) {
+  if (!sameBatchIdentity(existing, record)) {
     throw new DeviceBatchConflictError({
       deviceId: record.deviceId,
       batchId: record.batchId,
@@ -270,6 +311,77 @@ function replayOrConflict(existing: Row | null, record: Row) {
     });
   }
   return existing;
+}
+
+function sqliteOutcomeRow(deviceId: string, batchId: string): Row | null {
+  return getOne(referenceQueries.deviceExportersGetBatchOutcomeByBatch, [deviceId, batchId]) as Row | null;
+}
+
+function reservationIdentityBinds(record: Row): BindValue[] {
+  return [
+    record.deviceId,
+    record.batchId,
+    record.bodyHash,
+    record.sourceInstanceId,
+    record.connectorInstanceId,
+    record.connectorId,
+    record.batchSeq,
+  ];
+}
+
+function currentSqliteManifestFingerprint(connectorId: string): string | null {
+  const row = getOne(referenceQueries.authConnectorsGetManifestById, [connectorId]) as Row | null;
+  if (!row?.manifest) {
+    return null;
+  }
+  try {
+    return fingerprintDeviceAttemptManifest(JSON.parse(row.manifest));
+  } catch {
+    return null;
+  }
+}
+
+function retryableReservationError(message = "device ingest reservation cannot be accepted"): Error {
+  const err = new Error(message) as Error & { code?: string };
+  err.code = "device_ingest_retryable";
+  return err;
+}
+
+export function advanceSqliteDeviceIngestPrefix(record: Row, inputIndex: number): void {
+  const result = exec(referenceQueries.deviceExportersAdvanceProcessingPrefix, [
+    ...reservationIdentityBinds(record),
+    inputIndex,
+  ]);
+  if (result.changes !== 1) {
+    const err = new Error("device ingest reservation prefix is no longer current");
+    (err as Error & { code?: string }).code = "device_ingest_retryable";
+    throw err;
+  }
+}
+
+interface PostgresTransactionClient {
+  query(sql: string, params: readonly unknown[]): Promise<{ rowCount: number | null; rows: Row[] }>;
+}
+
+export async function advancePostgresDeviceIngestPrefix(
+  client: PostgresTransactionClient,
+  record: Row,
+  inputIndex: number
+) {
+  const result = await client.query(
+    `UPDATE device_ingest_batch_outcomes
+        SET durable_prefix_count = durable_prefix_count + 1
+      WHERE device_id = $1 AND batch_id = $2 AND body_hash = $3
+        AND source_instance_id = $4 AND connector_instance_id = $5
+        AND connector_id = $6 AND batch_seq = $7
+        AND status = 'processing' AND durable_prefix_count = $8`,
+    [...reservationIdentityBinds(record), inputIndex]
+  );
+  if (result.rowCount !== 1) {
+    const err = new Error("device ingest reservation prefix is no longer current");
+    (err as Error & { code?: string }).code = "device_ingest_retryable";
+    throw err;
+  }
 }
 
 export function createSqliteDeviceExporterStore() {
@@ -433,7 +545,7 @@ export function createSqliteDeviceExporterStore() {
     },
 
     getBatchOutcome(deviceId: string, batchId: string) {
-      return mapOutcome(getOne(referenceQueries.deviceExportersGetBatchOutcomeByBatch, [deviceId, batchId]));
+      return mapOutcome(sqliteOutcomeRow(deviceId, batchId));
     },
 
     listBatchOutcomes({ deviceId = null, limit = 500 }: { deviceId?: string | null; limit?: number } = {}) {
@@ -443,23 +555,28 @@ export function createSqliteDeviceExporterStore() {
     },
 
     recordBatchOutcome(record: Row) {
-      const existing = mapOutcome(
-        getOne(referenceQueries.deviceExportersGetBatchOutcomeByBatch, [record.deviceId, record.batchId])
-      );
+      const existing = mapOutcome(sqliteOutcomeRow(record.deviceId, record.batchId));
       const replay = replayOrConflict(existing, record);
       if (replay) {
         return { kind: "replayed", outcome: replay };
       }
 
       const normalized = normalizeOutcome(record);
+      const acceptedCount = Number((record.response as Record<string, unknown> | null)?.accepted_record_count ?? 0);
       exec(referenceQueries.deviceExportersInsertBatchOutcome, [
         normalized.deviceId,
         normalized.batchId,
         normalized.bodyHash,
         normalized.sourceInstanceId,
-        normalized.status,
+        normalized.connectorInstanceId,
+        normalized.connectorId,
+        normalized.batchSeq,
+        "accepted",
         normalized.httpStatus,
         normalized.responseJson,
+        acceptedCount,
+        acceptedCount,
+        normalized.createdAt,
         normalized.createdAt,
       ]);
       return {
@@ -469,12 +586,80 @@ export function createSqliteDeviceExporterStore() {
           batch_id: normalized.batchId,
           body_hash: normalized.bodyHash,
           source_instance_id: normalized.sourceInstanceId,
-          status: normalized.status,
+          connector_instance_id: normalized.connectorInstanceId,
+          connector_id: normalized.connectorId,
+          batch_seq: normalized.batchSeq,
+          status: "accepted",
           http_status: normalized.httpStatus,
           response_json: normalized.responseJson,
+          record_count: acceptedCount,
+          durable_prefix_count: acceptedCount,
           created_at: normalized.createdAt,
+          accepted_at: normalized.createdAt,
         }),
       };
+    },
+
+    ensureProcessingBatch(record: Row) {
+      const existing = mapOutcome(sqliteOutcomeRow(record.deviceId, record.batchId));
+      const replay = replayOrConflict(existing, record);
+      if (replay) {
+        return replay;
+      }
+      try {
+        exec(referenceQueries.deviceExportersInsertProcessingBatch, [
+          ...reservationIdentityBinds(record),
+          record.recordCount,
+          record.manifestFingerprint,
+          record.semanticCapabilityIdentity,
+          record.createdAt,
+        ]);
+      } catch (err) {
+        const raced = mapOutcome(sqliteOutcomeRow(record.deviceId, record.batchId));
+        const replayed = replayOrConflict(raced, record);
+        if (replayed) {
+          return replayed;
+        }
+        throw err;
+      }
+      return mapOutcome(sqliteOutcomeRow(record.deviceId, record.batchId));
+    },
+
+    refreshProcessingAttemptContext(record: Row) {
+      const result = exec(referenceQueries.deviceExportersRefreshProcessingAttemptContext, [
+        record.manifestFingerprint,
+        record.semanticCapabilityIdentity,
+        ...reservationIdentityBinds(record),
+      ]);
+      if (result.changes !== 1) {
+        throw retryableReservationError("device ingest reservation context is no longer current");
+      }
+      return mapOutcome(sqliteOutcomeRow(record.deviceId, record.batchId));
+    },
+
+    completeProcessingBatch(record: Row) {
+      return writeTransaction(() => {
+        const currentManifestFingerprint = currentSqliteManifestFingerprint(record.connectorId);
+        const currentSemanticCapabilityIdentity = record.getCurrentSemanticCapabilityIdentity?.();
+        if (
+          currentManifestFingerprint !== record.manifestFingerprint ||
+          currentSemanticCapabilityIdentity !== record.semanticCapabilityIdentity
+        ) {
+          throw retryableReservationError("device ingest attempt facts changed before acceptance");
+        }
+        const result = exec(referenceQueries.deviceExportersCompleteProcessingBatch, [
+          record.acceptedAt,
+          record.httpStatus,
+          JSON.stringify(record.response),
+          ...reservationIdentityBinds(record),
+          record.manifestFingerprint,
+          record.semanticCapabilityIdentity,
+        ]);
+        if (result.changes !== 1) {
+          throw retryableReservationError();
+        }
+        return mapOutcome(sqliteOutcomeRow(record.deviceId, record.batchId));
+      });
     },
   };
 }
@@ -729,8 +914,9 @@ export function createPostgresDeviceExporterStore() {
            FROM device_source_instances dsi
            JOIN device_exporters de ON de.device_id = dsi.device_id
            LEFT JOIN (
-             SELECT device_id, source_instance_id, MAX(created_at) AS last_ingest_at
+             SELECT device_id, source_instance_id, MAX(accepted_at) AS last_ingest_at
                FROM device_ingest_batch_outcomes
+              WHERE status = 'accepted'
               GROUP BY device_id, source_instance_id
            ) dio ON dio.device_id = dsi.device_id AND dio.source_instance_id = dsi.source_instance_id
           WHERE dsi.connector_id = $1
@@ -776,7 +962,10 @@ export function createPostgresDeviceExporterStore() {
 
     async getBatchOutcome(deviceId: string, batchId: string) {
       const result = await postgresQuery(
-        `SELECT device_id, batch_id, body_hash, source_instance_id, status, http_status, response_json, created_at
+        `SELECT device_id, batch_id, body_hash, source_instance_id, connector_instance_id,
+                connector_id, batch_seq, status, http_status, response_json,
+                record_count, durable_prefix_count, manifest_fingerprint,
+                semantic_capability_identity, created_at, accepted_at
          FROM device_ingest_batch_outcomes WHERE device_id = $1 AND batch_id = $2`,
         [deviceId, batchId]
       );
@@ -785,7 +974,10 @@ export function createPostgresDeviceExporterStore() {
 
     async listBatchOutcomes({ deviceId = null, limit = 500 }: { deviceId?: string | null; limit?: number } = {}) {
       const result = await postgresQuery(
-        `SELECT device_id, batch_id, body_hash, source_instance_id, status, http_status, response_json, created_at
+        `SELECT device_id, batch_id, body_hash, source_instance_id, connector_instance_id,
+                connector_id, batch_seq, status, http_status, response_json,
+                record_count, durable_prefix_count, manifest_fingerprint,
+                semantic_capability_identity, created_at, accepted_at
          FROM device_ingest_batch_outcomes
          WHERE ($1::text IS NULL OR device_id = $1)
          ORDER BY created_at DESC
@@ -797,7 +989,9 @@ export function createPostgresDeviceExporterStore() {
 
     async recordBatchOutcome(record: Row) {
       const existingResult = await postgresQuery(
-        `SELECT device_id, batch_id, body_hash, source_instance_id, status, http_status, response_json, created_at
+        `SELECT device_id, batch_id, body_hash, source_instance_id, connector_instance_id,
+                connector_id, batch_seq, status, http_status, response_json,
+                record_count, durable_prefix_count, created_at, accepted_at
          FROM device_ingest_batch_outcomes WHERE device_id = $1 AND batch_id = $2`,
         [record.deviceId, record.batchId]
       );
@@ -808,17 +1002,26 @@ export function createPostgresDeviceExporterStore() {
       }
 
       const normalized = normalizeOutcome(record);
+      const acceptedCount = Number((record.response as Record<string, unknown> | null)?.accepted_record_count ?? 0);
       await postgresQuery(
-        `INSERT INTO device_ingest_batch_outcomes(device_id, batch_id, body_hash, source_instance_id, status, http_status, response_json, created_at)
-         VALUES($1, $2, $3, $4, $5, $6, $7::jsonb, $8)`,
+        `INSERT INTO device_ingest_batch_outcomes(
+          device_id, batch_id, body_hash, source_instance_id, connector_instance_id,
+          connector_id, batch_seq, status, http_status, response_json, record_count,
+          durable_prefix_count, created_at, accepted_at
+        ) VALUES($1, $2, $3, $4, $5, $6, $7, 'accepted', $8, $9::jsonb, $10, $11, $12, $13)`,
         [
           normalized.deviceId,
           normalized.batchId,
           normalized.bodyHash,
           normalized.sourceInstanceId,
-          normalized.status,
+          normalized.connectorInstanceId,
+          normalized.connectorId,
+          normalized.batchSeq,
           normalized.httpStatus,
           normalized.responseJson,
+          acceptedCount,
+          acceptedCount,
+          normalized.createdAt,
           normalized.createdAt,
         ]
       );
@@ -829,12 +1032,122 @@ export function createPostgresDeviceExporterStore() {
           batch_id: normalized.batchId,
           body_hash: normalized.bodyHash,
           source_instance_id: normalized.sourceInstanceId,
-          status: normalized.status,
+          connector_instance_id: normalized.connectorInstanceId,
+          connector_id: normalized.connectorId,
+          batch_seq: normalized.batchSeq,
+          status: "accepted",
           http_status: normalized.httpStatus,
           response_json: normalized.responseJson,
+          record_count: acceptedCount,
+          durable_prefix_count: acceptedCount,
           created_at: normalized.createdAt,
+          accepted_at: normalized.createdAt,
         }),
       };
+    },
+
+    async ensureProcessingBatch(record: Row) {
+      const existing = await this.getBatchOutcome(record.deviceId, record.batchId);
+      const replay = replayOrConflict(existing, record);
+      if (replay) {
+        return replay;
+      }
+      try {
+        await postgresQuery(
+          `INSERT INTO device_ingest_batch_outcomes(
+            device_id, batch_id, body_hash, source_instance_id, connector_instance_id,
+            connector_id, batch_seq, status, record_count, durable_prefix_count,
+            manifest_fingerprint, semantic_capability_identity, created_at
+          ) VALUES($1, $2, $3, $4, $5, $6, $7, 'processing', $8, 0, $9, $10, $11)`,
+          [
+            ...reservationIdentityBinds(record),
+            record.recordCount,
+            record.manifestFingerprint,
+            record.semanticCapabilityIdentity,
+            record.createdAt,
+          ]
+        );
+      } catch (err) {
+        const raced = await this.getBatchOutcome(record.deviceId, record.batchId);
+        const replayed = replayOrConflict(raced, record);
+        if (replayed) {
+          return replayed;
+        }
+        throw err;
+      }
+      return this.getBatchOutcome(record.deviceId, record.batchId);
+    },
+
+    async refreshProcessingAttemptContext(record: Row) {
+      const result = await postgresQuery(
+        `UPDATE device_ingest_batch_outcomes
+            SET manifest_fingerprint = $1, semantic_capability_identity = $2
+          WHERE device_id = $3 AND batch_id = $4 AND body_hash = $5
+            AND source_instance_id = $6 AND connector_instance_id = $7
+            AND connector_id = $8 AND batch_seq = $9 AND status = 'processing'`,
+        [record.manifestFingerprint, record.semanticCapabilityIdentity, ...reservationIdentityBinds(record)]
+      );
+      if (result.rowCount !== 1) {
+        throw retryableReservationError("device ingest reservation context is no longer current");
+      }
+      return this.getBatchOutcome(record.deviceId, record.batchId);
+    },
+
+    completeProcessingBatch(record: Row) {
+      return withPostgresTransaction(async (client: PostgresTransactionClient) => {
+        const reservation = await client.query(
+          `SELECT manifest_fingerprint, semantic_capability_identity
+             FROM device_ingest_batch_outcomes
+            WHERE device_id = $1 AND batch_id = $2
+            FOR UPDATE`,
+          [record.deviceId, record.batchId]
+        );
+        if (reservation.rowCount !== 1) {
+          throw retryableReservationError();
+        }
+        const manifest = await client.query("SELECT manifest FROM connectors WHERE connector_id = $1 FOR SHARE", [
+          record.connectorId,
+        ]);
+        const rawManifest = manifest.rows?.[0]?.manifest;
+        const currentManifestFingerprint = rawManifest == null ? null : fingerprintDeviceAttemptManifest(rawManifest);
+        const currentSemanticCapabilityIdentity = record.getCurrentSemanticCapabilityIdentity?.();
+        if (
+          currentManifestFingerprint !== record.manifestFingerprint ||
+          currentSemanticCapabilityIdentity !== record.semanticCapabilityIdentity
+        ) {
+          throw retryableReservationError("device ingest attempt facts changed before acceptance");
+        }
+        const result = await client.query(
+          `UPDATE device_ingest_batch_outcomes
+              SET status = 'accepted', accepted_at = $1, http_status = $2, response_json = $3::jsonb
+            WHERE device_id = $4 AND batch_id = $5 AND body_hash = $6
+              AND source_instance_id = $7 AND connector_instance_id = $8
+              AND connector_id = $9 AND batch_seq = $10
+              AND manifest_fingerprint = $11 AND semantic_capability_identity = $12
+              AND status = 'processing' AND durable_prefix_count = record_count`,
+          [
+            record.acceptedAt,
+            record.httpStatus,
+            JSON.stringify(record.response),
+            ...reservationIdentityBinds(record),
+            record.manifestFingerprint,
+            record.semanticCapabilityIdentity,
+          ]
+        );
+        if (result.rowCount !== 1) {
+          throw retryableReservationError();
+        }
+        const accepted = await client.query(
+          `SELECT device_id, batch_id, body_hash, source_instance_id, connector_instance_id,
+                  connector_id, batch_seq, status, http_status, response_json,
+                  record_count, durable_prefix_count, manifest_fingerprint,
+                  semantic_capability_identity, created_at, accepted_at
+             FROM device_ingest_batch_outcomes
+            WHERE device_id = $1 AND batch_id = $2`,
+          [record.deviceId, record.batchId]
+        );
+        return mapOutcome(accepted.rows?.[0]);
+      });
     },
   };
 }

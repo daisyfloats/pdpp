@@ -64,9 +64,20 @@ import {
   postgresLexicalSearch,
 } from './postgres-search.js';
 import { isPostgresStorageBackend, postgresQuery } from './postgres-storage.js';
+import { withConnectorInstanceWrite } from './connector-instance-write-coordinator.ts';
 
 let activeLexicalBackfillCount = 0;
 let nextLexicalBackfillJobId = 1;
+let lexicalBackfillPhaseHook = null;
+
+/** Test-only phase seam for deterministic registration/backfill ordering. */
+export function __setLexicalBackfillPhaseHookForTest(hook) {
+  lexicalBackfillPhaseHook = typeof hook === 'function' ? hook : null;
+}
+
+async function maybeLexicalBackfillPhaseForTest(point, context) {
+  await lexicalBackfillPhaseHook?.(point, context);
+}
 const lexicalBackfillJobs = new Map();
 
 function publicLexicalBackfillJob(job) {
@@ -181,6 +192,7 @@ const sqliteSearchIndexStore = {
   },
   indexDeleteByStream: ({ connectorInstanceId, stream }) => {
     exec(referenceQueries.searchIndexDeleteByStream, [connectorInstanceId, stream]);
+    exec(referenceQueries.searchMetaDeleteByStream, [connectorInstanceId, stream]);
   },
   metaGetFingerprint: ({ connectorInstanceId, stream }) =>
     getOne(referenceQueries.searchMetaGetFingerprintByStream, [connectorInstanceId, stream]),
@@ -243,8 +255,8 @@ async function getStreamLexicalFields(connectorId, stream) {
  * `data` is the parsed record payload object (i.e. JSON.parse(record_json)),
  * not the JSON string.
  */
-export async function lexicalIndexUpsert({ connectorId, connectorInstanceId, stream, recordKey, data }) {
-  const declared = await getStreamLexicalFields(connectorId, stream);
+export async function lexicalIndexUpsert({ connectorId, connectorInstanceId, stream, recordKey, data, declaredFields }) {
+  const declared = declaredFields === undefined ? await getStreamLexicalFields(connectorId, stream) : declaredFields;
   if (!declared) return;
   const resolvedConnectorInstanceId = resolveLexicalConnectorInstanceId(connectorId, connectorInstanceId);
 
@@ -255,16 +267,22 @@ export async function lexicalIndexUpsert({ connectorId, connectorInstanceId, str
         .filter(([, value]) => typeof value === 'string' && value.length > 0),
     );
     await postgresLexicalIndexUpsert({ connectorId, connectorInstanceId: resolvedConnectorInstanceId, stream, recordKey, fields });
-    return;
-  }
+  } else {
+    exec(referenceQueries.searchIndexDeleteByRecordKey, [resolvedConnectorInstanceId, stream, recordKey]);
 
-  exec(referenceQueries.searchIndexDeleteByRecordKey, [resolvedConnectorInstanceId, stream, recordKey]);
-
-  for (const field of declared) {
-    const value = data?.[field];
-    if (typeof value !== 'string' || value.length === 0) continue;
-    exec(referenceQueries.searchIndexInsertRow, [connectorId, resolvedConnectorInstanceId, stream, recordKey, field, value]);
+    for (const field of declared) {
+      const value = data?.[field];
+      if (typeof value !== 'string' || value.length === 0) continue;
+      exec(referenceQueries.searchIndexInsertRow, [connectorId, resolvedConnectorInstanceId, stream, recordKey, field, value]);
+    }
   }
+  await lexicalMetaUpsertFingerprint({
+    connectorId,
+    connectorInstanceId: resolvedConnectorInstanceId,
+    stream,
+    fieldsFingerprint: fingerprintLexicalFields(declared),
+    updatedAt: new Date().toISOString(),
+  });
 }
 
 /**
@@ -525,7 +543,7 @@ async function resolveLexicalBackfillConnectorInstanceIds({ connectorId, manifes
   const ids = Array.from(
     new Set(bindings.map((binding) => binding.connectorInstanceId).filter(Boolean)),
   );
-  if (ids.length > 0) return ids;
+  if (ids.length > 0) return ids.sort();
 
   return [resolveLexicalConnectorInstanceId(connectorId, null)];
 }
@@ -759,13 +777,20 @@ export async function lexicalIndexBackfillForManifest({ manifest, log = () => {}
     });
 
     for (const connectorInstanceId of connectorInstanceIds) {
-      progressJob = await backfillLexicalConnectorInstance(
+      await maybeLexicalBackfillPhaseForTest('before-instance-fence', {
         connectorId,
         connectorInstanceId,
-        manifest.streams,
-        progressJob,
-        log,
-        signal,
+      });
+      progressJob = await withConnectorInstanceWrite(
+        connectorInstanceId,
+        () => backfillLexicalConnectorInstance(
+          connectorId,
+          connectorInstanceId,
+          manifest.streams,
+          progressJob,
+          log,
+          signal,
+        ),
       );
     }
   } finally {

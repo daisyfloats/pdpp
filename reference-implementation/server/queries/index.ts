@@ -132,6 +132,7 @@ export type RegisteredQuery =
  * sites. The registry is also indexable as `referenceQueries[key]`
  * with the union type fallback for dynamic dispatch.
  */
+// biome-ignore assist/source/useSortedInterfaceMembers: query declarations stay grouped by subsystem and migration surface.
 export interface ReferenceQueryRegistry extends Readonly<Record<string, RegisteredQuery>> {
   // Approvals — `/_ref/approvals` projection.
   readonly approvalsListPendingConsents: SmallEnumerationQuery;
@@ -259,6 +260,8 @@ export interface ReferenceQueryRegistry extends Readonly<Record<string, Register
   readonly controllerUpdateScheduleEnabled: MutationQuery;
   readonly controllerUpsertActiveRun: MutationQuery;
   readonly controllerUpsertSchedulerLastRunTime: MutationQuery;
+  readonly deviceExportersAdvanceProcessingPrefix: MutationQuery;
+  readonly deviceExportersCompleteProcessingBatch: MutationQuery;
   readonly deviceExportersConsumeEnrollmentCode: MutationQuery;
   readonly deviceExportersGetBatchOutcomeByBatch: ReadOneQuery;
   readonly deviceExportersGetCredentialByTokenHash: ReadOneQuery;
@@ -270,6 +273,7 @@ export interface ReferenceQueryRegistry extends Readonly<Record<string, Register
   readonly deviceExportersInsertCredential: MutationQuery;
   readonly deviceExportersInsertDevice: MutationQuery;
   readonly deviceExportersInsertEnrollmentCode: MutationQuery;
+  readonly deviceExportersInsertProcessingBatch: MutationQuery;
   readonly deviceExportersListBatchOutcomes: ReadManyQuery;
   readonly deviceExportersListDevices: SmallEnumerationQuery;
   readonly deviceExportersListSourceInstanceHeartbeatsByConnector: SmallEnumerationQuery;
@@ -280,6 +284,7 @@ export interface ReferenceQueryRegistry extends Readonly<Record<string, Register
   readonly deviceExportersRevokeDevice: MutationQuery;
   readonly deviceExportersRevokeEnrollmentCode: MutationQuery;
   readonly deviceExportersRevokeSourceInstancesForDevice: MutationQuery;
+  readonly deviceExportersRefreshProcessingAttemptContext: MutationQuery;
   readonly deviceExportersUpdateDeviceHeartbeat: MutationQuery;
   readonly deviceExportersUpdateSourceInstanceHeartbeat: MutationQuery;
   readonly deviceExportersUpsertSourceInstance: MutationQuery;
@@ -332,6 +337,7 @@ export interface ReferenceQueryRegistry extends Readonly<Record<string, Register
   readonly recordsIngestInsertRecordChangeUpsert: MutationQuery;
   readonly recordsIngestMarkRecordDeleted: MutationQuery;
   readonly recordsIngestPruneRecordChanges: MutationQuery;
+  readonly recordsIngestRepairCurrentDerivedFacts: MutationQuery;
   readonly recordsIngestUpsertRecord: MutationQuery;
   readonly recordsListStreamVisibleCandidates: IterateQuery;
   readonly recordsSnapshotsGetMinRecordChangeVersion: ReadOneQuery;
@@ -735,6 +741,7 @@ export function loadReferenceQueries(queryDir = QUERIES_DIR): ReferenceQueryRegi
     "recordsIngestUpsertRecord",
     "recordsIngestInsertRecordChangeUpsert",
     "recordsIngestPruneRecordChanges",
+    "recordsIngestRepairCurrentDerivedFacts",
     // Records — point reads.
     "recordsGetLiveRecordByKey",
     "recordsGetFieldWindow",

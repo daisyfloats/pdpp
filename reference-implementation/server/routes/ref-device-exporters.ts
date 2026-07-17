@@ -22,7 +22,11 @@
 // are host-injected via ctx so the adapter never imports the substrate
 // directly.
 
+import { createHash } from "node:crypto";
+import { mapWithConcurrency } from "../concurrency.ts";
+import { type DeviceAttemptContext, fingerprintDeviceAttemptManifest } from "../device-ingest-attempt-context.ts";
 import { deriveReferenceFreshness } from "../freshness.ts";
+import { assertRecordIdentity, normalizePrimaryKey } from "../record-expand-helpers.js";
 import type { MiddlewareHandler, PdppErrorFn, RouteArg } from "./_route-contract.ts";
 import {
   type EnrolledSourceKind,
@@ -42,6 +46,7 @@ interface RouteRequest {
 interface RouteResponse {
   end(): unknown;
   json(body: unknown): unknown;
+  setHeader(name: string, value: string): void;
   status(code: number): RouteResponse;
 }
 
@@ -51,6 +56,37 @@ interface AppLike {
   get(path: string, ...args: RouteArg<RouteHandler>[]): AppLike;
   post(path: string, ...args: RouteArg<RouteHandler>[]): AppLike;
   put(path: string, ...args: RouteArg<RouteHandler>[]): AppLike;
+}
+
+const SHA256_HEX = /^[a-f0-9]{64}$/;
+const DEFAULT_FINAL_INDEX_PLAN_CONCURRENCY = 4;
+const DEFAULT_BATCH_ATTEMPT_DEADLINE_MS = 60_000;
+
+let deviceIngestStoreFaultHook: ((point: string) => void) | null = null;
+let deviceIngestPhaseFaultHook: ((point: string, inputIndex?: number) => void | Promise<void>) | null = null;
+
+export function __setDeviceIngestStoreFaultHookForTest(hook: ((point: string) => void) | null): void {
+  deviceIngestStoreFaultHook = typeof hook === "function" ? hook : null;
+}
+
+/**
+ * Deterministic, test-only interruption seam for the durable device attempt
+ * state machine. The production route never installs this hook. Keeping its
+ * phases adjacent to their committed boundaries lets the conformance oracle
+ * prove restart behavior without replacing shipped route dependencies.
+ */
+export function __setDeviceIngestPhaseFaultHookForTest(
+  hook: ((point: string, inputIndex?: number) => void | Promise<void>) | null
+): void {
+  deviceIngestPhaseFaultHook = typeof hook === "function" ? hook : null;
+}
+
+function maybeDeviceIngestStoreFault(point: string): void {
+  deviceIngestStoreFaultHook?.(point);
+}
+
+async function maybeDeviceIngestPhaseFault(point: string, inputIndex?: number): Promise<void> {
+  await deviceIngestPhaseFaultHook?.(point, inputIndex);
 }
 
 // ─── Minimal substrate shapes ────────────────────────────────────────────────
@@ -102,9 +138,19 @@ interface ConnectorInstanceRow {
 }
 
 interface BatchOutcomeRow {
+  readonly acceptedAt?: string | null;
+  readonly batchId?: string;
+  readonly batchSeq?: number;
   readonly bodyHash: string;
+  readonly connectorId?: string;
+  readonly connectorInstanceId?: string;
   readonly createdAt: string;
+  readonly durablePrefixCount?: number;
+  readonly httpStatus?: number | null;
+  readonly manifestFingerprint?: string;
+  readonly recordCount?: number;
   readonly response?: { accepted_record_count?: number; rejected_record_count?: number } | null;
+  readonly semanticCapabilityIdentity?: string;
   readonly sourceInstanceId: string;
   readonly status: string;
 }
@@ -132,6 +178,21 @@ interface SyncStateProjection {
 }
 
 interface DeviceExporterStore {
+  completeProcessingBatch(params: {
+    deviceId: string;
+    batchId: string;
+    bodyHash: string;
+    sourceInstanceId: string;
+    connectorInstanceId: string;
+    connectorId: string;
+    batchSeq: number;
+    acceptedAt: string;
+    httpStatus: number;
+    response: unknown;
+    manifestFingerprint: string;
+    semanticCapabilityIdentity: string;
+    getCurrentSemanticCapabilityIdentity(): string;
+  }): Promise<BatchOutcomeRow>;
   consumeEnrollmentCode(enrollmentCodeId: string, deviceId: string, at: string): Promise<boolean>;
   createCredential(params: {
     credentialId: string;
@@ -157,6 +218,19 @@ interface DeviceExporterStore {
     createdAt: string;
     expiresAt: string;
   }): Promise<void>;
+  ensureProcessingBatch(params: {
+    deviceId: string;
+    batchId: string;
+    bodyHash: string;
+    sourceInstanceId: string;
+    connectorInstanceId: string;
+    connectorId: string;
+    batchSeq: number;
+    recordCount: number;
+    createdAt: string;
+    manifestFingerprint: string;
+    semanticCapabilityIdentity: string;
+  }): Promise<BatchOutcomeRow>;
   findCredentialByTokenHash(hash: string): Promise<CredentialRow | null>;
   findEnrollmentByCodeHash(hash: string): Promise<{
     enrollmentCodeId: string;
@@ -167,10 +241,7 @@ interface DeviceExporterStore {
     status: string;
     expiresAt: string;
   } | null>;
-  getBatchOutcome(
-    deviceId: string,
-    batchId: string
-  ): Promise<{ bodyHash: string; response?: BatchOutcomeRow["response"] } | null>;
+  getBatchOutcome(deviceId: string, batchId: string): Promise<BatchOutcomeRow | null>;
   getDevice(deviceId: string): Promise<DeviceRow | null>;
   getSourceInstance(deviceId: string, sourceInstanceId: string): Promise<SourceInstanceRow | null>;
   listBatchOutcomes(options: { limit: number }): Promise<BatchOutcomeRow[]>;
@@ -202,6 +273,17 @@ interface DeviceExporterStore {
     response: unknown;
     createdAt: string;
   }): Promise<void>;
+  refreshProcessingAttemptContext(params: {
+    deviceId: string;
+    batchId: string;
+    bodyHash: string;
+    sourceInstanceId: string;
+    connectorInstanceId: string;
+    connectorId: string;
+    batchSeq: number;
+    manifestFingerprint: string;
+    semanticCapabilityIdentity: string;
+  }): Promise<BatchOutcomeRow>;
   revokeDevice(deviceId: string, at: string): Promise<void>;
   revokeEnrollmentCode(id: string, at: string): Promise<void>;
   upsertSourceInstance(params: {
@@ -295,6 +377,7 @@ export interface MountRefDeviceExportersContext {
   getConnectorManifest(connectorId: string): Promise<SourceKindManifestLike | null> | SourceKindManifestLike | null;
   getDefaultConnectorDetailGapStore(): ConnectorDetailGapStore;
   getOwnerSubjectId(req: unknown): string;
+  getSemanticCapabilityIdentity(): string;
   getSyncState(storageTarget: StorageTarget, options: { grantId: null }): Promise<SyncStateProjection>;
   handleError(res: unknown, err: unknown): void;
 
@@ -302,14 +385,23 @@ export interface MountRefDeviceExportersContext {
   hashDeviceSecret(value: string): string;
 
   // Record ingest and sync state
-  ingestRecord(storageTarget: StorageTarget, record: unknown): Promise<void>;
+  ingestRecord(storageTarget: StorageTarget, record: unknown, options?: unknown): Promise<unknown>;
+  isDeviceSemanticAttemptSupported(): boolean;
 
   // Safe local-collector coverage read (Section 5.3). Returns only the
   // `{ store, stream, status }` triple per store — never paths, payloads,
   // the coverage `reason` text, or secrets.
   listLocalCoverageDiagnostics(storageTarget: StorageTarget): Promise<LocalCoverageRow[]>;
+  maintainRecordIndexes(storageTarget: StorageTarget, record: unknown, options?: unknown): Promise<void>;
   makeConnectorInstanceSourceBindingKey(identity: { kind: string; local_binding_name: string }): string;
   pdppError: PdppErrorFn;
+  prepareDeviceFinalRecords(
+    storageTarget: StorageTarget,
+    plan: readonly { inputIndex: number; record: unknown }[],
+    attemptContext: DeviceAttemptContext,
+    durablePrefixCount: number,
+    ownership?: unknown
+  ): Promise<{ inputIndex: number; record: unknown }[]>;
   putSyncState(
     storageTarget: StorageTarget,
     stateMap: Record<string, unknown>,
@@ -326,6 +418,11 @@ export interface MountRefDeviceExportersContext {
   requireOwnerSession: MiddlewareHandler;
   sanitizeDeviceExporterDiagnostic(value: unknown, depth?: number): unknown;
   sanitizeLocalCollectorGapDetails(value: unknown): string | null;
+  withConnectorInstanceWrite<T>(
+    connectorInstanceId: string,
+    operation: (ownership: unknown) => Promise<T>,
+    ownership?: unknown
+  ): Promise<T>;
 }
 
 // ─── Module-level helpers moved from server/index.js ────────────────────────
@@ -576,22 +673,295 @@ function normalizeDeviceIngestRecord(record: unknown, index: number) {
     err.param = "records";
     throw err;
   }
+  const op = r.op === undefined ? "upsert" : r.op;
+  if (op !== "upsert" && op !== "delete") {
+    const err = new Error(`records[${index}].op must be 'upsert' or 'delete'`) as Error & {
+      code: string;
+      param: string;
+    };
+    err.code = "invalid_request";
+    err.param = "records";
+    throw err;
+  }
+  const hasData = Object.hasOwn(r, "data");
+  const data = r.data;
+  if (op === "upsert") {
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      const err = new Error(`records[${index}].data must be an object for upsert`) as Error & {
+        code: string;
+        param: string;
+      };
+      err.code = "invalid_request";
+      err.param = "records";
+      throw err;
+    }
+  } else if (hasData && (!data || typeof data !== "object" || Array.isArray(data) || Object.keys(data).length > 0)) {
+    const err = new Error(`records[${index}].data must be omitted or {} for delete`) as Error & {
+      code: string;
+      param: string;
+    };
+    err.code = "invalid_request";
+    err.param = "records";
+    throw err;
+  }
   return {
     stream: requireNonEmptyString(r.stream, `records[${index}].stream`),
     key,
     emitted_at: typeof r.emitted_at === "string" ? r.emitted_at : undefined,
-    data: optionalObject(r.data) || {},
+    data: op === "delete" ? {} : data,
+    op,
   };
 }
 
-function normalizeDeviceIngestRecords(body: Record<string, unknown>): unknown[] {
-  if (!Array.isArray(body.records) || body.records.length === 0) {
+function normalizeDeviceIngestRecords(records: unknown): unknown[] {
+  if (!Array.isArray(records) || records.length === 0) {
     const err = new Error("records must be a non-empty array") as Error & { code: string; param: string };
     err.code = "invalid_request";
     err.param = "records";
     throw err;
   }
-  return (body.records as unknown[]).map(normalizeDeviceIngestRecord);
+  return records.map(normalizeDeviceIngestRecord);
+}
+
+function attemptContextError(message: string): Error {
+  const err = new Error(message) as Error & { code: string; param: string };
+  err.code = "invalid_request";
+  err.param = "records";
+  return err;
+}
+
+function retryableSemanticAttemptError(): Error {
+  const err = new Error("required semantic indexing is temporarily unavailable") as Error & { code: string };
+  err.code = "semantic_attempt_unavailable";
+  return err;
+}
+
+function retryableBatchAttemptDeadlineError(): Error {
+  const err = new Error("device ingest batch attempt deadline elapsed") as Error & { code: string };
+  err.code = "device_ingest_retryable";
+  return err;
+}
+
+function safeDeviceIngestAttemptError(): Error {
+  const err = new Error("Device ingest is temporarily unavailable; retry the same batch") as Error & { code: string };
+  err.code = "device_ingest_retryable";
+  return err;
+}
+
+function declaredFields(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((field): field is string => typeof field === "string" && field.length > 0)
+    : [];
+}
+
+function attemptStreamFacts(rawStreams: unknown[]): Record<string, DeviceAttemptContext["streams"][string]> {
+  const streams: Record<string, DeviceAttemptContext["streams"][string]> = {};
+  for (const value of rawStreams) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      continue;
+    }
+    const stream = value as Record<string, unknown>;
+    if (typeof stream.name !== "string" || !stream.name) {
+      continue;
+    }
+    const query = stream.query as Record<string, unknown> | null;
+    const search =
+      query && typeof query.search === "object" && !Array.isArray(query.search)
+        ? (query.search as Record<string, unknown>)
+        : null;
+    streams[stream.name] = {
+      primaryKey: normalizePrimaryKey(stream.primary_key),
+      cursorField: typeof stream.cursor_field === "string" && stream.cursor_field ? stream.cursor_field : null,
+      consentTimeField:
+        typeof stream.consent_time_field === "string" && stream.consent_time_field ? stream.consent_time_field : null,
+      lexicalFields: declaredFields(search?.lexical_fields),
+      semanticFields: declaredFields(search?.semantic_fields),
+    };
+  }
+  return streams;
+}
+
+function validateAttemptRecords(records: unknown[], streams: DeviceAttemptContext["streams"]): void {
+  for (const [index, value] of records.entries()) {
+    const record = value as { stream?: unknown; key?: unknown; data?: unknown };
+    const facts = typeof record.stream === "string" ? streams[record.stream] : null;
+    if (!facts) {
+      throw attemptContextError(`records[${index}].stream is not declared by the connector manifest`);
+    }
+    try {
+      assertRecordIdentity(facts.primaryKey, record.key, record.data);
+    } catch {
+      // Identity guards are intentionally detailed for general server writes,
+      // but device envelopes must never reflect key/data values or raw guard
+      // messages. The index is enough to repair the collector payload.
+      throw attemptContextError(`records[${index}] has invalid record identity`);
+    }
+  }
+}
+
+/**
+ * Pure except for the one manifest read: validate every record and reduce the
+ * manifest to the exact facts the durable and index seams require.  This is
+ * deliberately performed before `ensureProcessingBatch`; malformed new input
+ * therefore cannot leave a resumable reservation behind.
+ */
+async function compileDeviceAttemptContext(
+  ctx: MountRefDeviceExportersContext,
+  connectorId: string,
+  records: unknown[]
+): Promise<DeviceAttemptContext> {
+  const manifest = await ctx.getConnectorManifest(connectorId);
+  const rawManifest = manifest as (Record<string, unknown> & { streams?: unknown }) | null;
+  const rawStreams = rawManifest && Array.isArray(rawManifest.streams) ? rawManifest.streams : null;
+  if (!(rawManifest && rawStreams)) {
+    throw attemptContextError("connector manifest is unavailable for device ingest");
+  }
+  const streams = attemptStreamFacts(rawStreams);
+  validateAttemptRecords(records, streams);
+  const requiresSemanticWork = records.some((record) => {
+    const stream = (record as { stream?: unknown }).stream;
+    return typeof stream === "string" && (streams[stream]?.semanticFields.length ?? 0) > 0;
+  });
+  if (requiresSemanticWork && !ctx.isDeviceSemanticAttemptSupported()) {
+    throw retryableSemanticAttemptError();
+  }
+  return {
+    manifestFingerprint: fingerprintDeviceAttemptManifest(rawManifest),
+    semanticCapabilityIdentity: ctx.getSemanticCapabilityIdentity(),
+    streams,
+  };
+}
+
+function canonicalDeviceJson(value: unknown): string {
+  return JSON.stringify(canonicalDeviceValue(value));
+}
+
+function canonicalDeviceHash(value: unknown): string {
+  return createHash("sha256").update(canonicalDeviceJson(value)).digest("hex");
+}
+
+function canonicalDeviceValue(value: unknown): unknown {
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map(canonicalDeviceValue);
+  }
+  const canonical: Record<string, unknown> = {};
+  for (const key of Object.keys(value).sort()) {
+    const child = (value as Record<string, unknown>)[key];
+    if (child !== undefined) {
+      canonical[key] = canonicalDeviceValue(child);
+    }
+  }
+  return canonical;
+}
+
+function canonicalDeviceRecords(records: unknown): { hash: string; records: unknown[] } {
+  if (!Array.isArray(records)) {
+    const err = new Error("records must be a non-empty array") as Error & { code: string; param: string };
+    err.code = "invalid_request";
+    err.param = "records";
+    throw err;
+  }
+  const canonicalJson = canonicalDeviceJson(records);
+  return {
+    hash: createHash("sha256").update(canonicalJson).digest("hex"),
+    records: JSON.parse(canonicalJson) as unknown[],
+  };
+}
+
+/**
+ * Reconstruct the hash emitted by the shipped durable collector. Its outbox
+ * stores full LocalDeviceRecordEnvelope rows, hashes that array, and projects
+ * those rows down to the wire `records` shape at send time. Every omitted
+ * envelope field is present in the request identity, so the server can verify
+ * this compatibility representation without trusting an opaque client hash.
+ */
+function canonicalCollectorEnvelopeHash(
+  records: unknown[],
+  identity: {
+    batchId: string;
+    batchSeq: number;
+    connectorId: string;
+    deviceId: string;
+    sourceInstanceId: string;
+  }
+): string {
+  const envelopes = records.map((value) => {
+    const record =
+      value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+    const body = {
+      connector_id: identity.connectorId,
+      data: record.data,
+      emitted_at: record.emitted_at,
+      record_key: String(record.record_key),
+      stream: record.stream,
+    };
+    return {
+      batch_id: identity.batchId,
+      batch_seq: identity.batchSeq,
+      body_hash: canonicalDeviceHash(body),
+      device_id: identity.deviceId,
+      source_instance_id: identity.sourceInstanceId,
+      ...body,
+    };
+  });
+  return canonicalDeviceHash(envelopes);
+}
+
+function finalIndexPlanConcurrency(): number {
+  const requested = Number.parseInt(process.env.PDPP_INGEST_FINAL_INDEX_PLAN_CONCURRENCY || "", 10);
+  return Number.isInteger(requested) && requested > 0 ? Math.min(requested, 8) : DEFAULT_FINAL_INDEX_PLAN_CONCURRENCY;
+}
+
+function batchAttemptDeadlineMs(): number {
+  const requested = Number.parseInt(process.env.PDPP_INGEST_BATCH_ATTEMPT_DEADLINE_MS || "", 10);
+  if (!Number.isInteger(requested) || requested <= 0) {
+    return DEFAULT_BATCH_ATTEMPT_DEADLINE_MS;
+  }
+  return Math.min(requested, 10 * 60_000);
+}
+
+function assertBatchAttemptBefore(deadline: number): void {
+  if (performance.now() > deadline) {
+    throw retryableBatchAttemptDeadlineError();
+  }
+}
+
+function finalDeviceRecordPlan(records: unknown[], connectorInstanceId: string) {
+  const finalRecords = new Map<string, { inputIndex: number; record: unknown }>();
+  for (const [inputIndex, recordValue] of records.entries()) {
+    const record = recordValue as { stream?: unknown; key?: unknown };
+    const encodedKey = Array.isArray(record.key) ? JSON.stringify(record.key) : String(record.key);
+    finalRecords.set(`${connectorInstanceId}\u0000${String(record.stream)}\u0000${encodedKey}`, {
+      inputIndex,
+      record: recordValue,
+    });
+  }
+  return [...finalRecords.values()].sort((left, right) => left.inputIndex - right.inputIndex);
+}
+
+function deviceBatchIdentityMatches(
+  outcome: BatchOutcomeRow,
+  params: {
+    bodyHash: string;
+    sourceInstanceId: string;
+    connectorInstanceId: string;
+    connectorId: string;
+    batchSeq: number;
+  }
+): boolean {
+  if (!(outcome.connectorInstanceId || outcome.connectorId)) {
+    return outcome.bodyHash === params.bodyHash && outcome.sourceInstanceId === params.sourceInstanceId;
+  }
+  return (
+    outcome.bodyHash === params.bodyHash &&
+    outcome.sourceInstanceId === params.sourceInstanceId &&
+    outcome.connectorInstanceId === params.connectorInstanceId &&
+    outcome.connectorId === params.connectorId &&
+    outcome.batchSeq === params.batchSeq
+  );
 }
 
 type GapStatMap = Map<string, { pending: number; lastUpdatedAt: string | null; reasons: Set<string> }>;
@@ -794,8 +1164,12 @@ function aggregateOutcomeStats(outcomes: BatchOutcomeRow[]): OutcomeStatMap {
     } else if (outcome.status === "rejected") {
       current.rejected += outcome.response?.rejected_record_count ?? 0;
     }
-    if (!current.lastIngestAt || outcome.createdAt > current.lastIngestAt) {
-      current.lastIngestAt = outcome.createdAt;
+    if (
+      outcome.status === "accepted" &&
+      outcome.acceptedAt &&
+      (!current.lastIngestAt || outcome.acceptedAt > current.lastIngestAt)
+    ) {
+      current.lastIngestAt = outcome.acceptedAt;
     }
     map.set(key, current);
   }
@@ -1420,6 +1794,7 @@ export function mountRefDeviceExporterIngestBatches(app: AppLike, ctx: MountRefD
     "/_ref/device-exporters/:deviceId/ingest-batches",
     { contract: "refIngestDeviceExporterBatch" },
     ctx.requireDeviceExporterCredential,
+    // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: this boundary deliberately keeps credential, identity, hash, and response precedence visible together.
     async (req: RouteRequest, res: RouteResponse) => {
       try {
         const deviceId = decodeURIComponent(req.params.deviceId as string);
@@ -1436,7 +1811,7 @@ export function mountRefDeviceExporterIngestBatches(app: AppLike, ctx: MountRefD
         const sourceInstanceId = requireNonEmptyString(body.source_instance_id, "source_instance_id");
         const batchId = requireNonEmptyString(body.batch_id, "batch_id");
         const bodyHash = requireNonEmptyString(body.body_hash, "body_hash");
-        const connectorId = requireNonEmptyString(body.connector_id, "connector_id");
+        const requestConnectorId = requireNonEmptyString(body.connector_id, "connector_id");
         if (!Number.isInteger(body.batch_seq) || (body.batch_seq as number) < 0) {
           ctx.pdppError(res, 400, "invalid_request", "batch_seq must be a non-negative integer", "batch_seq");
           return;
@@ -1446,8 +1821,28 @@ export function mountRefDeviceExporterIngestBatches(app: AppLike, ctx: MountRefD
           return;
         }
         const { sourceInstance, connectorInstance } = authorized;
-        if (!sameConnectorType(ctx, sourceInstance.connectorId, connectorId)) {
-          ctx.pdppError(res, 400, "invalid_request", "connector_id does not match source_instance_id", "connector_id");
+        const sourceConnectorMatches = sameConnectorType(ctx, sourceInstance.connectorId, requestConnectorId);
+        // Reservation identity and attempt facts use the canonical connector
+        // key, not the URL/legacy alias supplied by the collector. This keeps
+        // aliases on one CAS/reservation namespace while preserving the
+        // source-binding authorization check above.
+        const connectorId = ctx.canonicalConnectorKey(requestConnectorId) ?? requestConnectorId;
+        const canonical = canonicalDeviceRecords(body.records);
+        const collectorEnvelopeHash = canonicalCollectorEnvelopeHash(canonical.records, {
+          batchId,
+          batchSeq: body.batch_seq as number,
+          connectorId: requestConnectorId,
+          deviceId,
+          sourceInstanceId,
+        });
+        if (!SHA256_HEX.test(bodyHash) || (bodyHash !== canonical.hash && bodyHash !== collectorEnvelopeHash)) {
+          ctx.pdppError(
+            res,
+            400,
+            "device_batch_hash_mismatch",
+            "body_hash does not match canonical records",
+            "body_hash"
+          );
           return;
         }
 
@@ -1457,15 +1852,53 @@ export function mountRefDeviceExporterIngestBatches(app: AppLike, ctx: MountRefD
           sourceInstanceId,
           batchId,
           bodyHash,
+          batchSeq: body.batch_seq as number,
           connectorInstanceId: connectorInstance.connectorInstanceId,
-          records: normalizeDeviceIngestRecords(body),
+          records: normalizeDeviceIngestRecords(canonical.records),
+          sourceConnectorMatches,
         });
       } catch (err) {
         if (err instanceof ctx.DeviceBatchConflictError) {
-          ctx.pdppError(res, 409, "device_batch_conflict", (err as Error).message);
+          ctx.pdppError(
+            res,
+            409,
+            "device_batch_conflict",
+            "Device ingest batch identity conflicts with an existing batch"
+          );
           return;
         }
-        ctx.handleError(res, err);
+        const code = (err as { code?: unknown } | null)?.code;
+        if (
+          code === "connector_instance_busy" ||
+          code === "device_ingest_retryable" ||
+          code === "record_index_busy" ||
+          code === "semantic_work_busy" ||
+          code === "semantic_attempt_unavailable" ||
+          code === "transformer_work_busy"
+        ) {
+          res.setHeader("Retry-After", "1");
+          ctx.pdppError(
+            res,
+            503,
+            "device_ingest_retryable",
+            "Device ingest is temporarily unavailable; retry the same batch"
+          );
+          return;
+        }
+        if (code === "invalid_request") {
+          // These messages are authored by the device preflight boundary and
+          // contain no payload values. Unknown errors, including reservation
+          // and manifest/storage failures, must use the fixed retry envelope.
+          ctx.handleError(res, err);
+          return;
+        }
+        res.setHeader("Retry-After", "1");
+        ctx.pdppError(
+          res,
+          503,
+          "device_ingest_retryable",
+          "Device ingest is temporarily unavailable; retry the same batch"
+        );
         return;
       }
     }
@@ -1481,61 +1914,182 @@ async function processDeviceIngestBatch(
     sourceInstanceId: string;
     batchId: string;
     bodyHash: string;
+    batchSeq: number;
     connectorInstanceId: string;
     records: unknown[];
+    sourceConnectorMatches: boolean;
   }
 ): Promise<void> {
-  const { deviceId, connectorId, sourceInstanceId, batchId, bodyHash, connectorInstanceId, records } = params;
-  const existing = await ctx.deviceExporterStore.getBatchOutcome(deviceId, batchId);
-  if (existing) {
-    if (existing.bodyHash !== bodyHash) {
-      ctx.pdppError(
-        res,
-        409,
-        "device_batch_conflict",
-        `Device ingest batch '${batchId}' already exists with a different body hash`
-      );
-      return;
-    }
-    res.status(200).json({
-      object: "device_ingest_batch_result",
-      device_id: deviceId,
-      connector_instance_id: connectorInstanceId,
-      source_instance_id: sourceInstanceId,
-      batch_id: batchId,
-      body_hash: bodyHash,
-      status: "replayed",
-      accepted_record_count: existing.response?.accepted_record_count ?? records.length,
-      rejected_record_count: existing.response?.rejected_record_count ?? 0,
-    });
-    return;
-  }
-  const storageTarget = referenceLocalDeviceStorageTarget(ctx, connectorId, connectorInstanceId);
-  for (const record of records) {
-    await ctx.ingestRecord(storageTarget, record);
-  }
-  const response = {
-    object: "device_ingest_batch_result",
-    device_id: deviceId,
-    connector_instance_id: connectorInstanceId,
-    source_instance_id: sourceInstanceId,
-    batch_id: batchId,
-    body_hash: bodyHash,
-    status: "accepted",
-    accepted_record_count: records.length,
-    rejected_record_count: 0,
-  };
-  await ctx.deviceExporterStore.recordBatchOutcome({
+  const {
     deviceId,
+    connectorId,
+    sourceInstanceId,
     batchId,
     bodyHash,
-    sourceInstanceId,
-    status: "accepted",
-    httpStatus: 201,
-    response,
-    createdAt: new Date().toISOString(),
+    batchSeq,
+    connectorInstanceId,
+    records,
+    sourceConnectorMatches,
+  } = params;
+  const identity = { bodyHash, sourceInstanceId, connectorInstanceId, connectorId, batchSeq };
+  // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: this boundary keeps reservation, durable prefix, derived repair, and terminal response precedence visible.
+  await ctx.withConnectorInstanceWrite(connectorInstanceId, async (coordinatorOwnership) => {
+    maybeDeviceIngestStoreFault("before-get-batch-outcome");
+    const existing = await ctx.deviceExporterStore.getBatchOutcome(deviceId, batchId);
+    if (existing) {
+      if (!deviceBatchIdentityMatches(existing, identity)) {
+        ctx.pdppError(
+          res,
+          409,
+          "device_batch_conflict",
+          "Device ingest batch identity conflicts with an existing batch"
+        );
+        return;
+      }
+      if (existing.status === "accepted") {
+        res.status(existing.httpStatus ?? 201).json(existing.response ?? {});
+        return;
+      }
+    }
+
+    // New malformed candidates retain the historical 400, but an existing
+    // device/batch reservation owns conflict precedence.  Looking it up under
+    // the target fence first means a validly hashed same-batch request whose
+    // connector identity changes is a 409 with no new effects, rather than an
+    // unrelated pre-reservation validation error.
+    if (!sourceConnectorMatches) {
+      ctx.pdppError(res, 400, "invalid_request", "connector_id does not match source_instance_id", "connector_id");
+      return;
+    }
+
+    // Accepted replays returned above intentionally do not consult the current
+    // manifest or semantic backend. Every new/processing attempt does.
+    const attemptContext = await compileDeviceAttemptContext(ctx, connectorId, records);
+
+    maybeDeviceIngestStoreFault("before-ensure-processing-batch");
+    let reservation = await ctx.deviceExporterStore.ensureProcessingBatch({
+      deviceId,
+      batchId,
+      bodyHash,
+      sourceInstanceId,
+      connectorInstanceId,
+      connectorId,
+      batchSeq,
+      recordCount: records.length,
+      createdAt: new Date().toISOString(),
+      manifestFingerprint: attemptContext.manifestFingerprint,
+      semanticCapabilityIdentity: attemptContext.semanticCapabilityIdentity,
+    });
+    if (reservation.status === "accepted") {
+      res.status(reservation.httpStatus ?? 201).json(reservation.response ?? {});
+      return;
+    }
+    await maybeDeviceIngestPhaseFault("after-reservation");
+    // A retry can find a processing row from a prior manifest/backend. Keep its
+    // durable cursor intact, replace only frozen facts, and repair every final
+    // key below under the rebuilt attempt context.
+    if (
+      reservation.manifestFingerprint !== attemptContext.manifestFingerprint ||
+      reservation.semanticCapabilityIdentity !== attemptContext.semanticCapabilityIdentity
+    ) {
+      maybeDeviceIngestStoreFault("before-refresh-processing-attempt-context");
+      reservation = await ctx.deviceExporterStore.refreshProcessingAttemptContext({
+        deviceId,
+        batchId,
+        bodyHash,
+        sourceInstanceId,
+        connectorInstanceId,
+        connectorId,
+        batchSeq,
+        manifestFingerprint: attemptContext.manifestFingerprint,
+        semanticCapabilityIdentity: attemptContext.semanticCapabilityIdentity,
+      });
+    }
+    try {
+      const storageTarget = referenceLocalDeviceStorageTarget(ctx, connectorId, connectorInstanceId);
+      const attemptDeadline = performance.now() + batchAttemptDeadlineMs();
+      const start = reservation.durablePrefixCount ?? 0;
+      for (let inputIndex = start; inputIndex < records.length; inputIndex += 1) {
+        const record = records[inputIndex];
+        assertBatchAttemptBefore(attemptDeadline);
+        await ctx.ingestRecord(storageTarget, record, {
+          deferIndexes: true,
+          deviceReservation: {
+            deviceId,
+            batchId,
+            bodyHash,
+            sourceInstanceId,
+            connectorInstanceId,
+            connectorId,
+            batchSeq,
+            inputIndex,
+          },
+          coordinatorOwnership,
+          attemptContext,
+        });
+        await maybeDeviceIngestPhaseFault("after-durable-record", inputIndex);
+        assertBatchAttemptBefore(attemptDeadline);
+      }
+      await maybeDeviceIngestPhaseFault("after-durable-phase");
+
+      const finalPlan = finalDeviceRecordPlan(records, connectorInstanceId);
+      assertBatchAttemptBefore(attemptDeadline);
+      const authoritativeFinalPlan = await ctx.prepareDeviceFinalRecords(
+        storageTarget,
+        finalPlan,
+        attemptContext,
+        start,
+        coordinatorOwnership
+      );
+      assertBatchAttemptBefore(attemptDeadline);
+      await mapWithConcurrency(authoritativeFinalPlan, finalIndexPlanConcurrency(), async ({ record, inputIndex }) => {
+        assertBatchAttemptBefore(attemptDeadline);
+        await ctx.maintainRecordIndexes(storageTarget, record, {
+          attemptContext,
+          deviceFinalInputIndex: inputIndex,
+        });
+        // `mapWithConcurrency` waits for every started operation before it
+        // rethrows the lowest-index error. This postcondition therefore never
+        // releases the batch/instance fence around still-live child compute.
+        assertBatchAttemptBefore(attemptDeadline);
+      });
+      assertBatchAttemptBefore(attemptDeadline);
+      const response = {
+        object: "device_ingest_batch_result",
+        device_id: deviceId,
+        connector_instance_id: connectorInstanceId,
+        source_instance_id: sourceInstanceId,
+        batch_id: batchId,
+        body_hash: bodyHash,
+        status: "accepted",
+        accepted_record_count: records.length,
+        rejected_record_count: 0,
+      };
+      maybeDeviceIngestStoreFault("before-complete-processing-batch");
+      await ctx.deviceExporterStore.completeProcessingBatch({
+        deviceId,
+        batchId,
+        bodyHash,
+        sourceInstanceId,
+        connectorInstanceId,
+        connectorId,
+        batchSeq,
+        httpStatus: 201,
+        response,
+        acceptedAt: new Date().toISOString(),
+        manifestFingerprint: attemptContext.manifestFingerprint,
+        semanticCapabilityIdentity: attemptContext.semanticCapabilityIdentity,
+        getCurrentSemanticCapabilityIdentity: () => ctx.getSemanticCapabilityIdentity(),
+      });
+      await maybeDeviceIngestPhaseFault("after-accepted-commit");
+      res.status(201).json(response);
+    } catch {
+      // Once a processing reservation exists, no storage/index/model/SQL
+      // diagnostic is safe to expose to a collector. The reservation remains
+      // sticky and the fixed retry envelope lets the next attempt resume it.
+      throw safeDeviceIngestAttemptError();
+    }
   });
-  res.status(201).json(response);
 }
 
 // GET /_ref/device-exporters/:deviceId/source-instances/:sourceInstanceId/state

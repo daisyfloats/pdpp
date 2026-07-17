@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
@@ -47,6 +48,20 @@ import { startServer } from '../server/index.js';
 
 const PROTOCOL_HEADERS = { 'X-PDPP-Collector-Protocol': COLLECTOR_PROTOCOL_VERSION };
 const PROOF_RECORDS_FIXTURE = new URL('./fixtures/amazon-browser-collector-proof-records.json', import.meta.url);
+
+function canonicalValue(value) {
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(canonicalValue);
+  const out = {};
+  for (const key of Object.keys(value).sort()) {
+    if (value[key] !== undefined) out[key] = canonicalValue(value[key]);
+  }
+  return out;
+}
+
+function bodyHash(records) {
+  return createHash('sha256').update(JSON.stringify(canonicalValue(records))).digest('hex');
+}
 
 async function closeServer(server) {
   server.asServer.closeAllConnections();
@@ -164,7 +179,7 @@ test('browser_collector enrollment + device-exporter ingest persists parser-deri
       {
         batch_id: 'amazon-proof-batch-1',
         batch_seq: 0,
-        body_hash: 'amazon-proof-batch-1-hash',
+        body_hash: bodyHash(records),
         connector_id: device.connector_id,
         device_id: device.device_id,
         source_instance_id: device.source_instance_id,
@@ -213,14 +228,14 @@ test('browser_collector enrollment + device-exporter ingest persists parser-deri
     assert.ok(allRecordJson.includes('[REDACTED_NAME]') || allRecordJson.includes('[REDACTED_ADDRESS]'),
       'scrubbed redaction markers must survive into stored records');
 
-    // 6) Idempotent replay (the real collector retries batches) returns
-    //    `replayed`, not a duplicate persist.
+    // 6) Idempotent replay (the real collector retries batches) returns the
+    //    stored accepted terminal response, not a duplicate persist.
     const replay = await postJson(
       `${asUrl}/_ref/device-exporters/${encodeURIComponent(device.device_id)}/ingest-batches`,
       {
         batch_id: 'amazon-proof-batch-1',
         batch_seq: 0,
-        body_hash: 'amazon-proof-batch-1-hash',
+        body_hash: bodyHash(records),
         connector_id: device.connector_id,
         device_id: device.device_id,
         source_instance_id: device.source_instance_id,
@@ -228,8 +243,8 @@ test('browser_collector enrollment + device-exporter ingest persists parser-deri
       },
       authHeaders(device.device_token),
     );
-    assert.equal(replay.status, 200, JSON.stringify(replay.body));
-    assert.equal(replay.body.status, 'replayed');
+    assert.equal(replay.status, 201, JSON.stringify(replay.body));
+    assert.equal(replay.body.status, 'accepted');
 
     const afterReplay = db
       .prepare(
@@ -257,7 +272,7 @@ test('a second Amazon browser_collector account ingests in its own isolated name
         {
           batch_id: batchId,
           batch_seq: 0,
-          body_hash: `${batchId}-hash`,
+          body_hash: bodyHash(records),
           connector_id: device.connector_id,
           device_id: device.device_id,
           source_instance_id: device.source_instance_id,

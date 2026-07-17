@@ -75,6 +75,7 @@ import {
   postgresListDatasetTopConnectorCandidates,
   postgresListStreams,
   postgresQueryRecords,
+  postgresPrepareDeviceFinalRecords,
 } from './postgres-records.js';
 import { isPostgresStorageBackend, postgresQuery } from './postgres-storage.js';
 import { createStorageBackend } from './storage-backend.ts';
@@ -120,6 +121,8 @@ import {
   resolveRequestBindings,
 } from './connection-identity.js';
 import { mapWithConcurrency } from './concurrency.ts';
+import { advanceSqliteDeviceIngestPrefix } from './stores/device-exporter-store.ts';
+import { withConnectorInstanceWrite } from './connector-instance-write-coordinator.ts';
 import {
   SAFE_JSON_FIELD,
   assertSafeJsonField,
@@ -134,6 +137,97 @@ import {
 export { resolveRecordIdentityForBinding };
 
 const FAN_IN_READ_CONCURRENCY = 8;
+const DEFAULT_INDEX_WORK_LIMIT = 4;
+const DEFAULT_INDEX_WORK_QUEUE_LIMIT = 32;
+const DEFAULT_INDEX_WORK_ACQUIRE_DEADLINE_MS = 30_000;
+
+export class RecordIndexAdmissionError extends Error {
+  constructor() {
+    super('record index work is saturated');
+    this.name = 'RecordIndexAdmissionError';
+    this.code = 'record_index_busy';
+  }
+}
+
+let activeIndexWork = 0;
+const indexWorkWaiters = [];
+
+function configuredIndexWorkLimit() {
+  const parsed = Number.parseInt(process.env.PDPP_INGEST_INDEX_WORK_LIMIT || '', 10);
+  return Number.isInteger(parsed) && parsed > 0 ? Math.min(parsed, 8) : DEFAULT_INDEX_WORK_LIMIT;
+}
+
+function configuredIndexWorkQueueLimit() {
+  const parsed = Number.parseInt(process.env.PDPP_INGEST_INDEX_WORK_QUEUE_LIMIT || '', 10);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : DEFAULT_INDEX_WORK_QUEUE_LIMIT;
+}
+
+function configuredIndexWorkAcquireDeadlineMs() {
+  const parsed = Number.parseInt(process.env.PDPP_INGEST_INDEX_WORK_ACQUIRE_DEADLINE_MS || '', 10);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : DEFAULT_INDEX_WORK_ACQUIRE_DEADLINE_MS;
+}
+
+function removeIndexWorkWaiter(waiter) {
+  const index = indexWorkWaiters.indexOf(waiter);
+  if (index >= 0) {
+    indexWorkWaiters.splice(index, 1);
+  }
+}
+
+async function acquireIndexWork() {
+  if (activeIndexWork < configuredIndexWorkLimit() && indexWorkWaiters.length === 0) {
+    activeIndexWork += 1;
+    return;
+  }
+  if (indexWorkWaiters.length >= configuredIndexWorkQueueLimit()) {
+    throw new RecordIndexAdmissionError();
+  }
+  await new Promise((resolve, reject) => {
+    const waiter = {
+      settled: false,
+      resolve: () => {
+        if (waiter.settled) return;
+        waiter.settled = true;
+        clearTimeout(waiter.timer);
+        resolve();
+      },
+      timer: setTimeout(() => {
+        if (waiter.settled) return;
+        waiter.settled = true;
+        removeIndexWorkWaiter(waiter);
+        reject(new RecordIndexAdmissionError());
+      }, configuredIndexWorkAcquireDeadlineMs()),
+    };
+    indexWorkWaiters.push(waiter);
+  });
+}
+
+function releaseIndexWork() {
+  while (indexWorkWaiters.length > 0) {
+    const next = indexWorkWaiters.shift();
+    if (!next || next.settled) continue;
+    next.resolve();
+    return;
+  }
+  activeIndexWork = Math.max(0, activeIndexWork - 1);
+}
+
+async function withIndexWork(operation) {
+  await acquireIndexWork();
+  try {
+    return await operation();
+  } finally {
+    releaseIndexWork();
+  }
+}
+
+export function recordIndexWorkStatsForTests() {
+  return { active: activeIndexWork, queued: indexWorkWaiters.length };
+}
+
+export function withRecordIndexWorkForTests(operation) {
+  return withIndexWork(operation);
+}
 
 function fanInReadConcurrency(opts) {
   const requested = Number(opts?.concurrency);
@@ -225,6 +319,8 @@ export function decodeKey(keyStr) {
 // each test pins the path it actually exercises.
 let ingestFaultHook = null;
 let deleteFaultHook = null;
+let recordIndexFaultHook = null;
+let sqliteRecordSortBackfillPhaseHook = null;
 
 export function __setIngestFaultHookForTest(hook) {
   ingestFaultHook = typeof hook === 'function' ? hook : null;
@@ -234,12 +330,33 @@ export function __setDeleteFaultHookForTest(hook) {
   deleteFaultHook = typeof hook === 'function' ? hook : null;
 }
 
+// Test-only fault seam for the post-commit derived phases. It is deliberately
+// independent from the durable transaction hook above: a derived failure must
+// leave the authoritative row and device reservation cursor available to
+// repair on the same-identity retry.
+export function __setRecordIndexFaultHookForTest(hook) {
+  recordIndexFaultHook = typeof hook === 'function' ? hook : null;
+}
+
+/** Test-only seam for deterministic manifest registration ordering. */
+export function __setSqliteRecordSortBackfillPhaseHookForTest(hook) {
+  sqliteRecordSortBackfillPhaseHook = typeof hook === 'function' ? hook : null;
+}
+
+async function maybeSqliteRecordSortBackfillPhaseForTest(point, context) {
+  await sqliteRecordSortBackfillPhaseHook?.(point, context);
+}
+
 function maybeFault(point, ctx) {
   if (ingestFaultHook) ingestFaultHook(point, ctx);
 }
 
 function maybeDeleteFault(point, ctx) {
   if (deleteFaultHook) deleteFaultHook(point, ctx);
+}
+
+function maybeRecordIndexFault(point, ctx) {
+  if (recordIndexFaultHook) recordIndexFaultHook(point, ctx);
 }
 
 /**
@@ -263,14 +380,27 @@ function maybeDeleteFault(point, ctx) {
  * Spec: openspec/changes/harden-record-version-allocation-atomicity/specs/
  *       reference-implementation-architecture/spec.md
  */
-export async function ingestRecord(storageTarget, record) {
+export async function ingestRecord(storageTarget, record, options = {}) {
+  const coordinationConnectorId = resolveStorageConnectorId(storageTarget);
+  const coordinationInstanceId = resolveStorageConnectorInstanceId(storageTarget, coordinationConnectorId);
+  return withConnectorInstanceWrite(
+    coordinationInstanceId,
+    (coordinatorOwnership) => ingestRecordWithinCoordinator(
+      storageTarget,
+      record,
+      { ...options, coordinatorOwnership },
+    ),
+    options.coordinatorOwnership,
+  );
+}
+
+async function ingestRecordWithinCoordinator(storageTarget, record, options) {
   if (isPostgresStorageBackend()) {
-    const outcome = await postgresIngestRecord(storageTarget, record);
+    const connectorId = resolveStorageConnectorId(storageTarget);
+    const connectorInstanceId = resolveStorageConnectorInstanceId(storageTarget, connectorId);
+    const outcome = await postgresIngestRecord(storageTarget, record, options);
     if (outcome.changed) {
-      const connectorId = resolveStorageConnectorId(storageTarget);
-      const connectorInstanceId = resolveStorageConnectorInstanceId(storageTarget, connectorId);
-      const { stream, key, data, op = 'upsert' } = record;
-      const recordKey = encodeKey(key);
+      const { stream } = record;
       if (outcome.retainedSizeDelta) {
         await applyRetainedSizeRecordDelta(outcome.retainedSizeDelta);
       } else {
@@ -285,13 +415,17 @@ export async function ingestRecord(storageTarget, record) {
         connectorInstanceId,
         reason: 'record ingest changed connection count/stream evidence',
       });
-      if (op === 'delete') {
-        await lexicalIndexDelete({ connectorId, connectorInstanceId, stream, recordKey });
-        await semanticIndexDelete({ connectorId, connectorInstanceId, stream, recordKey });
-      } else {
-        await lexicalIndexUpsert({ connectorId, connectorInstanceId, stream, recordKey, data });
-        await semanticIndexUpsert({ connectorId, connectorInstanceId, stream, recordKey, data });
+      if (!options.deferIndexes) {
+        await maintainRecordIndexes(storageTarget, record, { attemptContext: options.attemptContext });
       }
+      __invokeClientEventEnqueueHook({
+        connectorId,
+        connectorInstanceId,
+        connectionId: connectorInstanceId,
+        stream,
+        version: outcome.version ?? null,
+        emittedAt: record.emitted_at ?? nowIso(),
+      });
     }
     return outcome;
   }
@@ -309,7 +443,12 @@ export async function ingestRecord(storageTarget, record) {
   // (e.g. ["account_id", "txn_id"]), not just `data.id`. When the manifest is
   // unavailable we fall back to the legacy `data.id` check so identity is never
   // silently unvalidated for the common `["id"]` case.
-  validateRecordIdentity({ connectorId, stream, key, data });
+  const attemptStreamFacts = options.attemptContext?.streams?.[stream] ?? null;
+  if (options.attemptContext) {
+    assertRecordIdentity(attemptStreamFacts?.primaryKey ?? [], key, data);
+  } else {
+    validateRecordIdentity({ connectorId, stream, key, data });
+  }
 
   const effectiveEmittedAt = emitted_at || nowIso();
   // SEMANTIC time (when the thing happened) for the Explore merged-timeline sort.
@@ -319,19 +458,25 @@ export async function ingestRecord(storageTarget, record) {
   // a simpler, branch-free bind below — the delete path does not write it.
   const semanticTime = op === 'delete'
     ? effectiveEmittedAt
-    : computeIngestSemanticTime(connectorId, stream, data, effectiveEmittedAt);
+    : computeIngestSemanticTime(connectorId, stream, data, effectiveEmittedAt, attemptStreamFacts);
   const changeHistoryLimit = getChangeHistoryLimit();
 
   // Durable mutation unit: returns the operation outcome so derived index
   // maintenance can run *after* the commit succeeds.
   const outcome = writeTransaction(() => {
+    const finishDurableOutcome = (value) => {
+      if (options.deviceReservation) {
+        advanceSqliteDeviceIngestPrefix(options.deviceReservation, options.deviceReservation.inputIndex);
+      }
+      return value;
+    };
     const current = getOne(
       referenceQueries.recordsIngestGetCurrentRecordState,
       [connectorInstanceId, stream, recordKey],
     );
 
     if (op === 'delete' && (!current || current.deleted)) {
-      return { kind: 'noop' };
+      return finishDurableOutcome({ kind: 'noop' });
     }
 
     // Self-heal of an unanchored current row. An unchanged reingest is
@@ -365,7 +510,20 @@ export async function ingestRecord(storageTarget, record) {
       // Anchor present → genuine no-op. Anchor missing → fall through to
       // the changed-write path below to re-anchor the current row.
       if (anchor) {
-        return { kind: 'noop' };
+        // A processing retry may have refreshed its frozen manifest facts
+        // before reaching a suffix record that is already byte-identical to
+        // the current row.  The no-op must still repair manifest-derived
+        // durable state in the same transaction as its prefix advance;
+        // otherwise the batch could be accepted with stale semantic ordering.
+        if (options.attemptContext) {
+          exec(referenceQueries.recordsIngestRepairCurrentDerivedFacts, [
+            semanticTime,
+            connectorInstanceId,
+            stream,
+            recordKey,
+          ]);
+        }
+        return finishDurableOutcome({ kind: 'noop' });
       }
     }
     const selfHeal = Boolean(wouldBeUnchangedUpsert);
@@ -421,7 +579,9 @@ export async function ingestRecord(storageTarget, record) {
       connectorId,
       stream,
       emittedAt: effectiveEmittedAt,
-      consentTimeField: getManifestConsentTimeField(connectorId, stream),
+      consentTimeField: options.attemptContext
+        ? attemptStreamFacts?.consentTimeField ?? null
+        : getManifestConsentTimeField(connectorId, stream),
       recordCountDelta: sharedRecordCountDelta,
       recordJsonBytesDelta: sharedRecordJsonBytesDelta,
       recordChangesJsonBytesDelta: insertedChangeJsonBytes - prunedBytesForDelta,
@@ -443,7 +603,7 @@ export async function ingestRecord(storageTarget, record) {
       recordHistoryCountDelta: 1 - prunedRowsForDelta,
     });
 
-    return { kind: 'changed', op, version: nextVersion, selfHeal };
+    return finishDurableOutcome({ kind: 'changed', op, version: nextVersion, selfHeal });
   });
 
   if (outcome.kind === 'noop') {
@@ -453,12 +613,8 @@ export async function ingestRecord(storageTarget, record) {
   // Derived index maintenance runs after the durable commit. Failures here
   // are not allowed to retroactively roll back the durable record mutation;
   // recovery is the search-index drift detector's job.
-  if (outcome.op === 'delete') {
-    await lexicalIndexDelete({ connectorId, connectorInstanceId, stream, recordKey });
-    await semanticIndexDelete({ connectorId, connectorInstanceId, stream, recordKey });
-  } else {
-    await lexicalIndexUpsert({ connectorId, connectorInstanceId, stream, recordKey, data });
-    await semanticIndexUpsert({ connectorId, connectorInstanceId, stream, recordKey, data });
+  if (!options.deferIndexes) {
+    await maintainRecordIndexes(storageTarget, record, { attemptContext: options.attemptContext });
   }
 
   // Colocated with the retained-size delta applied in the committed
@@ -488,9 +644,176 @@ export async function ingestRecord(storageTarget, record) {
   // re-appended at a new version. It is purely additive — existing callers
   // key off `changed` / `accepted` — and lets operators/tests distinguish a
   // re-anchor from an ordinary content change.
-  const result = { accepted: true, changed: true };
+  const result = {
+    accepted: true,
+    changed: true,
+  };
   if (outcome.selfHeal) result.self_healed = true;
   return result;
+}
+
+/**
+ * Repair lexical and semantic derived state for an already committed record.
+ * This is deliberately version-free; callers holding an instance fence may
+ * invoke it after a committed durable phase or to repair a no-op replay.
+ */
+export async function maintainRecordIndexes(storageTarget, record, options = {}) {
+  return withIndexWork(() => maintainRecordIndexesWithinPermit(storageTarget, record, options));
+}
+
+/**
+ * Resolve the final collapsed keys from the authoritative current projection
+ * before repairing derived state. A processing retry can reacquire the
+ * instance fence after another writer changed the same key; using the batch's
+ * old payload here would make a successful retry regress search state while
+ * leaving the durable row newer.
+ *
+ * This seam also repairs manifest-derived durable facts without allocating a
+ * version or emitting a record-change notification. The caller normally
+ * already owns the instance fence; the reentrant ownership argument keeps the
+ * helper safe for direct callers as well.
+ */
+export async function prepareDeviceFinalRecords(
+  storageTarget,
+  plan,
+  attemptContext,
+  durablePrefixCount = 0,
+  coordinatorOwnership = null,
+) {
+  const connectorId = resolveStorageConnectorId(storageTarget);
+  const connectorInstanceId = resolveStorageConnectorInstanceId(storageTarget, connectorId);
+  return withConnectorInstanceWrite(
+    connectorInstanceId,
+    () => prepareDeviceFinalRecordsWithinCoordinator(storageTarget, plan, attemptContext, durablePrefixCount),
+    coordinatorOwnership,
+  );
+}
+
+function authoritativeFinalRecord(entry, current) {
+  const input = entry.record;
+  if (!current || current.deleted) {
+    return {
+      ...entry,
+      record: { ...input, data: {}, op: 'delete' },
+    };
+  }
+  let data = current.record_json;
+  if (typeof data === 'string') {
+    data = JSON.parse(data);
+  }
+  return {
+    ...entry,
+    record: {
+      ...input,
+      data,
+      emitted_at: current.emitted_at ?? input.emitted_at,
+      op: 'upsert',
+    },
+  };
+}
+
+async function prepareDeviceFinalRecordsWithinCoordinator(storageTarget, plan, attemptContext, durablePrefixCount) {
+  // finalDeviceRecordPlan owns duplicate-key collapse. Fresh keys whose last
+  // input index is in the just-replayed durable suffix are authoritative by
+  // construction; only skipped final keys need a reread after another writer
+  // could have changed the row between attempts.
+  const skipped = plan.filter((entry) => entry.inputIndex < durablePrefixCount);
+  if (skipped.length === 0) return [...plan];
+  if (isPostgresStorageBackend()) {
+    const repaired = await postgresPrepareDeviceFinalRecords(storageTarget, skipped, attemptContext);
+    const repairedByIndex = new Map(repaired.map((entry) => [entry.inputIndex, entry]));
+    return plan.map((entry) => repairedByIndex.get(entry.inputIndex) ?? entry);
+  }
+
+  const connectorId = resolveStorageConnectorId(storageTarget);
+  const connectorInstanceId = resolveStorageConnectorInstanceId(storageTarget, connectorId);
+  return writeTransaction(() => {
+    const repairedByIndex = new Map();
+    for (const entry of skipped) {
+      const input = entry.record;
+      const recordKey = encodeKey(input.key);
+      const current = getOne(
+        referenceQueries.recordsIngestGetCurrentRecordState,
+        [connectorInstanceId, input.stream, recordKey],
+      );
+      const resolved = authoritativeFinalRecord(entry, current);
+      if (current && !current.deleted) {
+        const facts = attemptContext?.streams?.[input.stream] ?? null;
+        const semanticTime = computeIngestSemanticTime(
+          connectorId,
+          input.stream,
+          resolved.record.data,
+          current.emitted_at ?? input.emitted_at ?? nowIso(),
+          facts,
+        );
+        exec(referenceQueries.recordsIngestRepairCurrentDerivedFacts, [
+          semanticTime,
+          connectorInstanceId,
+          input.stream,
+          recordKey,
+        ]);
+      }
+      repairedByIndex.set(entry.inputIndex, resolved);
+    }
+    return plan.map((entry) => repairedByIndex.get(entry.inputIndex) ?? entry);
+  });
+}
+
+async function maintainRecordIndexesWithinPermit(storageTarget, record, options) {
+  const connectorId = resolveStorageConnectorId(storageTarget);
+  const connectorInstanceId = resolveStorageConnectorInstanceId(storageTarget, connectorId);
+  const { stream, key, data, op = 'upsert' } = record;
+  const recordKey = encodeKey(key);
+  if (op === 'delete') {
+    await lexicalIndexDelete({ connectorId, connectorInstanceId, stream, recordKey });
+    maybeRecordIndexFault('after-lexical-index', {
+      connectorId,
+      connectorInstanceId,
+      stream,
+      recordKey,
+      finalInputIndex: options.deviceFinalInputIndex ?? null,
+    });
+    await semanticIndexDelete({ connectorId, connectorInstanceId, stream, recordKey });
+    maybeRecordIndexFault('after-semantic-index', {
+      connectorId,
+      connectorInstanceId,
+      stream,
+      recordKey,
+      finalInputIndex: options.deviceFinalInputIndex ?? null,
+    });
+    return;
+  }
+  const attemptFacts = options.attemptContext?.streams?.[stream] ?? null;
+  await lexicalIndexUpsert({
+    connectorId,
+    connectorInstanceId,
+    stream,
+    recordKey,
+    data,
+    declaredFields: options.attemptContext ? attemptFacts?.lexicalFields ?? [] : undefined,
+  });
+  maybeRecordIndexFault('after-lexical-index', {
+    connectorId,
+    connectorInstanceId,
+    stream,
+    recordKey,
+    finalInputIndex: options.deviceFinalInputIndex ?? null,
+  });
+  await semanticIndexUpsert({
+    connectorId,
+    connectorInstanceId,
+    stream,
+    recordKey,
+    data,
+    declaredFields: options.attemptContext ? attemptFacts?.semanticFields ?? [] : undefined,
+  });
+  maybeRecordIndexFault('after-semantic-index', {
+    connectorId,
+    connectorInstanceId,
+    stream,
+    recordKey,
+    finalInputIndex: options.deviceFinalInputIndex ?? null,
+  });
 }
 
 /**
@@ -2977,7 +3300,17 @@ export async function getRecordFieldWindow(
  * Spec: openspec/changes/harden-record-version-allocation-atomicity/specs/
  *       reference-implementation-architecture/spec.md
  */
-export async function deleteRecord(storageTarget, stream, recordId) {
+export async function deleteRecord(storageTarget, stream, recordId, coordinatorOwnership = null) {
+  const coordinationConnectorId = resolveStorageConnectorId(storageTarget);
+  const coordinationInstanceId = resolveStorageConnectorInstanceId(storageTarget, coordinationConnectorId);
+  return withConnectorInstanceWrite(
+    coordinationInstanceId,
+    () => deleteRecordWithinCoordinator(storageTarget, stream, recordId),
+    coordinatorOwnership,
+  );
+}
+
+async function deleteRecordWithinCoordinator(storageTarget, stream, recordId) {
   if (isPostgresStorageBackend()) {
     const outcome = await postgresDeleteRecord(storageTarget, stream, recordId);
     if (outcome.changed) {
@@ -3118,7 +3451,17 @@ export async function listAllStreams(storageTarget) {
 /**
  * Delete all records for a connector+stream (owner-authenticated reference reset use)
  */
-export async function deleteAllRecords(storageTarget, stream) {
+export async function deleteAllRecords(storageTarget, stream, coordinatorOwnership = null) {
+  const coordinationConnectorId = resolveStorageConnectorId(storageTarget);
+  const coordinationInstanceId = resolveStorageConnectorInstanceId(storageTarget, coordinationConnectorId);
+  return withConnectorInstanceWrite(
+    coordinationInstanceId,
+    () => deleteAllRecordsWithinCoordinator(storageTarget, stream),
+    coordinatorOwnership,
+  );
+}
+
+async function deleteAllRecordsWithinCoordinator(storageTarget, stream) {
   if (isPostgresStorageBackend()) {
     const deletedRecordCount = await postgresDeleteAllRecords(storageTarget, stream);
     const connectorId = resolveStorageConnectorId(storageTarget);
@@ -3187,45 +3530,44 @@ export async function deleteAllRecordsForConnector(connectorId) {
   if (isPostgresStorageBackend()) {
     return postgresDeleteAllRecordsForConnector(storageConnectorId);
   }
-  // REVIEWED-BOUNDED: rows are one per distinct (connector instance, stream)
-  // pair a connector type has produced. Manifest stream counts are bounded by
-  // the registry cap; instance cardinality is the connector-instance registry's
-  // configured connection set, not record-table cardinality.
+  // Take exactly one instance fence at a time in stable id order.  The former
+  // connector-wide transaction bypassed sibling instance coordination; this
+  // keeps each instance's durable + derived teardown indivisible with respect
+  // to direct/device writers without holding a lock for a second instance.
   const namespaceRows = allowUnboundedReadAcknowledged(
     referenceQueries.recordsDeleteListInstanceStreamsByConnector,
     [storageConnectorId],
   );
-  const countRow = getOne(
-    referenceQueries.recordsDeleteCountRecordsByConnector,
-    [storageConnectorId],
-  );
+  const countRow = getOne(referenceQueries.recordsDeleteCountRecordsByConnector, [storageConnectorId]);
   const deletedCount = countRow?.count || 0;
   const streams = Array.from(new Set(namespaceRows.map((row) => row.stream)));
-
-  writeTransaction(() => {
-    for (const row of namespaceRows) {
-      const connectorInstanceId = row.connector_instance_id;
-      const stream = row.stream;
-      exec(referenceQueries.recordsDeleteDeleteRecordsByStream, [connectorInstanceId, stream]);
-      exec(referenceQueries.recordsDeleteDeleteRecordChangesByStream, [connectorInstanceId, stream]);
-      exec(referenceQueries.recordsDeleteDeleteVersionCounterByStream, [connectorInstanceId, stream]);
-      exec(referenceQueries.recordsDeleteDeleteBlobBindingsByStream, [connectorInstanceId, stream]);
-    }
-  });
+  const streamsByInstance = new Map();
   for (const row of namespaceRows) {
-    const connectorInstanceId = row.connector_instance_id;
-    const stream = row.stream;
-    await markRetainedSizeStreamDirty({ connectorInstanceId, stream });
-    // Each (instance, stream) pair this connector produced had its count/stream
-    // evidence dropped. The instance id is known per row here, so the
-    // connector-summary read model is marked scoped per instance rather than via
-    // a full-table sweep. Best-effort; a no-op until the read model is warmed.
-    await markConnectorSummaryEvidenceDirty({
-      connectorInstanceId,
-      reason: 'bulk connector record delete changed connection count/stream evidence',
+    const entries = streamsByInstance.get(row.connector_instance_id) ?? [];
+    entries.push(row.stream);
+    streamsByInstance.set(row.connector_instance_id, entries);
+  }
+  for (const connectorInstanceId of [...streamsByInstance.keys()].sort()) {
+    await withConnectorInstanceWrite(connectorInstanceId, async () => {
+      const instanceStreams = streamsByInstance.get(connectorInstanceId);
+      writeTransaction(() => {
+        for (const stream of instanceStreams) {
+          exec(referenceQueries.recordsDeleteDeleteRecordsByStream, [connectorInstanceId, stream]);
+          exec(referenceQueries.recordsDeleteDeleteRecordChangesByStream, [connectorInstanceId, stream]);
+          exec(referenceQueries.recordsDeleteDeleteVersionCounterByStream, [connectorInstanceId, stream]);
+          exec(referenceQueries.recordsDeleteDeleteBlobBindingsByStream, [connectorInstanceId, stream]);
+        }
+      });
+      for (const stream of instanceStreams) {
+        await markRetainedSizeStreamDirty({ connectorInstanceId, stream });
+        await markConnectorSummaryEvidenceDirty({
+          connectorInstanceId,
+          reason: 'bulk connector record delete changed connection count/stream evidence',
+        });
+        await lexicalIndexDeleteByConnectorStream({ connectorId: storageConnectorId, connectorInstanceId, stream });
+        await semanticIndexDeleteByConnectorStream({ connectorId: storageConnectorId, connectorInstanceId, stream });
+      }
     });
-    await lexicalIndexDeleteByConnectorStream({ connectorId: storageConnectorId, connectorInstanceId, stream });
-    await semanticIndexDeleteByConnectorStream({ connectorId: storageConnectorId, connectorInstanceId, stream });
   }
   if (deletedCount > 0) {
     markDatasetSummaryProjectionStale('bulk connector record delete bypassed exact dataset summary projection deltas');
@@ -3275,31 +3617,26 @@ async function postgresDeleteAllRecordsForConnector(connectorId) {
   );
   const deletedCount = Number(countResult.rows[0]?.count || 0);
 
+  const streamsByInstance = new Map();
   for (const row of namespaceRows) {
-    const connectorInstanceId = row.connector_instance_id;
-    const stream = row.stream;
-    const storageTarget = { connector_id: connectorId, connector_instance_id: connectorInstanceId };
-    // Per-stream tail: records, record_changes, version_counter, and the
-    // lexical/semantic search tables for the (instance, stream) pair. The
-    // shared helper runs atomically inside withPostgresTransaction.
-    await postgresDeleteAllRecords(storageTarget, stream);
-    // blob_bindings is the connector-wide extra that the per-stream owner
-    // reset does not touch (mirrors the SQLite per-connector path's fourth
-    // delete vs. the SQLite per-stream path's three).
-    await postgresQuery(
-      `DELETE FROM blob_bindings WHERE connector_instance_id = $1 AND stream = $2`,
-      [connectorInstanceId, stream],
-    );
-    await markRetainedSizeStreamDirty({ connectorInstanceId, stream });
-    // The lexical/semantic index helpers already branch on
-    // isPostgresStorageBackend() internally and clear the postgres
-    // lexical_search_* / semantic_search_* tables for the (instance, stream)
-    // pair, matching the SQLite path's index teardown. This second call is
-    // a no-op against the rows postgresDeleteAllRecords already cleared, but
-    // it keeps the connector-wide path's shape identical to the SQLite arm
-    // and lets the search helpers own any future backend-specific cleanup.
-    await lexicalIndexDeleteByConnectorStream({ connectorId, connectorInstanceId, stream });
-    await semanticIndexDeleteByConnectorStream({ connectorId, connectorInstanceId, stream });
+    const entries = streamsByInstance.get(row.connector_instance_id) ?? [];
+    entries.push(row.stream);
+    streamsByInstance.set(row.connector_instance_id, entries);
+  }
+  for (const connectorInstanceId of [...streamsByInstance.keys()].sort()) {
+    await withConnectorInstanceWrite(connectorInstanceId, async () => {
+      const storageTarget = { connector_id: connectorId, connector_instance_id: connectorInstanceId };
+      for (const stream of streamsByInstance.get(connectorInstanceId)) {
+        await postgresDeleteAllRecords(storageTarget, stream);
+        await postgresQuery(
+          `DELETE FROM blob_bindings WHERE connector_instance_id = $1 AND stream = $2`,
+          [connectorInstanceId, stream],
+        );
+        await markRetainedSizeStreamDirty({ connectorInstanceId, stream });
+        await lexicalIndexDeleteByConnectorStream({ connectorId, connectorInstanceId, stream });
+        await semanticIndexDeleteByConnectorStream({ connectorId, connectorInstanceId, stream });
+      }
+    });
   }
 
   if (deletedCount > 0) {
@@ -4688,8 +5025,15 @@ function coerceSemanticTimeValue(value) {
 // declared or the value is missing/unparseable — so semantic_time is never
 // empty and the merged-timeline sort degrades gracefully to ingest order. Loads
 // the manifest via the same query getManifestConsentTimeField uses.
-function computeIngestSemanticTime(connectorId, streamName, data, effectiveEmittedAt) {
+function computeIngestSemanticTime(connectorId, streamName, data, effectiveEmittedAt, attemptStreamFacts = null) {
   if (!data || typeof data !== 'object') return effectiveEmittedAt;
+  if (attemptStreamFacts) {
+    for (const field of [attemptStreamFacts.consentTimeField, attemptStreamFacts.cursorField]) {
+      const coerced = typeof field === 'string' ? coerceSemanticTimeValue(data[field]) : null;
+      if (coerced) return coerced;
+    }
+    return effectiveEmittedAt;
+  }
   const row = getOne(referenceQueries.authConnectorsGetManifestById, [connectorId]);
   if (!row?.manifest) return effectiveEmittedAt;
   let manifest;
@@ -4715,6 +5059,74 @@ function computeIngestSemanticTime(connectorId, streamName, data, effectiveEmitt
     if (coerced) return coerced;
   }
   return effectiveEmittedAt;
+}
+
+// Registration changes can alter the manifest-derived sort facts of already
+// accepted SQLite rows. SQLite deliberately stores only semantic_time (cursor
+// and primary-key positions are derived from canonical record JSON at read
+// time), so repair that persisted fact under the same instance fence used by
+// every writer. This is version-free: a manifest evolution must not append a
+// record change or emit a client notification.
+export async function backfillSqliteRecordSemanticTimesForManifest(manifest) {
+  const connectorId = canonicalConnectorKey(manifest?.connector_key || manifest?.connector_id)
+    ?? manifest?.connector_key
+    ?? manifest?.connector_id;
+  if (typeof connectorId !== 'string' || !Array.isArray(manifest?.streams)) return { updated: 0 };
+  const streamFacts = manifest.streams
+    .map((stream) => ({
+      stream: typeof stream?.name === 'string' ? stream.name : null,
+      cursorField: typeof stream?.cursor_field === 'string' ? stream.cursor_field : null,
+      consentTimeField: typeof stream?.consent_time_field === 'string' ? stream.consent_time_field : null,
+    }))
+    .filter((entry) => entry.stream);
+  if (streamFacts.length === 0) return { updated: 0 };
+
+  const instanceRows = getDb().prepare(
+    `SELECT DISTINCT connector_instance_id
+       FROM records
+      WHERE connector_id = ? AND stream IN (${streamFacts.map(() => '?').join(', ')})
+      ORDER BY connector_instance_id`,
+  ).all(connectorId, ...streamFacts.map((entry) => entry.stream));
+  let updated = 0;
+  for (const { connector_instance_id: connectorInstanceId } of instanceRows) {
+    await maybeSqliteRecordSortBackfillPhaseForTest('before-instance-fence', {
+      connectorId,
+      connectorInstanceId,
+    });
+    await withConnectorInstanceWrite(connectorInstanceId, async () => {
+      await maybeSqliteRecordSortBackfillPhaseForTest('inside-instance-fence', {
+        connectorId,
+        connectorInstanceId,
+      });
+      for (const facts of streamFacts) {
+        const rows = getDb().prepare(
+          `SELECT record_key, record_json, emitted_at, semantic_time
+             FROM records
+            WHERE connector_id = ? AND connector_instance_id = ? AND stream = ? AND deleted = 0`,
+        ).all(connectorId, connectorInstanceId, facts.stream);
+        writeTransaction(() => {
+          const update = getDb().prepare(
+            `UPDATE records SET semantic_time = ?
+              WHERE connector_instance_id = ? AND stream = ? AND record_key = ? AND deleted = 0`,
+          );
+          for (const row of rows) {
+            const data = JSON.parse(row.record_json);
+            const semanticTime = computeIngestSemanticTime(
+              connectorId,
+              facts.stream,
+              data,
+              row.emitted_at,
+              facts,
+            );
+            if (semanticTime === row.semantic_time) continue;
+            update.run(semanticTime, connectorInstanceId, facts.stream, row.record_key);
+            updated += 1;
+          }
+        });
+      }
+    });
+  }
+  return { updated };
 }
 
 // Returns the manifest-declared primary_key field names for a stream, or null

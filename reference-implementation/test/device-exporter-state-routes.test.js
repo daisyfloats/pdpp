@@ -121,21 +121,30 @@ function hashDeviceSecret(value) {
   return `sha256:${createHash('sha256').update(value, 'utf8').digest('hex')}`;
 }
 
+function canonicalValue(value) {
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(canonicalValue);
+  const out = {};
+  for (const key of Object.keys(value).sort()) out[key] = canonicalValue(value[key]);
+  return out;
+}
+
 function makeBatch(device, batchId, value) {
+  const records = [
+    {
+      data: { id: 'after-migration', value },
+      emitted_at: '2026-04-30T12:00:00.000Z',
+      record_key: 'after-migration',
+      stream: 'messages',
+    },
+  ];
   return {
     batch_id: batchId,
     batch_seq: 1,
-    body_hash: `hash-${batchId}-${value}`,
+    body_hash: createHash('sha256').update(JSON.stringify(canonicalValue(records))).digest('hex'),
     connector_id: device.connector_id,
     device_id: device.device_id,
-    records: [
-      {
-        data: { id: 'after-migration', value },
-        emitted_at: '2026-04-30T12:00:00.000Z',
-        record_key: 'after-migration',
-        stream: 'messages',
-      },
-    ],
+    records,
     source_instance_id: device.source_instance_id,
   };
 }

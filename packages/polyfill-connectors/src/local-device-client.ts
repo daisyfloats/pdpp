@@ -1,5 +1,5 @@
 import { COLLECTOR_PROTOCOL_HEADER, COLLECTOR_PROTOCOL_VERSION } from "./collector-protocol.ts";
-import type { LocalDeviceRecordEnvelope } from "./local-device-envelope.ts";
+import type { LocalDeviceIngestBatchRequest } from "./local-device-envelope.ts";
 
 export const LOCAL_DEVICE_ENDPOINTS = {
   exchangeEnrollment: "/_ref/device-exporters/enroll",
@@ -112,15 +112,7 @@ export interface HeartbeatRequest {
   status: "starting" | "healthy" | "retrying" | "blocked" | "stopped";
 }
 
-export interface IngestBatchRequest {
-  batch_id: string;
-  batch_seq: number;
-  body_hash: string;
-  connector_id: string;
-  device_id: string;
-  records: Pick<LocalDeviceRecordEnvelope, "data" | "emitted_at" | "record_key" | "stream">[];
-  source_instance_id: string;
-}
+export type IngestBatchRequest = LocalDeviceIngestBatchRequest;
 
 export interface GetSourceInstanceStateRequest {
   sourceInstanceId: string;

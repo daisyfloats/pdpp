@@ -28,6 +28,8 @@ const LEGACY_SYNC_STATE_OWNER_SUBJECT_ID = 'owner_local';
 
 let activeBackend = 'sqlite';
 let pool = null;
+let lockPool = null;
+let lockPoolCapacity = 0;
 
 // Semantic embedding storage mode, detected at bootstrap. 'vector' when the
 // pgvector extension is available and `semantic_search_blob.embedding` carries
@@ -143,6 +145,20 @@ export function getPostgresPool() {
     throw new Error('Postgres storage has not been initialized.');
   }
   return pool;
+}
+
+export function getPostgresLockPool() {
+  if (!lockPool) {
+    throw new Error('Postgres lock pool has not been initialized.');
+  }
+  return lockPool;
+}
+
+export function getPostgresLockPoolCapacity() {
+  if (lockPoolCapacity <= 0) {
+    throw new Error('Postgres lock pool capacity has not been initialized.');
+  }
+  return lockPoolCapacity;
 }
 
 export async function postgresQuery(sql, params = []) {
@@ -279,7 +295,11 @@ export async function initPostgresStorage(config, { log } = {}) {
     await closePostgresStorage();
   }
 
+  const lockPoolMax = Number.parseInt(process.env.PDPP_PG_INGEST_LOCK_POOL_SIZE || '', 10);
+  const max = Number.isInteger(lockPoolMax) && lockPoolMax > 0 ? lockPoolMax : 4;
   pool = new Pool({ connectionString: config.databaseUrl });
+  lockPool = new Pool({ connectionString: config.databaseUrl, max });
+  lockPoolCapacity = max;
   activeBackend = 'postgres';
 
   await bootstrapPostgresSchema({ log });
@@ -288,13 +308,19 @@ export async function initPostgresStorage(config, { log } = {}) {
 
 export async function closePostgresStorage() {
   const current = pool;
+  const currentLockPool = lockPool;
   pool = null;
+  lockPool = null;
+  lockPoolCapacity = 0;
   activeBackend = 'sqlite';
   semanticEmbeddingColumnMode = 'jsonb';
   semanticIterativeScanSupported = false;
   lexicalPgSearchAvailability = 'unavailable';
   if (current) {
     await current.end();
+  }
+  if (currentLockPool) {
+    await currentLockPool.end();
   }
 }
 
@@ -799,10 +825,21 @@ export async function bootstrapPostgresSchema({ log = () => {} } = {}) {
         batch_id TEXT NOT NULL,
         body_hash TEXT NOT NULL,
         source_instance_id TEXT NOT NULL,
+        connector_instance_id TEXT NOT NULL DEFAULT '',
+        connector_id TEXT NOT NULL DEFAULT '',
+        batch_seq INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL,
-        http_status INTEGER NOT NULL,
-        response_json JSONB NOT NULL,
+        http_status INTEGER,
+        response_json JSONB,
+        record_count INTEGER NOT NULL DEFAULT 0,
+        durable_prefix_count INTEGER NOT NULL DEFAULT 0,
+        manifest_fingerprint TEXT NOT NULL DEFAULT '',
+        semantic_capability_identity TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL,
+        accepted_at TEXT,
+        CHECK (status IN ('processing', 'accepted')),
+        CHECK (durable_prefix_count >= 0 AND durable_prefix_count <= record_count),
+        CHECK (status <> 'accepted' OR durable_prefix_count = record_count),
         PRIMARY KEY(device_id, batch_id, body_hash),
         UNIQUE(device_id, batch_id)
       );
@@ -2970,5 +3007,65 @@ async function migratePostgresDeviceExporterColumns(client) {
       ADD COLUMN IF NOT EXISTS last_heartbeat_status TEXT,
       ADD COLUMN IF NOT EXISTS records_pending INTEGER,
       ADD COLUMN IF NOT EXISTS outbox_diagnostics_json JSONB
+  `);
+  await client.query(`
+    ALTER TABLE device_ingest_batch_outcomes
+      ADD COLUMN IF NOT EXISTS connector_instance_id TEXT NOT NULL DEFAULT '',
+      ADD COLUMN IF NOT EXISTS connector_id TEXT NOT NULL DEFAULT '',
+      ADD COLUMN IF NOT EXISTS batch_seq INTEGER NOT NULL DEFAULT 0,
+      ADD COLUMN IF NOT EXISTS record_count INTEGER NOT NULL DEFAULT 0,
+      ADD COLUMN IF NOT EXISTS durable_prefix_count INTEGER NOT NULL DEFAULT 0,
+      ADD COLUMN IF NOT EXISTS manifest_fingerprint TEXT NOT NULL DEFAULT '',
+      ADD COLUMN IF NOT EXISTS semantic_capability_identity TEXT NOT NULL DEFAULT '',
+      ADD COLUMN IF NOT EXISTS accepted_at TEXT
+  `);
+  await client.query(`
+    ALTER TABLE device_ingest_batch_outcomes
+      ALTER COLUMN http_status DROP NOT NULL,
+      ALTER COLUMN response_json DROP NOT NULL
+  `);
+  await client.query(`
+    UPDATE device_ingest_batch_outcomes
+       SET status = 'accepted',
+           accepted_at = COALESCE(accepted_at, created_at),
+           record_count = CASE
+             WHEN record_count > 0 THEN record_count
+             WHEN response_json ? 'accepted_record_count'
+               THEN GREATEST(0, COALESCE((response_json->>'accepted_record_count')::integer, 0))
+             ELSE 0
+           END,
+           durable_prefix_count = CASE
+             WHEN record_count > 0 THEN record_count
+             WHEN response_json ? 'accepted_record_count'
+               THEN GREATEST(0, COALESCE((response_json->>'accepted_record_count')::integer, 0))
+             ELSE 0
+           END
+     WHERE status = 'accepted'
+       AND accepted_at IS NULL
+  `);
+  await client.query(`
+    DO $$
+    DECLARE constraint_row record;
+    BEGIN
+      FOR constraint_row IN
+        SELECT conname
+          FROM pg_constraint
+         WHERE conrelid = 'device_ingest_batch_outcomes'::regclass
+           AND contype = 'c'
+           AND (
+             pg_get_constraintdef(oid) LIKE '%status%'
+             OR pg_get_constraintdef(oid) LIKE '%durable_prefix_count%'
+           )
+      LOOP
+        EXECUTE format('ALTER TABLE device_ingest_batch_outcomes DROP CONSTRAINT %I', constraint_row.conname);
+      END LOOP;
+    END $$;
+    ALTER TABLE device_ingest_batch_outcomes
+      ADD CONSTRAINT device_ingest_batch_outcomes_state_check
+        CHECK (status IN ('processing', 'accepted')),
+      ADD CONSTRAINT device_ingest_batch_outcomes_prefix_check
+        CHECK (durable_prefix_count >= 0 AND durable_prefix_count <= record_count),
+      ADD CONSTRAINT device_ingest_batch_outcomes_accepted_complete_check
+        CHECK (status <> 'accepted' OR durable_prefix_count = record_count);
   `);
 }

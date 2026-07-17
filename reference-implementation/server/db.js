@@ -493,10 +493,21 @@ CREATE TABLE IF NOT EXISTS device_ingest_batch_outcomes (
   batch_id        TEXT NOT NULL,
   body_hash       TEXT NOT NULL,
   source_instance_id TEXT NOT NULL,
+  connector_instance_id TEXT NOT NULL DEFAULT '',
+  connector_id    TEXT NOT NULL DEFAULT '',
+  batch_seq       INTEGER NOT NULL DEFAULT 0,
   status          TEXT NOT NULL,
-  http_status     INTEGER NOT NULL,
-  response_json   TEXT NOT NULL,
+  http_status     INTEGER,
+  response_json   TEXT,
+  record_count    INTEGER NOT NULL DEFAULT 0,
+  durable_prefix_count INTEGER NOT NULL DEFAULT 0,
+  manifest_fingerprint TEXT NOT NULL DEFAULT '',
+  semantic_capability_identity TEXT NOT NULL DEFAULT '',
   created_at      TEXT NOT NULL,
+  accepted_at     TEXT,
+  CHECK (status IN ('processing', 'accepted')),
+  CHECK (durable_prefix_count >= 0 AND durable_prefix_count <= record_count),
+  CHECK (status <> 'accepted' OR durable_prefix_count = record_count),
   PRIMARY KEY(device_id, batch_id, body_hash),
   UNIQUE(device_id, batch_id),
   FOREIGN KEY(device_id) REFERENCES device_exporters(device_id) ON DELETE CASCADE
@@ -1452,6 +1463,55 @@ function addColumnIfMissing(raw, table, column, type) {
   const cols = raw.prepare(`PRAGMA table_info(${table})`).all();
   if (cols.some((c) => c.name === column)) return;
   raw.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+}
+
+function migrateDeviceIngestBatchOutcomes(raw) {
+  const columns = raw.prepare('PRAGMA table_info(device_ingest_batch_outcomes)').all();
+  const needsRebuild = !columns.some((column) => column.name === 'accepted_at');
+  if (!needsRebuild) {
+    addColumnIfMissing(raw, 'device_ingest_batch_outcomes', 'manifest_fingerprint', "TEXT NOT NULL DEFAULT ''");
+    addColumnIfMissing(raw, 'device_ingest_batch_outcomes', 'semantic_capability_identity', "TEXT NOT NULL DEFAULT ''");
+    return;
+  }
+  raw.exec(`
+    ALTER TABLE device_ingest_batch_outcomes RENAME TO device_ingest_batch_outcomes_legacy;
+    CREATE TABLE device_ingest_batch_outcomes (
+      device_id TEXT NOT NULL,
+      batch_id TEXT NOT NULL,
+      body_hash TEXT NOT NULL,
+      source_instance_id TEXT NOT NULL,
+      connector_instance_id TEXT NOT NULL DEFAULT '',
+      connector_id TEXT NOT NULL DEFAULT '',
+      batch_seq INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL CHECK (status IN ('processing', 'accepted')),
+      http_status INTEGER,
+      response_json TEXT,
+      record_count INTEGER NOT NULL DEFAULT 0,
+      durable_prefix_count INTEGER NOT NULL DEFAULT 0,
+      manifest_fingerprint TEXT NOT NULL DEFAULT '',
+      semantic_capability_identity TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      accepted_at TEXT,
+      CHECK (durable_prefix_count >= 0 AND durable_prefix_count <= record_count),
+      CHECK (status <> 'accepted' OR durable_prefix_count = record_count),
+      PRIMARY KEY(device_id, batch_id, body_hash),
+      UNIQUE(device_id, batch_id),
+      FOREIGN KEY(device_id) REFERENCES device_exporters(device_id) ON DELETE CASCADE
+    );
+    INSERT INTO device_ingest_batch_outcomes(
+      device_id, batch_id, body_hash, source_instance_id, status, http_status,
+      response_json, record_count, durable_prefix_count, created_at, accepted_at
+    )
+    SELECT device_id, batch_id, body_hash, source_instance_id, 'accepted',
+           http_status, response_json,
+           MAX(0, COALESCE(json_extract(response_json, '$.accepted_record_count'), 0)),
+           MAX(0, COALESCE(json_extract(response_json, '$.accepted_record_count'), 0)),
+           created_at, created_at
+      FROM device_ingest_batch_outcomes_legacy;
+    DROP TABLE device_ingest_batch_outcomes_legacy;
+    CREATE INDEX IF NOT EXISTS idx_device_ingest_batch_outcomes_source
+      ON device_ingest_batch_outcomes(device_id, source_instance_id, created_at);
+  `);
 }
 
 function ensureConnectorSummaryEvidenceColumns(raw) {
@@ -3562,6 +3622,7 @@ export function initDb(path = ':memory:', opts = {}) {
   runWithSqliteBusyRetrySync(() => addColumnIfMissing(raw, 'device_source_instances', 'last_heartbeat_status', 'TEXT'));
   runWithSqliteBusyRetrySync(() => addColumnIfMissing(raw, 'device_source_instances', 'records_pending', 'INTEGER'));
   runWithSqliteBusyRetrySync(() => addColumnIfMissing(raw, 'device_source_instances', 'outbox_diagnostics_json', 'TEXT'));
+  runWithSqliteBusyRetrySync(() => migrateDeviceIngestBatchOutcomes(raw));
   runWithSqliteBusyRetrySync(() => addColumnIfMissing(raw, 'browser_surfaces', 'surface_mode', 'TEXT'));
   runWithSqliteBusyRetrySync(() => addColumnIfMissing(raw, 'browser_surfaces', 'surface_subject_id', 'TEXT'));
   runWithSqliteBusyRetrySync(() => addColumnIfMissing(raw, 'browser_surfaces', 'surface_source', 'TEXT'));
