@@ -18,6 +18,20 @@ services:
       target: reference
       args:
         PDPP_REFERENCE_REVISION: ${PDPP_REFERENCE_REVISION:-unknown}
+    # Reserved local-transformer semantic execution fail-stops
+    # (process.exit(1)) rather than serving with unaccounted-for transformer
+    # capacity when a compute child cannot be confirmed dead — see
+    # local-transformer-executor.ts's #failStop and the "Local transformer
+    # execution SHALL be killable and fenced" requirement in
+    # openspec/changes/correct-local-collector-ingest-throughput/specs/
+    # reference-implementation-runtime/spec.md. `unless-stopped` is the real
+    # supervisor this container needs: Docker restarts the process after that
+    # fail-stop (or any crash/host reboot) so sticky reservations can resume,
+    # and only an explicit `docker stop`/`compose down` opts back out. This
+    # MUST stay paired with PDPP_LOCAL_TRANSFORMER_SUPERVISOR_RESTART_CONTRACT
+    # below — the env guard exists precisely to refuse boot if this policy
+    # (or an equivalent one) is missing.
+    restart: unless-stopped
     environment:
       AS_PORT: "7662"
       RS_PORT: "7663"
@@ -52,6 +66,12 @@ services:
       PDPP_DATABASE_URL: ${PDPP_DATABASE_URL:-}
       PDPP_EMBEDDING_CACHE_DIR: ${PDPP_EMBEDDING_CACHE_DIR:-/var/cache/pdpp/transformers}
       PDPP_EMBEDDING_DOWNLOAD_ALLOWED: ${PDPP_EMBEDDING_DOWNLOAD_ALLOWED:-1}
+      # Asserts that a supervisor will restart this container after the local
+      # semantic backend's confirmed fail-stop (process.exit(1)). TRUE here
+      # only because `restart: unless-stopped` is set above — never set this
+      # to 1 without a real restart policy backing it (search-semantic.js
+      # rejects production local-semantic startup otherwise).
+      PDPP_LOCAL_TRANSFORMER_SUPERVISOR_RESTART_CONTRACT: "1"
       PDPP_REFERENCE_OPERATIONAL_DEFAULTS: "1"
       PDPP_OWNER_PASSWORD: ${PDPP_OWNER_PASSWORD:-}
       PDPP_OWNER_SUBJECT_ID: ${PDPP_OWNER_SUBJECT_ID:-owner_local}

@@ -36,6 +36,10 @@ services:
       # it on a volume. Set to 0 for a leaner, lexical-only node.
       PDPP_EMBEDDING_DOWNLOAD_ALLOWED: ${PDPP_EMBEDDING_DOWNLOAD_ALLOWED:-1}
       PDPP_EMBEDDING_CACHE_DIR: /var/cache/pdpp/transformers
+      # `restart: unless-stopped` above is the real supervisor this asserts;
+      # see docker-compose.yml (repo root) for the full rationale. Never set
+      # this to 1 without an equivalent restart policy backing it.
+      PDPP_LOCAL_TRANSFORMER_SUPERVISOR_RESTART_CONTRACT: "1"
       PDPP_REFERENCE_OPERATIONAL_DEFAULTS: "1"
       # Optional Google Data Portability OAuth app material. Required only to
       # let owners add the API-backed Google Maps Data Portability source.

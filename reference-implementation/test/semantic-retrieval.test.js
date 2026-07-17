@@ -2043,3 +2043,36 @@ test('semantic backend env resolver exposes local multilingual profile metadata 
   assert.equal(backend.modelCachePresent(), false);
   assert.equal(backend.available(), false);
 });
+
+test('semantic backend env resolver refuses production local execution without the supervisor restart contract', () => {
+  assert.throws(
+    () => resolveSemanticBackendFromEnv({
+      NODE_ENV: 'production',
+      PDPP_SEMANTIC_EMBEDDING_BACKEND: 'local',
+    }),
+    /production local semantic execution requires PDPP_LOCAL_TRANSFORMER_SUPERVISOR_RESTART_CONTRACT=1/,
+  );
+  // Same rejection when local mode is reached via the operational-defaults
+  // path, not just an explicit backend override — this is the exact
+  // production boot path (PDPP_REFERENCE_OPERATIONAL_DEFAULTS=1 +
+  // NODE_ENV=production selects "local" by default; see defaultMode above).
+  assert.throws(
+    () => resolveSemanticBackendFromEnv({
+      NODE_ENV: 'production',
+      PDPP_REFERENCE_OPERATIONAL_DEFAULTS: '1',
+    }),
+    /production local semantic execution requires PDPP_LOCAL_TRANSFORMER_SUPERVISOR_RESTART_CONTRACT=1/,
+  );
+});
+
+test('semantic backend env resolver accepts production local execution once the supervisor restart contract is asserted', () => {
+  const backend = resolveSemanticBackendFromEnv({
+    NODE_ENV: 'production',
+    PDPP_SEMANTIC_EMBEDDING_BACKEND: 'local',
+    PDPP_LOCAL_TRANSFORMER_SUPERVISOR_RESTART_CONTRACT: '1',
+    PDPP_EMBEDDING_DOWNLOAD_ALLOWED: '0',
+    PDPP_EMBEDDING_CACHE_DIR: path.join(os.tmpdir(), 'pdpp-missing-transformers-cache'),
+  });
+  assert.ok(backend);
+  assert.equal(backend.profileId(), 'minilm');
+});

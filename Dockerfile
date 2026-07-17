@@ -179,6 +179,16 @@ FROM base AS railway-core
 
 ARG PDPP_REFERENCE_REVISION=unknown
 
+# PDPP_LOCAL_TRANSFORMER_SUPERVISOR_RESTART_CONTRACT is baked in (unlike the
+# root docker-compose.yml `reference` service, which sets it explicitly in
+# compose env) because this image stage is deployed exclusively through
+# platform config that already carries a real restart policy for it:
+# Railway's railway.console.json/railway.reference.json commit
+# restartPolicyType=ON_FAILURE, and Fly's fly.toml uses this same
+# `platform-core` target under Fly's default on-failure machine restart (no
+# [[restart]] override). If this stage is ever deployed through a path with
+# no restart policy, that deployment is the truthful gap to fix, not this
+# flag.
 ENV NODE_ENV=production \
     HOSTNAME=0.0.0.0 \
     PORT=3000 \
@@ -190,6 +200,7 @@ ENV NODE_ENV=production \
     PDPP_DB_PATH=/var/lib/pdpp/pdpp.sqlite \
     PDPP_EMBEDDING_DOWNLOAD_ALLOWED=0 \
     PDPP_REFERENCE_OPERATIONAL_DEFAULTS=1 \
+    PDPP_LOCAL_TRANSFORMER_SUPERVISOR_RESTART_CONTRACT=1 \
     PDPP_REFERENCE_REVISION=${PDPP_REFERENCE_REVISION}
 
 # Two-layer copy — see the `reference` stage for rationale.

@@ -54,12 +54,19 @@ FROM base AS reference
 
 ARG PDPP_REFERENCE_REVISION=unknown
 
+# PDPP_LOCAL_TRANSFORMER_SUPERVISOR_RESTART_CONTRACT is baked in because this
+# image is deployed exclusively through railway.reference.json, which commits
+# restartPolicyType=ON_FAILURE for this exact service — a real supervisor
+# restart on the fail-stop the flag asserts. If this stage is ever deployed
+# through a path with no restart policy, that deployment is the truthful gap
+# to fix, not this flag.
 ENV NODE_ENV=production \
     AS_PORT=7662 \
     RS_PORT=7663 \
     PDPP_RS_URL=http://127.0.0.1:7663 \
     PDPP_EMBEDDING_DOWNLOAD_ALLOWED=0 \
     PDPP_REFERENCE_OPERATIONAL_DEFAULTS=1 \
+    PDPP_LOCAL_TRANSFORMER_SUPERVISOR_RESTART_CONTRACT=1 \
     PDPP_REFERENCE_REVISION=${PDPP_REFERENCE_REVISION}
 
 COPY --from=source /app /app
