@@ -58,8 +58,8 @@ importers:
         specifier: 1.6.32
         version: 1.6.32
       '@opendatalabs/remote-surface':
-        specifier: ^0.3.1
-        version: 0.3.1
+        specifier: ^0.4.1
+        version: 0.4.1
       '@pdpp/brand':
         specifier: workspace:*
         version: link:../../packages/pdpp-brand
@@ -1557,6 +1557,10 @@ packages:
 
   '@opendatalabs/remote-surface@0.3.1':
     resolution: {integrity: sha512-hipNTUbn9PQyBkaYKNVbyAGW54/LC1/xWWnuB1wOn3l5O+BJX3ooR26XwDJuK8s2pEQNi5uzXgdISdrU0E2KEg==}
+    engines: {node: '>=24'}
+
+  '@opendatalabs/remote-surface@0.4.1':
+    resolution: {integrity: sha512-lemOEKTAun9Mh2HtYK/Ftwq5tJcdyZ6hl0zxj2xclnZx9zMwmRU7AKG5lyTaXpam809gEkAm3L+ppgSh00nlUw==}
     engines: {node: '>=24'}
 
   '@orama/orama@3.1.18':
@@ -7203,6 +7207,11 @@ snapshots:
   '@open-draft/until@2.1.0': {}
 
   '@opendatalabs/remote-surface@0.3.1':
+    dependencies:
+      transformation-matrix: 3.1.0
+    optional: true
+
+  '@opendatalabs/remote-surface@0.4.1':
     dependencies:
       transformation-matrix: 3.1.0
 

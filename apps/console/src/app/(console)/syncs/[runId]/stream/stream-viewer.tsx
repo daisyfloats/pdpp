@@ -45,6 +45,7 @@ import {
   stablePresentationContainerRect,
   streamViewportInfosMatch,
   toNekoNativeViewportInfo,
+  type VirtualKeyboardSample,
   type ViewportObservation,
   type ViewportPayload,
   viewportCaptureSize,
@@ -57,6 +58,7 @@ import {
   computeStreamCaptureTargetForContext,
 } from "@opendatalabs/remote-surface/diagnostics";
 import {
+  type KeyboardFocusMessage,
   parseBackendReadyMessage,
   parseClipboardMessage,
   parseFrameMessage,
@@ -333,7 +335,7 @@ const STREAM_DEBUG_VISUAL_QUALITY_MS = 1000;
 
 type StreamDebugPayload = Record<string, unknown>;
 type StreamDebugLogger = (type: string, payload?: StreamDebugPayload) => void;
-type KeyboardFocusPayload = Extract<ReturnType<typeof parseKeyboardFocusMessage>, { ok: true }>["value"];
+type KeyboardFocusPayload = KeyboardFocusMessage;
 
 interface RemoteKeyboardFocusContext {
   keyboardBlurTimeoutRef: { current: ReturnType<typeof setTimeout> | null };
@@ -1288,7 +1290,7 @@ function readLocalViewportSample(): LocalViewportSample | null {
   };
 }
 
-function readVirtualKeyboardSample(): ViewportObservation["virtualKeyboard"] {
+function readVirtualKeyboardSample(): VirtualKeyboardSample | null {
   const keyboard = (navigator as NavigatorWithVirtualKeyboard).virtualKeyboard;
   const rect = keyboard?.boundingRect;
   if (!(rect && rect.width > 0 && rect.height > 0)) {
