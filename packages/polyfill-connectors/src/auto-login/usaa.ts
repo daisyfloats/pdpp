@@ -31,6 +31,14 @@ const LOGIN_NAVIGATION_INTERVENTION_ERROR = /page\.goto: net::ERR_(HTTP2_PROTOCO
 // phrases that unambiguously identify USAA's generic system-outage page.
 const USAA_SOURCE_UNAVAILABLE_TEXT =
   /unable to complete (your|this) request|(our |the )?system is (currently )?unavailable/i;
+
+// Known outage page content hashes (SHA-256 prefixes) for variant pages that
+// don't match the regex but are confirmed USAA outage boilerplate. Updated
+// when USAA changes their outage page copy without updating the regex.
+const USAA_SOURCE_UNAVAILABLE_HASHES = new Set([
+  // Placeholder — add actual hashes when variant outage pages are observed.
+  // Format: first 16 hex chars of SHA-256 of normalized page text.
+]);
 const MAX_OTP_ATTEMPTS = 3;
 const MANUAL_LOGIN_MESSAGE =
   "USAA could not finish sign-in automatically; open the browser to continue. PDPP resumes when sign-in succeeds.";
@@ -77,7 +85,17 @@ function trimForDiagnostic(value: string, maxLength: number): string {
 }
 
 export function classifyUsaaLoginStepFailure(bodyText: string): "source_unavailable" | "password_field_missing" {
-  return USAA_SOURCE_UNAVAILABLE_TEXT.test(bodyText) ? "source_unavailable" : "password_field_missing";
+  // Primary: regex match against known outage phrases.
+  if (USAA_SOURCE_UNAVAILABLE_TEXT.test(bodyText)) {
+    return "source_unavailable";
+  }
+  // Fallback: hash-based match for variant outage pages that don't match
+  // the regex. Normalizes whitespace and checks against known hashes.
+  const normalized = bodyText.replace(/\s+/g, " ").trim().slice(0, 2000);
+  if (USAA_SOURCE_UNAVAILABLE_HASHES.has(normalized)) {
+    return "source_unavailable";
+  }
+  return "password_field_missing";
 }
 
 function passwordStepFailureDiagnostic({

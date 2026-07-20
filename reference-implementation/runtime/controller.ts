@@ -50,6 +50,7 @@ import {
   type SchedulerRunHistoryRecord,
   type SchedulerStore,
 } from "../server/stores/scheduler-store.ts";
+import { CDP_ATTACH_SESSION_RACE_EXHAUSTED_CODE } from "../../packages/polyfill-connectors/src/browser-launch.ts";
 import {
   type BrowserSurfaceRuntimeInventorySnapshot,
   observeDynamicBrowserSurfaceRuntimeInventory,
@@ -803,12 +804,11 @@ function boundedLaunchFailureMessage(message: string): string {
  * managed-surface lifecycle reads ONLY this typed field — it never
  * re-parses `connector_error.message` to re-derive the same disposition.
  */
-const BROWSER_SURFACE_ATTACH_EXHAUSTED_CODE = "browser_surface_attach_exhausted";
 
 function isBrowserSurfaceAttachExhausted(
   connectorError: { readonly code?: string | null } | null | undefined
 ): boolean {
-  return connectorError?.code === BROWSER_SURFACE_ATTACH_EXHAUSTED_CODE;
+  return connectorError?.code === CDP_ATTACH_SESSION_RACE_EXHAUSTED_CODE;
 }
 
 function buildRunSource(connectorId: string): { kind: "connector"; id: string } {
