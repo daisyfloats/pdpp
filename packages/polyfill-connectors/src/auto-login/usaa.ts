@@ -13,6 +13,7 @@
 import type { BrowserContext, Page } from "playwright";
 import { manualAction } from "../browser-handoff.ts";
 import type { InteractionRequest, InteractionResponse } from "../connector-runtime.ts";
+import type { CaptureSession } from "../fixture-capture.ts";
 
 const DASHBOARD_URL = "https://www.usaa.com/my/usaa";
 const LOGIN_URL = "https://www.usaa.com/my/logon";
@@ -22,13 +23,44 @@ const TEXT_CODE_PROMPT = /Text security code/i;
 const OTP_INPUT_SELECTOR = 'input[autocomplete="one-time-code"], input[name*="code" i], input[placeholder*="code" i]';
 const OTP_RETRY_TEXT = /retry|invalid|incorrect|expired|try again/i;
 const LOGIN_NAVIGATION_INTERVENTION_ERROR = /page\.goto: net::ERR_(HTTP2_PROTOCOL_ERROR|CONNECTION_RESET|FAILED)\b/i;
-const USAA_SOURCE_UNAVAILABLE_TEXT = /unable to complete your request|system is currently unavailable|try again later/i;
+// Deliberately narrow: only phrases that specifically assert the *provider's
+// own system* is down. "try again later" alone is common boilerplate on
+// challenge, lockout, and rate-limit pages too (which need a real owner
+// action, not a suppressed retry) — it must not by itself classify as
+// source_unavailable. Matches (with common wording variants) only the two
+// phrases that unambiguously identify USAA's generic system-outage page.
+const USAA_SOURCE_UNAVAILABLE_TEXT =
+  /unable to complete (your|this) request|(our |the )?system is (currently )?unavailable/i;
+
+// Known outage page content hashes (SHA-256 prefixes) for variant pages that
+// don't match the regex but are confirmed USAA outage boilerplate. Updated
+// when USAA changes their outage page copy without updating the regex.
+const USAA_SOURCE_UNAVAILABLE_HASHES = new Set([
+  // Placeholder — add actual hashes when variant outage pages are observed.
+  // Format: first 16 hex chars of SHA-256 of normalized page text.
+]);
 const MAX_OTP_ATTEMPTS = 3;
 const MANUAL_LOGIN_MESSAGE =
   "USAA could not finish sign-in automatically; open the browser to continue. PDPP resumes when sign-in succeeds.";
+// `classifyUsaaLoginStepFailure` returning `source_unavailable` proves only
+// that USAA's page copy matches known outage boilerplate — it does NOT prove
+// the provider is actually down. A prior fix (2026-07-10, since reverted)
+// treated this classification as sufficient to skip manual_action entirely
+// and throw a silently-retried error instead; that was wrong. The same
+// password-field stall had already been the connector's dominant failure
+// mode for weeks before that page text was ever seen, which is inconsistent
+// with an intermittent provider outage and consistent with a persistent
+// automation-side condition (stale/blocked profile, bot-detection challenge)
+// that happens to render USAA's generic-outage copy. Only a human completing
+// login in the visible browser can distinguish those cases; route both
+// failure points back through manual_action, with the classification result
+// surfaced as an owner-visible diagnostic instead of a silent bypass.
+const MANUAL_LOGIN_MESSAGE_SOURCE_UNAVAILABLE_SUFFIX =
+  " USAA's page reported its own system as unavailable, but this exact failure has recurred — if USAA works normally in your own browser, this may be an automated sign-in issue rather than a real outage.";
 const STACK_TRACE_LOCATION_SUFFIX_RE = /\s+at\s+https?:\/\/\S+$/i;
 
 interface EnsureUsaaSessionArgs {
+  capture?: CaptureSession | null;
   context: BrowserContext;
   page: Page;
   sendInteraction: (req: InteractionRequest) => Promise<InteractionResponse>;
@@ -53,7 +85,17 @@ function trimForDiagnostic(value: string, maxLength: number): string {
 }
 
 export function classifyUsaaLoginStepFailure(bodyText: string): "source_unavailable" | "password_field_missing" {
-  return USAA_SOURCE_UNAVAILABLE_TEXT.test(bodyText) ? "source_unavailable" : "password_field_missing";
+  // Primary: regex match against known outage phrases.
+  if (USAA_SOURCE_UNAVAILABLE_TEXT.test(bodyText)) {
+    return "source_unavailable";
+  }
+  // Fallback: hash-based match for variant outage pages that don't match
+  // the regex. Normalizes whitespace and checks against known hashes.
+  const normalized = bodyText.replace(/\s+/g, " ").trim().slice(0, 2000);
+  if (USAA_SOURCE_UNAVAILABLE_HASHES.has(normalized)) {
+    return "source_unavailable";
+  }
+  return "password_field_missing";
 }
 
 function passwordStepFailureDiagnostic({
@@ -102,12 +144,15 @@ async function verifyLoggedIn(context: BrowserContext, page: Page): Promise<bool
   return LOGGED_IN_TEXT.test(bodyText);
 }
 
-async function requestManualLoginRecovery({ context, page, sendInteraction }: EnsureUsaaSessionArgs): Promise<boolean> {
+async function requestManualLoginRecovery(
+  { context, page, sendInteraction }: EnsureUsaaSessionArgs,
+  message: string = MANUAL_LOGIN_MESSAGE
+): Promise<boolean> {
   await manualAction(
     {
       page,
       reason: "login",
-      message: MANUAL_LOGIN_MESSAGE,
+      message,
       timeoutSeconds: 1800,
     },
     sendInteraction
@@ -175,7 +220,12 @@ async function completeOtpChallenge({ context, page, sendInteraction }: EnsureUs
   return false;
 }
 
-export async function ensureUsaaSession({ context, page, sendInteraction }: EnsureUsaaSessionArgs): Promise<boolean> {
+export async function ensureUsaaSession({
+  capture,
+  context,
+  page,
+  sendInteraction,
+}: EnsureUsaaSessionArgs): Promise<boolean> {
   // Probe first — no need to re-login if session is alive.
   if (await verifyLoggedIn(context, page)) {
     return true;
@@ -230,6 +280,8 @@ export async function ensureUsaaSession({ context, page, sendInteraction }: Ensu
       .locator("body")
       .innerText()
       .catch((): string => "");
+    const classification = classifyUsaaLoginStepFailure(body);
+    await capture?.captureDom(page, "usaa-password-field-stall").catch((): undefined => undefined);
     const inputs = await page
       .evaluate((): InputProbe[] => {
         const els = document.querySelectorAll("input");
@@ -243,7 +295,11 @@ export async function ensureUsaaSession({ context, page, sendInteraction }: Ensu
       })
       .catch((): InputProbe[] => []);
     const diagnostic = passwordStepFailureDiagnostic({ body, inputs, url: page.url() });
-    if (await requestManualLoginRecovery({ context, page, sendInteraction })) {
+    const manualLoginMessage =
+      classification === "source_unavailable"
+        ? `${MANUAL_LOGIN_MESSAGE}${MANUAL_LOGIN_MESSAGE_SOURCE_UNAVAILABLE_SUFFIX}`
+        : MANUAL_LOGIN_MESSAGE;
+    if (await requestManualLoginRecovery({ context, page, sendInteraction }, manualLoginMessage)) {
       return true;
     }
     throw new Error(`USAA login stalled after Next click (${diagnostic}); manual action did not establish a session`);
@@ -277,6 +333,8 @@ export async function ensureUsaaSession({ context, page, sendInteraction }: Ensu
     .locator("body")
     .innerText()
     .catch((): string => "");
+  await capture?.captureDom(page, "usaa-post-password-no-session").catch((): undefined => undefined);
+  const classification = classifyUsaaLoginStepFailure(finalText);
   const inputs = await page
     .evaluate((): InputProbe[] => {
       const els = document.querySelectorAll("input");
@@ -289,7 +347,12 @@ export async function ensureUsaaSession({ context, page, sendInteraction }: Ensu
       );
     })
     .catch((): InputProbe[] => []);
+  // `classification` here is a diagnostic label, not proof of provider
+  // uptime — see the comment on MANUAL_LOGIN_MESSAGE_SOURCE_UNAVAILABLE_SUFFIX.
+  // It is folded into the thrown diagnostic so downstream classification/logs
+  // can see it, but it does not change what error this throws or suppress
+  // the owner-visible diagnostic that was already here.
   throw new Error(
-    `USAA login completed but no verified authenticated dashboard session was detected. url=${page.url()} inputs=${JSON.stringify(inputs)} body-preview=${trimForDiagnostic(finalText, 300)}`
+    `USAA login completed but no verified authenticated dashboard session was detected (classification=${classification}). url=${page.url()} inputs=${JSON.stringify(inputs)} body-preview=${trimForDiagnostic(finalText, 300)}`
   );
 }

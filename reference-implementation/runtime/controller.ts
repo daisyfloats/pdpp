@@ -36,6 +36,10 @@ import { canonicalConnectorKey, canonicalConnectorKeyFromManifest } from "../ser
 import { isPostgresStorageBackend, postgresQuery } from "../server/postgres-storage.js";
 import { getSyncState } from "../server/records.js";
 import type { BrowserSurfaceLeaseStore } from "../server/stores/browser-surface-lease-store.ts";
+import {
+  type BrowserSurfaceReplacementReceiptStore,
+  getDefaultBrowserSurfaceReplacementReceiptStore,
+} from "../server/stores/browser-surface-replacement-ledger-store.ts";
 import { getDefaultConnectorAttentionStore } from "../server/stores/connector-attention-store.ts";
 import { getDefaultConnectorDetailGapStore } from "../server/stores/connector-detail-gap-store.js";
 import {
@@ -46,13 +50,23 @@ import {
   type SchedulerRunHistoryRecord,
   type SchedulerStore,
 } from "../server/stores/scheduler-store.ts";
-import { type BrowserSurfaceReadinessProbe, createBrowserSurfaceManager } from "./browser-surface/index.ts";
+import { CDP_ATTACH_SESSION_RACE_EXHAUSTED_CODE } from "../../packages/polyfill-connectors/src/browser-launch.ts";
+import {
+  type BrowserSurfaceRuntimeInventorySnapshot,
+  observeDynamicBrowserSurfaceRuntimeInventory,
+} from "./browser-surface/allocator-observation.ts";
+import {
+  type BrowserSurfaceManagerDeps,
+  type BrowserSurfaceReadinessProbe,
+  createBrowserSurfaceManager,
+} from "./browser-surface/index.ts";
 import { runConnector } from "./index.js";
 import {
   classifyRecoveryGap,
   filterFreshPressureRows,
-  resolveRecoveryAdmission,
   type RecoveryAdmissionDenialReason,
+  resolveRecoveryAdmission,
+  resolveRecoveryFirstMode,
 } from "./recovery-decision.ts";
 import type { RequiredAction } from "./rendered-verdict.ts";
 import {
@@ -378,6 +392,10 @@ export interface RunTargetNonceHooks {
 export interface ControllerOptions {
   asPublicUrl?: string;
   browserSurfaceAllocator?: BrowserSurfaceAllocator;
+  /** Stable non-secret identity of the dynamic allocator scope for cache coalescing. */
+  browserSurfaceAllocatorScopeId?: string;
+  /** Freshness budget for one health-only dynamic allocator observation. */
+  browserSurfaceHealthObservationTtlMs?: number;
   browserSurfaceLeaseManager?: BrowserSurfaceLeaseManager;
   browserSurfaceLeaseStore?: BrowserSurfaceLeaseStore;
   /**
@@ -397,6 +415,14 @@ export interface ControllerOptions {
    */
   browserSurfaceReadinessProbe?: BrowserSurfaceReadinessProbe | null;
   browserSurfaceReadinessTimeoutMs?: number;
+  /** Bounded retry attempts for a capacity-pressure reclaim's allocator stop call. Defaults to 3. */
+  browserSurfaceReclaimRetryAttempts?: number;
+  /** Delay between reclaim retry attempts (ms). Defaults to 250. Tests set 0. */
+  browserSurfaceReclaimRetryDelayMs?: number;
+  /** Optional durable non-secret process-replacement evidence store. */
+  browserSurfaceReplacementReceiptStore?: BrowserSurfaceReplacementReceiptStore;
+  /** Injectable sleep for the reclaim retry delay. Defaults to setTimeout. Tests inject a synchronous no-op. */
+  browserSurfaceSleep?: (ms: number) => Promise<void>;
   connectorPathResolver?: ConnectorPathResolver;
   // Optional durable detail-gap store override; defaults to the configured
   // storage-backed singleton. The controller reads pending *source-pressure*
@@ -472,6 +498,19 @@ export interface ControllerOptions {
    */
   streamingTargetNonceHooks?: RunTargetNonceHooks;
 }
+
+export interface BrowserSurfaceRuntimeManagement {
+  readonly managed: boolean;
+  readonly surface_mode: "dynamic-managed" | "none" | "static-managed";
+}
+
+/**
+ * One non-allocating allocator inventory read. `listSurfaces()` may perform
+ * the allocator service's bounded idempotent existing-container network
+ * attachment repair while it derives readiness; it never creates, stops,
+ * restarts, or leases a surface.
+ */
+export type { BrowserSurfaceRuntimeInventorySnapshot } from "./browser-surface/allocator-observation.ts";
 
 /**
  * Resolves the connection-scoped static-secret env fragment for one run.
@@ -567,6 +606,10 @@ export interface Controller {
   expireBrowserSurfaceWaits(): Promise<BrowserSurfaceProjection[]>;
   findActiveRunByRunId(runId: string): ActiveRun | null;
   getActiveRun(connectorId: string, options?: ConnectorInstanceOptions): ActiveRun | null;
+  /** Stable identity for dynamic allocator single-flight; null outside dynamic mode. */
+  getBrowserSurfaceRuntimeAllocatorScopeId(): string | null;
+  /** Classifies connector management without exposing allocator operations. */
+  getBrowserSurfaceRuntimeManagement(connectorId: string): BrowserSurfaceRuntimeManagement;
   getPendingInteraction(runId: string): PendingInteractionProjection | null;
   getSchedule(connectorId: string, options?: ConnectorInstanceOptions): Promise<ScheduleApi | null>;
   isNeedsHuman(connectorId: string, options?: ConnectorInstanceOptions): boolean;
@@ -574,6 +617,12 @@ export interface Controller {
   listBrowserSurfaceRunProjections(): BrowserSurfaceRunProjection[];
   listSchedules(): Promise<ScheduleApi[]>;
   markNeedsHuman(connectorId: string, options?: ConnectorInstanceOptions): void;
+  /**
+   * Reads one current dynamic allocator inventory. Call once per full health
+   * refresh and share its result; static/unmanaged paths make zero allocator
+   * calls.
+   */
+  observeBrowserSurfaceRuntimeInventory(): Promise<BrowserSurfaceRuntimeInventorySnapshot>;
   promoteBrowserSurfaceLeasesAfterBoot(): Promise<void>;
   reconcileBrowserSurfaceLeasesAfterBoot(): Promise<void>;
   respondToInteraction(runId: string, input?: RunInteractionResponseInput): RunInteractionAck;
@@ -583,6 +632,15 @@ export interface Controller {
     enabled: boolean,
     options?: ConnectorInstanceOptions
   ): Promise<ScheduleApi | null>;
+  /**
+   * Independent periodic sweep for the managed browser-surface lease
+   * lifecycle: reconciles surfaces against the allocator, expires +
+   * promotes past-TTL waiting leases, and retries capacity-pressure reclaim
+   * for anything left queued. See `run-coordinator.ts`'s
+   * `sweepBrowserSurfaceLeases` for the composed operations. Intended caller:
+   * `server/index.js`'s owned sweep timer.
+   */
+  sweepBrowserSurfaceLeases(): Promise<void>;
   upsertSchedule(
     connectorId: string,
     input: ConnectorSchedulePatch,
@@ -746,12 +804,11 @@ function boundedLaunchFailureMessage(message: string): string {
  * managed-surface lifecycle reads ONLY this typed field — it never
  * re-parses `connector_error.message` to re-derive the same disposition.
  */
-const BROWSER_SURFACE_ATTACH_EXHAUSTED_CODE = "browser_surface_attach_exhausted";
 
 function isBrowserSurfaceAttachExhausted(
   connectorError: { readonly code?: string | null } | null | undefined
 ): boolean {
-  return connectorError?.code === BROWSER_SURFACE_ATTACH_EXHAUSTED_CODE;
+  return connectorError?.code === CDP_ATTACH_SESSION_RACE_EXHAUSTED_CODE;
 }
 
 function buildRunSource(connectorId: string): { kind: "connector"; id: string } {
@@ -1118,8 +1175,8 @@ interface PendingDetailGapRow {
   readonly connector_id?: string | null;
   readonly connector_instance_id?: string | null;
   readonly detail_class?: string | null;
-  readonly last_error?: { readonly class?: unknown } | null;
   readonly last_attempt_at?: string | null;
+  readonly last_error?: { readonly class?: unknown } | null;
   readonly next_attempt_after?: string | null;
   readonly reason?: string | null;
   readonly status?: string | null;
@@ -1992,6 +2049,49 @@ function scheduleToApi(
 // ─── Controller factory ─────────────────────────────────────────────────────
 
 /**
+ * Optional capacity-pressure reclaim retry/sleep overrides, present only when
+ * the caller (production wiring or a test) actually set them. Extracted so
+ * createController's already-large body does not carry this branching itself.
+ */
+function browserSurfaceReclaimOverridesFor(
+  opts: ControllerOptions
+): Partial<
+  Pick<BrowserSurfaceManagerDeps, "browserSurfaceReclaimRetryAttempts" | "browserSurfaceReclaimRetryDelayMs" | "sleep">
+> {
+  return {
+    ...(opts.browserSurfaceReclaimRetryAttempts === undefined
+      ? {}
+      : { browserSurfaceReclaimRetryAttempts: opts.browserSurfaceReclaimRetryAttempts }),
+    ...(opts.browserSurfaceReclaimRetryDelayMs === undefined
+      ? {}
+      : { browserSurfaceReclaimRetryDelayMs: opts.browserSurfaceReclaimRetryDelayMs }),
+    ...(opts.browserSurfaceSleep ? { sleep: opts.browserSurfaceSleep } : {}),
+  };
+}
+
+/** Runtime-health settings share one normalization boundary before controller construction. */
+function browserSurfaceHealthOptionsFor(opts: ControllerOptions): {
+  readonly allocatorScopeId: string | null;
+  readonly observationTtlMs: number;
+} {
+  return {
+    allocatorScopeId: opts.browserSurfaceAllocatorScopeId ?? null,
+    observationTtlMs: opts.browserSurfaceHealthObservationTtlMs ?? 5000,
+  };
+}
+
+function browserSurfaceReplacementReceiptStoreFor(
+  opts: ControllerOptions,
+  browserSurfaceAllocator: BrowserSurfaceAllocator | undefined,
+  browserSurfaceLeaseStore: BrowserSurfaceLeaseStore | undefined
+): BrowserSurfaceReplacementReceiptStore | null {
+  return (
+    opts.browserSurfaceReplacementReceiptStore ??
+    (browserSurfaceAllocator || browserSurfaceLeaseStore ? getDefaultBrowserSurfaceReplacementReceiptStore() : null)
+  );
+}
+
+/**
  * Create a new controller instance.
  */
 export function createController(opts: ControllerOptions = {}): Controller {
@@ -2002,9 +2102,17 @@ export function createController(opts: ControllerOptions = {}): Controller {
   const schedulerStore = opts.schedulerStore || getDefaultSchedulerStore();
   const detailGapStore: ConnectorDetailGapReadStore = opts.detailGapStore || getDefaultConnectorDetailGapStore();
   const browserSurfaceAllocator = opts.browserSurfaceAllocator;
+  const browserSurfaceHealthOptions = browserSurfaceHealthOptionsFor(opts);
+  const browserSurfaceAllocatorScopeId = browserSurfaceHealthOptions.allocatorScopeId;
   const browserSurfaceLeaseManager = opts.browserSurfaceLeaseManager;
+  const browserSurfaceHealthObservationTtlMs = browserSurfaceHealthOptions.observationTtlMs;
   const browserSurfaceReadinessTimeoutMs = opts.browserSurfaceReadinessTimeoutMs;
   const browserSurfaceLeaseStore = opts.browserSurfaceLeaseStore;
+  const browserSurfaceReplacementReceiptStore = browserSurfaceReplacementReceiptStoreFor(
+    opts,
+    browserSurfaceAllocator,
+    browserSurfaceLeaseStore
+  );
   // Default is `null` — disabled unless explicitly wired. The production
   // path (`resolveNekoBrowserSurfaceControllerOptions` in server/index.ts)
   // installs the default HTTP probe; tests opt in only when they exercise
@@ -2053,6 +2161,31 @@ export function createController(opts: ControllerOptions = {}): Controller {
   // never touches sibling runs. See add-owner-run-cancellation-control.
   const activeRunCancellations = new Map<string, AbortController>();
 
+  function browserSurfaceRuntimeManagement(connectorId: string): BrowserSurfaceRuntimeManagement {
+    if (!browserSurfaceLeaseManager?.isManagedConnector(connectorId)) {
+      return { managed: false, surface_mode: "none" };
+    }
+    return {
+      managed: true,
+      surface_mode: browserSurfaceLeaseManager.config.surfaceMode === "dynamic" ? "dynamic-managed" : "static-managed",
+    };
+  }
+
+  function browserSurfaceRuntimeAllocatorScopeId(): string | null {
+    return browserSurfaceLeaseManager?.config.surfaceMode === "dynamic" ? browserSurfaceAllocatorScopeId : null;
+  }
+
+  async function observeBrowserSurfaceRuntimeInventory(): Promise<BrowserSurfaceRuntimeInventorySnapshot> {
+    const dynamicManaged = browserSurfaceLeaseManager?.config.surfaceMode === "dynamic";
+    if (!dynamicManaged) {
+      return { allocator_observation: null, surfaces: [] };
+    }
+    return await observeDynamicBrowserSurfaceRuntimeInventory({
+      allocator: browserSurfaceAllocator,
+      ttl_ms: browserSurfaceHealthObservationTtlMs,
+    });
+  }
+
   // `runtime` and `scheduler` are declared in ControllerOptions as hooks
   // for a later slice that will wire runtime state into the schedule
   // projections (next_due_at, last_finished_at, last_error_code). Until
@@ -2062,8 +2195,19 @@ export function createController(opts: ControllerOptions = {}): Controller {
     return Promise.resolve(schedulerStore.listActiveRuns());
   }
 
-  async function persistActiveRun(record: PersistedActiveRun): Promise<void> {
-    await schedulerStore.upsertActiveRun(record);
+  function getPersistedActiveRun(connectorInstanceId: string): Promise<PersistedActiveRun | null> {
+    return Promise.resolve(
+      typeof schedulerStore.getActiveRun === "function"
+        ? schedulerStore.getActiveRun(connectorInstanceId)
+        : Promise.resolve(schedulerStore.listActiveRuns()).then((rows) => {
+            const found = rows.find((row) => (row.connector_instance_id ?? row.connector_id) === connectorInstanceId);
+            return found ?? null;
+          })
+    );
+  }
+
+  async function persistActiveRun(record: PersistedActiveRun): Promise<boolean> {
+    return await schedulerStore.upsertActiveRun(record);
   }
 
   async function clearPersistedActiveRun(connectorInstanceId: string, runId: string): Promise<void> {
@@ -2216,9 +2360,11 @@ export function createController(opts: ControllerOptions = {}): Controller {
     browserSurfaceAllocator: browserSurfaceAllocator ?? null,
     browserSurfaceLeaseManager: browserSurfaceLeaseManager ?? null,
     browserSurfaceLeaseStore: browserSurfaceLeaseStore ?? null,
+    browserSurfaceReplacementReceiptStore,
     browserSurfaceMidWaitPollIntervalMs,
     browserSurfaceReadinessProbe,
     browserSurfaceReadinessTimeoutMs,
+    ...browserSurfaceReclaimOverridesFor(opts),
     listPersistedActiveRuns,
     log,
     pendingBrowserSurfaceLaunches,
@@ -2563,7 +2709,6 @@ export function createController(opts: ControllerOptions = {}): Controller {
   }
 
   async function registerActiveRunBookkeeping(input: {
-    readonly browserSurfaceLease: BrowserSurfaceLease | null;
     readonly connectorId: string;
     readonly connectorInstanceId: string;
     readonly key: string;
@@ -2571,47 +2716,40 @@ export function createController(opts: ControllerOptions = {}): Controller {
     readonly startedAt: string;
     readonly traceContext: SpineTraceContext;
   }): Promise<string | null> {
-    try {
-      // Advance the fencing token for this connector_instance. Any previously
-      // admitted run that somehow outlived reclaim (SIGTERM slow-exit, watchdog
-      // mid-write race) is now stale by generation and its commit is refused.
-      const prevGeneration = runGenerations.get(input.key) ?? 0;
-      const newGeneration = prevGeneration + 1;
-      runGenerations.set(input.key, newGeneration);
-      await persistActiveRun({
-        connector_instance_id: input.connectorInstanceId,
-        connector_id: input.connectorId,
-        run_id: input.runId,
-        run_generation: newGeneration,
-        trace_id: input.traceContext.trace_id,
-        scenario_id: input.traceContext.scenario_id,
-        started_at: input.startedAt,
+    // Advance the fencing token only after the durable gate accepts the row.
+    // That keeps a rejected admission from mutating generation state and
+    // ensures a stale runner cannot clear a newer row.
+    const prevGeneration = runGenerations.get(input.key) ?? 0;
+    const newGeneration = prevGeneration + 1;
+    const inserted = await persistActiveRun({
+      connector_instance_id: input.connectorInstanceId,
+      connector_id: input.connectorId,
+      run_id: input.runId,
+      run_generation: newGeneration,
+      trace_id: input.traceContext.trace_id,
+      scenario_id: input.traceContext.scenario_id,
+      started_at: input.startedAt,
+    });
+    if (inserted === false) {
+      throw new ControllerError(`Connector already has an active run: ${input.runId}`, "run_already_active", {
+        runId: input.runId,
       });
-      activeRuns.set(input.key, {
-        connector_id: input.connectorId,
-        connector_instance_id: input.connectorInstanceId,
-        run_id: input.runId,
-        run_generation: newGeneration,
-        trace_id: input.traceContext.trace_id,
-        started_at: input.startedAt,
-      });
-      activeRunTraceContexts.set(input.runId, input.traceContext);
-      activeRunInteractions.set(input.runId, {
-        connector_id: input.connectorId,
-        pending: null,
-      });
-      return mintStreamingRegistrationNonce(input.runId);
-    } catch (err) {
-      if (input.browserSurfaceLease) {
-        await browserSurface.releaseLease(
-          input.browserSurfaceLease,
-          input.connectorId,
-          input.runId,
-          input.traceContext
-        );
-      }
-      throw err;
     }
+    runGenerations.set(input.key, newGeneration);
+    activeRuns.set(input.key, {
+      connector_id: input.connectorId,
+      connector_instance_id: input.connectorInstanceId,
+      run_id: input.runId,
+      run_generation: newGeneration,
+      trace_id: input.traceContext.trace_id,
+      started_at: input.startedAt,
+    });
+    activeRunTraceContexts.set(input.runId, input.traceContext);
+    activeRunInteractions.set(input.runId, {
+      connector_id: input.connectorId,
+      pending: null,
+    });
+    return mintStreamingRegistrationNonce(input.runId);
   }
 
   function clearStreamingNonceForRun(runId: string): void {
@@ -2716,6 +2854,16 @@ export function createController(opts: ControllerOptions = {}): Controller {
     }
   }
 
+  async function assertNoConflictingDurableActiveRun(connectorInstanceId: string): Promise<void> {
+    const existing = await getPersistedActiveRun(connectorInstanceId);
+    if (!existing) {
+      return;
+    }
+    throw new ControllerError(`Connector already has an active run: ${existing.run_id}`, "run_already_active", {
+      runId: existing.run_id,
+    });
+  }
+
   // Collect the connector's pending source-pressure gaps for the requested
   // connection instance, projected into the shape the cooldown computation reads.
   async function collectPendingPressureGaps(
@@ -2728,8 +2876,9 @@ export function createController(opts: ControllerOptions = {}): Controller {
     const pendingPressureRows = pendingGapRows
       .filter((row) => (row.connector_instance_id || connectorId) === connectorInstanceId)
       .filter((row) => typeof row.reason === "string" && SOURCE_PRESSURE_GAP_REASONS.has(row.reason));
-    return filterFreshPressureRows(pendingPressureRows, Date.now())
-      .map((row) => projectPendingPressureGap(row, row.reason as string));
+    return filterFreshPressureRows(pendingPressureRows, Date.now()).map((row) =>
+      projectPendingPressureGap(row, row.reason as string)
+    );
   }
 
   function countResolvedDetailGaps(result: Awaited<ReturnType<RunConnectorFn>> | undefined): number {
@@ -2765,10 +2914,7 @@ export function createController(opts: ControllerOptions = {}): Controller {
         recoveryHint && typeof recoveryHint === "object" && !Array.isArray(recoveryHint)
           ? (recoveryHint as { action?: unknown }).action
           : recoveryHint;
-      return (
-        entry.kind === "detail_gap" &&
-        (entry.reason === "quarantined" || action === "not_retriable")
-      );
+      return entry.kind === "detail_gap" && (entry.reason === "quarantined" || action === "not_retriable");
     }).length;
   }
 
@@ -2802,6 +2948,44 @@ export function createController(opts: ControllerOptions = {}): Controller {
     return rows.some((row) => {
       const classification = classifyRecoveryGap(row);
       return classification.isNonPressureRecovery && resolveRecoveryAdmission(row, { nowMs }).ok;
+    });
+  }
+
+  // Recovery-first work selection for `runNow` (shared policy:
+  // recovery-decision.ts `resolveRecoveryFirstMode`, also consumed by the
+  // scheduler dispatch governor). An IMPLICIT, UNSCOPED manual run — no
+  // explicit `recoveryOnly` choice and no scoped `resources` — now prefers
+  // eligible non-pressure recovery work over a fresh forward-walk pass,
+  // closing the live stall where a due manual run claimed a fresh
+  // forward-walk page and made no bounded-recovery progress for 5+ minutes
+  // while 10,264 Gmail attachment gaps sat untouched.
+  //
+  // `force` (`RunNowOptions.force`) is deliberately NOT consulted here: its
+  // one established meaning is bypassing the provider-pressure cooldown gate
+  // (`assertNotSourcePressureCoolingOff`), not choosing a work mode. A forced
+  // run with no other explicit intent still prefers eligible recovery work
+  // exactly like an unforced one.
+  //
+  // A caller that already made an explicit `recoveryOnly` choice (e.g. the
+  // controller-started recovery continuation fired automatically after
+  // durable progress — see `maybeContinueRecoveryAfterProgress`, not an owner
+  // gesture) or that requested specific `resources`/streams (forward work
+  // intent by construction) is never second-guessed, and the durable probe is
+  // skipped entirely in that case.
+  async function resolveEffectiveRecoveryOnly(
+    connectorId: string,
+    connectorInstanceId: string,
+    options: RunNowOptions,
+    scopedToResources: boolean
+  ): Promise<boolean> {
+    const nonPressureRecoveryEligible =
+      options.recoveryOnly === undefined && !scopedToResources
+        ? await hasEligibleNonPressureRecoveryWork(connectorId, connectorInstanceId)
+        : false;
+    return resolveRecoveryFirstMode({
+      nonPressureRecoveryEligible,
+      requestedRecoveryOnly: options.recoveryOnly,
+      scopedToResources,
     });
   }
 
@@ -2911,6 +3095,7 @@ export function createController(opts: ControllerOptions = {}): Controller {
       throw new ControllerError(`Unknown connector: ${connectorId}`, "not_found");
     }
     assertNoConflictingActiveRun(key);
+    await assertNoConflictingDurableActiveRun(key);
 
     await assertNotSourcePressureCoolingOff(connectorId, options);
 
@@ -3028,6 +3213,14 @@ export function createController(opts: ControllerOptions = {}): Controller {
     const key = runtimeKey(connectorId, connectorInstanceId);
     const { manifest, connectorPath } = await validateRunNowPreconditions(connectorId, options, key);
 
+    const scopedResources = normalizeRunNowResources(options.resources);
+    const effectiveRecoveryOnly = await resolveEffectiveRecoveryOnly(
+      connectorId,
+      connectorInstanceId,
+      options,
+      scopedResources !== null
+    );
+
     const triggerKind = options.triggerKind ?? "manual";
     const automationMetadata = runAutomationMetadata(readManifestRefreshPolicy(manifest), triggerKind);
     const traceContext =
@@ -3047,23 +3240,6 @@ export function createController(opts: ControllerOptions = {}): Controller {
       : null;
     const usedStaticSecret = Boolean(staticSecretEnv && Object.keys(staticSecretEnv).length > 0);
 
-    const acquireResult = browserSurfaceLeaseManager?.isManagedConnector(connectorId)
-      ? await browserSurface.acquireManagedBrowserSurfaceForRun({
-          automationMetadata,
-          connectorId,
-          connectorInstanceId,
-          manifest,
-          options,
-          runId,
-          traceContext,
-        })
-      : { kind: "ready" as const, lease: null, env: null };
-    if (acquireResult.kind === "early_return") {
-      return acquireResult.result;
-    }
-    const browserSurfaceLease = acquireResult.lease;
-    const browserSurfaceEnv = acquireResult.env;
-
     // State must be read from the connection-instance namespace, not by
     // caller convention. `getSyncState` keys storage off the *storage target*
     // (its first argument); a bare `connectorId` string falls back to the
@@ -3078,7 +3254,6 @@ export function createController(opts: ControllerOptions = {}): Controller {
       })) as { state?: unknown } | null
     );
     const ownerToken = options.ownerToken || (await issueRuntimeOwnerToken());
-    const scopedResources = normalizeRunNowResources(options.resources);
 
     // Manual owner gestures clear any pending human-attention flag so the
     // scheduler can resume after the owner resolves the issue. Webhook
@@ -3088,7 +3263,6 @@ export function createController(opts: ControllerOptions = {}): Controller {
     }
 
     const streamingNonce = await registerActiveRunBookkeeping({
-      browserSurfaceLease,
       connectorId,
       connectorInstanceId,
       key,
@@ -3096,6 +3270,44 @@ export function createController(opts: ControllerOptions = {}): Controller {
       startedAt,
       traceContext,
     });
+    let browserSurfaceLease: BrowserSurfaceLease | null = null;
+    let browserSurfaceEnv: Record<string, string> | null = null;
+    try {
+      const acquireResult = browserSurfaceLeaseManager?.isManagedConnector(connectorId)
+        ? await browserSurface.acquireManagedBrowserSurfaceForRun({
+            automationMetadata,
+            connectorId,
+            connectorInstanceId,
+            manifest,
+            options,
+            runId,
+            traceContext,
+          })
+        : { kind: "ready" as const, lease: null, env: null };
+      if (acquireResult.kind === "early_return") {
+        await finalizeRunCleanup({
+          browserSurfaceLease: null,
+          connectorId,
+          connectorInstanceId,
+          key,
+          runId,
+          traceContext,
+        });
+        return acquireResult.result;
+      }
+      browserSurfaceLease = acquireResult.lease;
+      browserSurfaceEnv = acquireResult.env;
+    } catch (err) {
+      await finalizeRunCleanup({
+        browserSurfaceLease: null,
+        connectorId,
+        connectorInstanceId,
+        key,
+        runId,
+        traceContext,
+      });
+      throw err;
+    }
     // Capture this run's fencing token at admission time. The .catch() path
     // below uses it to refuse terminal writes when a newer generation has
     // already been admitted (zombie double-write guard).
@@ -3165,7 +3377,7 @@ export function createController(opts: ControllerOptions = {}): Controller {
           traceContext,
           triggerKind,
           automationMode: automationMetadata.automation_mode ?? null,
-          recoveryOnly: options.recoveryOnly === true,
+          recoveryOnly: effectiveRecoveryOnly,
           onInteraction: interactionHandler,
           onProgress: handleAssistanceProgress,
           // Mode-A streaming registration env. Both fields must be present
@@ -3553,6 +3765,7 @@ export function createController(opts: ControllerOptions = {}): Controller {
     listBrowserSurfaceRunProjections,
     promoteBrowserSurfaceLeasesAfterBoot: () => browserSurface.promoteBrowserSurfaceLeasesAfterBoot(),
     reconcileBrowserSurfaceLeasesAfterBoot: () => browserSurface.reconcileBrowserSurfaceLeasesAfterBoot(),
+    sweepBrowserSurfaceLeases: () => browserSurface.sweepBrowserSurfaceLeases(),
     getPendingInteraction,
     isNeedsHuman: (connectorId: string, options: ConnectorInstanceOptions = {}) =>
       needsHumanAttention.has(runtimeKey(connectorId, options.connectorInstanceId)),
@@ -3567,6 +3780,9 @@ export function createController(opts: ControllerOptions = {}): Controller {
     // is the in-scope const from createController's options; exposing it makes
     // server/index.ts's scheduler seam + isManagedConnector predicate live.
     browserSurfaceLeaseManager,
+    getBrowserSurfaceRuntimeManagement: browserSurfaceRuntimeManagement,
+    getBrowserSurfaceRuntimeAllocatorScopeId: browserSurfaceRuntimeAllocatorScopeId,
+    observeBrowserSurfaceRuntimeInventory,
     // Approval + connector inventory live in `auth.js`
     // (`listPendingApprovals`, `listConnectors`, `getConnectorManifest`).
     // Route handlers call those helpers directly; the controller does not

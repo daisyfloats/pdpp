@@ -269,20 +269,19 @@ function maxPressureGapAttemptCount(gaps: readonly PendingPressureGap[]): number
 }
 
 function filterFreshPendingPressureGaps(gaps: readonly PendingPressureGap[], now: number): PendingPressureGap[] {
-  return (gaps ?? []).filter(
-    (gap) =>
-      filterFreshPressureRows(
-        [
-          {
-            attempt_count: gap.attemptCount ?? null,
-            last_attempt_at: gap.lastPressureAt ?? null,
-            next_attempt_after: gap.nextAttemptAfter ?? null,
-            reason: gap.reason,
-          },
-        ],
-        now
-      ).length > 0
-  );
+  const normalized = (gaps ?? []).map((gap) => ({
+    attempt_count: gap.attemptCount ?? null,
+    last_attempt_at: gap.lastPressureAt ?? null,
+    next_attempt_after: gap.nextAttemptAfter ?? null,
+    reason: gap.reason,
+  }));
+  const fresh = filterFreshPressureRows(normalized, now);
+  if (!fresh.length) {
+    return [];
+  }
+  // Map fresh indices back to original gaps.
+  const freshReasons = new Set(fresh.map((r) => r.reason));
+  return (gaps ?? []).filter((gap) => freshReasons.has(gap.reason));
 }
 
 // ─── Pure back-off decision (decide/apply separation) ─────────────────────────

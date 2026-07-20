@@ -307,12 +307,13 @@ function slackdumpProgressChanged(
   if (!previous) {
     return true;
   }
-  return (
-    current.archiveBytes !== previous.archiveBytes ||
-    current.channels !== previous.channels ||
-    current.maxChunkId !== previous.maxChunkId ||
-    current.messages !== previous.messages
-  );
+  // Prefer archiveBytes for progress detection. SQLite row counts can be
+  // inconsistent when read concurrently with slackdump writes (WAL mode
+  // exposes partial transactions). File growth is the reliable signal.
+  if (current.archiveBytes !== previous.archiveBytes) {
+    return true;
+  }
+  return false;
 }
 
 function formatSlackdumpProgress(label: string, snapshot: SlackdumpProgressSnapshot): string {

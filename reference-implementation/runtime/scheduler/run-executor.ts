@@ -285,10 +285,13 @@ interface AttemptWatchdog {
   timedOut(): boolean;
 }
 
+const MAX_PROGRESS_RESETS = 3;
+
 function createAttemptWatchdog(maxRunWallClockMs: number): AttemptWatchdog {
   const cancellation = new AbortController();
   let timedOut = false;
   let timer: NodeJS.Timeout | null = null;
+  let progressResets = 0;
 
   const arm = () => {
     if (!(Number.isFinite(maxRunWallClockMs) && maxRunWallClockMs > 0) || timedOut || cancellation.signal.aborted) {
@@ -321,6 +324,13 @@ function createAttemptWatchdog(maxRunWallClockMs: number): AttemptWatchdog {
       }
     },
     markProgress() {
+      // Throttle resets: cap at MAX_PROGRESS_RESETS to prevent indefinite
+      // extension of the wall-clock budget. After the cap is reached,
+      // the watchdog timer runs to completion.
+      if (progressResets >= MAX_PROGRESS_RESETS) {
+        return;
+      }
+      progressResets++;
       arm();
     },
     signal: cancellation.signal,
